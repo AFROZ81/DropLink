@@ -1,0 +1,47 @@
+
+# .NET build outputs
+[Bb]in/
+[Oo]bj/
+artifacts/
+
+# IDE files
+.vs/
+*.user
+*.suo
+*.rsuser
+
+# Frontend dependencies and build outputs
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Testing
+TestResults/
+coverage/
+playwright-report/
+test-results/
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+appsettings.Local.json
+appsettings.*.Local.json
+
+# Certificates and private keys
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
