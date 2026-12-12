@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/DropLink.Api/DropLink.Api.csproj" />
+  <Project Path="src/DropLink.Core/DropLink.Core.csproj" />
+  <Project Path="src/DropLink.Infrastructure/DropLink.Infrastructure.csproj" />
+  <Project Path="tests/DropLink.UnitTests/DropLink.UnitTests.csproj" />
+  <Project Path="tests/DropLink.IntegrationTests/DropLink.IntegrationTests.csproj" />
+</Solution>

@@ -6,15 +6,15 @@
 
 Browser-based cross-device file, text and link sharing.
 
-![.NET 10 — planned](https://img.shields.io/badge/.NET%2010-planned-512BD4?style=flat-square)
+![.NET 10 — backend scaffold](https://img.shields.io/badge/.NET%2010-backend%20scaffold-512BD4?style=flat-square)
 ![React — planned](https://img.shields.io/badge/React-planned-149ECA?style=flat-square)
 ![TypeScript — planned](https://img.shields.io/badge/TypeScript-planned-3178C6?style=flat-square)
 ![SignalR — planned](https://img.shields.io/badge/SignalR-planned-6B3FA0?style=flat-square)
 ![WebRTC — planned](https://img.shields.io/badge/WebRTC-planned-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Product planning and architecture completed · Application scaffolding pending  
-Technology badges describe the **planned stack**, not implemented or verified dependencies.
+**Active development** · Product planning and architecture completed · Backend scaffold in place
+The API currently contains only a health endpoint. The frontend and all sharing features remain planned.
 
 </div>
 
@@ -24,7 +24,7 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed; application scaffolding is pending. The repository currently contains the project documentation and engineering guidance, not a runnable application.
+**Early development:** product planning and architecture are completed, and the five-project .NET 10 backend scaffold is in place. Manual verification confirmed successful restore, warning-free Debug and Release builds, and one passing integration health test in each configuration. The API exposes only `GET /health`, which returned HTTP 200 over HTTPS; the dependency audit reported no vulnerable packages. File sharing, authentication, session management, SignalR, WebRTC, and the frontend are not implemented.
 
 ## The problem
 
@@ -45,7 +45,7 @@ The documented initial limits include two occupied participant slots, one transf
 
 ## Planned technology
 
-The badges above describe the selected planning baseline; they do not indicate installed dependencies or a running application.
+The badges show the current backend scaffold or planned technologies; they do not indicate that product features are implemented or verified.
 
 - **Backend:** ASP.NET Core Web API on .NET 10, organized as a single-instance modular monolith.
 - **Frontend:** React, TypeScript, and Vite, with Tailwind CSS.
@@ -57,7 +57,7 @@ Direct WebRTC connectivity is best effort. A paid TURN relay is not required by 
 
 ## Planned system architecture
 
-SignalR and HTTP form the **control plane** for authorized coordination. WebRTC DataChannel forms the **data plane** for peer-to-peer content. The backend keeps temporary coordination state; the planned direct-transfer path does not send file chunks through the backend.
+The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. The backend scaffold currently provides only a health endpoint; session state and direct transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
 
 ```mermaid
 flowchart LR
@@ -91,15 +91,31 @@ These are design intentions, not implemented or verified controls. DropLink does
 
 ## Current repository structure
 
-This is the repository's current planning-stage layout. Application and test projects have not been scaffolded.
+This is the current repository layout. Backend projects are scaffolds; product behavior and the frontend have not been implemented.
 
 ```text
 .
 ├── .gitattributes
 ├── .gitignore
+├── .editorconfig
+├── global.json
 ├── AGENTS.md
 ├── LICENSE
 ├── README.md
+├── backend/
+│   ├── DropLink.slnx
+│   ├── src/
+│   │   ├── DropLink.Api/
+│   │   │   ├── DropLink.Api.csproj
+│   │   │   ├── Program.cs
+│   │   │   └── Properties/launchSettings.json
+│   │   ├── DropLink.Core/DropLink.Core.csproj
+│   │   └── DropLink.Infrastructure/DropLink.Infrastructure.csproj
+│   └── tests/
+│       ├── DropLink.UnitTests/DropLink.UnitTests.csproj
+│       └── DropLink.IntegrationTests/
+│           ├── DropLink.IntegrationTests.csproj
+│           └── HealthEndpointTests.cs
 └── docs/
     ├── 01-Project-Overview.md
     ├── 02-PRD.md
@@ -123,7 +139,7 @@ This is the repository's current planning-stage layout. Application and test pro
 ## Development roadmap
 
 1. Product requirements and architecture planning — completed.
-2. Repository and application scaffolding — pending.
+2. Repository and backend scaffolding — completed.
 3. Implement and verify the MVP in approved, reviewable stages.
 4. Evaluate deployment options and browser/network behavior without requiring paid services.
 
@@ -131,7 +147,42 @@ Milestones describe intended work and do not imply that application features or 
 
 ## Getting started
 
-Application scaffolding is pending, so there is no runnable app, installation procedure, build command, or startup command yet. The planning documents above describe the intended design. Local development and testing are the zero-additional-cost fallback; public hosting options remain subject to verification.
+The backend scaffold has been restored and verified with the .NET 10 SDK. The following commands reproduce restore, Debug and Release builds, and the integration health test runs.
+
+### Prerequisites
+
+- .NET SDK **10.0.405**, selected by the root `global.json`.
+- A trusted ASP.NET Core development HTTPS certificate for local HTTPS. If your development environment does not have one, run `dotnet dev-certs https --trust` in your normal developer terminal.
+
+### Restore, build, and test
+
+Run these commands from the repository root:
+
+```powershell
+dotnet --version
+dotnet restore backend/DropLink.slnx
+dotnet build backend/DropLink.slnx --configuration Debug --no-restore
+dotnet build backend/DropLink.slnx --configuration Release --no-restore
+```
+
+The test projects use xUnit v3 with Microsoft.Testing.Platform, selected in `global.json`. `DropLink.UnitTests` intentionally contains no tests until business logic is implemented. As a result, solution-level testing currently returns Microsoft.Testing.Platform exit code 8 for the empty unit test project. Run the integration tests directly:
+
+```powershell
+dotnet test --project backend/tests/DropLink.IntegrationTests/DropLink.IntegrationTests.csproj --configuration Debug --no-build --no-restore
+dotnet test --project backend/tests/DropLink.IntegrationTests/DropLink.IntegrationTests.csproj --configuration Release --no-build --no-restore
+```
+
+Both integration test runs were verified with 1 passed, 0 failed, and 0 skipped. The integration test uses an in-memory ASP.NET Core host; its HTTPS request URI does not test real TLS. Separately, the API was started with its HTTPS profile and `GET /health` returned HTTP 200 over HTTPS.
+
+### Run the API
+
+```powershell
+dotnet run --project backend/src/DropLink.Api/DropLink.Api.csproj --launch-profile https
+```
+
+The local profile listens on `https://localhost:5001` and `http://localhost:5000`; HTTP redirects to HTTPS. Check the health endpoint at <https://localhost:5001/health>. It is intended to return HTTP 200 with `Healthy`. Real HTTPS requires a trusted development certificate.
+
+This scaffold has no sharing functionality yet. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
 
 ## Engineering methodology
 
@@ -143,12 +194,12 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- Application implementation and scaffolding have not started.
+- Only the backend project foundation and health endpoint have been scaffolded; sharing application code has not started.
 - Security controls are designed but not implemented or verified.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.
-- Backend state is temporary; a backend restart invalidates active sessions under the planned fail-closed approach.
+- The planned in-memory session model is not implemented; once implemented, a backend restart is expected to invalidate active sessions under the fail-closed approach.
 
 ## License
 
