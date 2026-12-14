@@ -8,6 +8,12 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    proxy: {
+      "^/health$": {
+        target: "https://localhost:5001",
+        secure: true,
+      },
+    },
   },
   preview: {
     host: "127.0.0.1",

@@ -24,7 +24,7 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed. The .NET 10 backend scaffold and an initial React, TypeScript, Vite, and Tailwind CSS frontend scaffold are in place. The frontend currently displays a development-status screen with one smoke test; sharing behavior is not implemented. The API exposes only `GET /health`. Manual backend verification and frontend commands are documented below.
+**Early development:** product planning and architecture are completed. The .NET 10 backend scaffold and an initial React, TypeScript, Vite, and Tailwind CSS frontend scaffold are in place. The frontend includes a manual API liveness check; sharing behavior is not implemented. The API exposes only `GET /health`.
 
 ## The problem
 
@@ -144,6 +144,12 @@ frontend/
     ├── main.tsx
     ├── index.css
     ├── vite-env.d.ts
+    ├── features/
+    │   └── backendHealth/
+    │       ├── healthCheck.ts
+    │       ├── healthCheck.test.ts
+    │       ├── BackendHealthStatus.tsx
+    │       └── BackendHealthStatus.test.tsx
     └── test/
         └── setup.ts
 ```
@@ -206,27 +212,42 @@ The local profile listens on `https://localhost:5001` and `http://localhost:5000
 
 This scaffold has no sharing functionality yet. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
 
-### Run the frontend scaffold
+### Run the frontend and backend together
 
-Prerequisites: Node.js **26.15.0** and npm **11.21.3**. From the repository root:
+Prerequisites: Node.js **26.15.0**, npm **11.21.3**, and a trusted ASP.NET Core development HTTPS certificate. Start the backend in one PowerShell terminal from the repository root:
+
+```powershell
+dotnet run --project backend/src/DropLink.Api/DropLink.Api.csproj --launch-profile https
+```
+
+In a second terminal, start Vite from the frontend directory:
 
 ```powershell
 cd frontend
-npm ci
-npm run dev
+node --use-system-ca ./node_modules/vite/bin/vite.js
 ```
 
-The development server binds to `127.0.0.1:5173`. Available checks and production preview:
+The frontend is at `http://127.0.0.1:5173/`. The `/health` request is sent to the exact same-origin path and proxied by Vite to `https://localhost:5001/health`. Vite verifies the backend certificate (`secure: true`); do not disable TLS verification.
+
+In this Windows development environment, the ASP.NET Core HTTPS certificate is trusted by Windows, but the default Node.js Fetch trust did not include it (`DEPTH_ZERO_SELF_SIGNED_CERT`). `--use-system-ca` lets Node use the Windows system certificate store while keeping certificate verification enabled. The npm scripts remain available, but ordinary `npm run dev` and `npm run preview` may fail when proxying this HTTPS endpoint unless Node has appropriate certificate trust.
+
+Manually verify the backend response with `curl.exe -i https://localhost:5001/health`. The frontend health panel performs a manual check and expects HTTP 200, `text/plain`, and body `Healthy`. This is a basic API liveness response, not a comprehensive infrastructure readiness check. Frontend unit and component tests use mocked network responses and do not require the backend:
 
 ```powershell
 npm run typecheck
 npm run lint
 npm test
 npm run build
-npm run preview
 ```
 
-The preview server binds to `127.0.0.1:4173`. The current smoke test checks the heading and tagline only. The scaffold has no backend connection, session, pairing, authentication, SignalR, WebRTC, or transfer functionality. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by the smoke test.
+To preview the production build locally, run from `frontend`:
+
+```powershell
+npm run build
+node --use-system-ca ./node_modules/vite/bin/vite.js preview
+```
+
+With Vite 8.4.2, preview inherits the configured development proxy unless `preview.proxy` is overridden. This local preview is not a production hosting solution. Production hosting must route a same-origin `/health` request to the backend, or use a separately approved cross-origin design. The frontend still has no session, pairing, authentication, SignalR, WebRTC, or file-transfer functionality. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by automated tests.
 
 ## Engineering methodology
 
@@ -238,7 +259,7 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- The backend foundation and health endpoint and the initial frontend scaffold are present; sharing application code has not started.
+- The backend foundation and health endpoint and the initial frontend scaffold with a manual API liveness check are present; sharing application code has not started.
 - Security controls are designed but not implemented or verified.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
