@@ -1,0 +1,41 @@
+using DropLink.Core.Sessions;
+using DropLink.Infrastructure.Sessions;
+using SessionOptions = DropLink.Core.Sessions.SessionOptions;
+
+namespace DropLink.Api.Sessions;
+
+public static class SessionServiceRegistration
+{
+    public static IServiceCollection AddDropLinkSessions(this IServiceCollection services, IConfiguration configuration)
+    {
+        var section = configuration.GetSection("DropLink:Sessions");
+        var defaults = SessionOptions.Default;
+        var options = new SessionOptions(
+            ReadDuration(section, "PairingCodeLifetime", defaults.PairingCodeLifetime),
+            ReadDuration(section, "ApprovalLifetime", defaults.ApprovalLifetime),
+            ReadDuration(section, "ConnectionLifetime", defaults.ConnectionLifetime),
+            ReadDuration(section, "InactivityLifetime", defaults.InactivityLifetime),
+            ReadInt(section, "MaximumSessions", defaults.MaximumSessions),
+            ReadInt(section, "CodeAttempts", defaults.CodeAttempts));
+        options.Validate();
+        var cleanup = ReadDuration(section, "CleanupInterval", TimeSpan.FromSeconds(30));
+        if (cleanup < TimeSpan.FromMilliseconds(1) || cleanup > TimeSpan.FromDays(1)) throw new InvalidOperationException("DropLink:Sessions:CleanupInterval must be between 1 millisecond and 1 day.");
+
+        services.AddSingleton(options);
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<IPairingCodeGenerator, CryptographicPairingCodeGenerator>();
+        services.AddSingleton<ICredentialService, CryptographicCredentialService>();
+        services.AddSingleton<InMemorySessionManager>();
+        services.AddSingleton<ISessionManager>(sp => sp.GetRequiredService<InMemorySessionManager>());
+        services.AddSingleton(new SessionCleanupOptions(cleanup));
+        services.AddHostedService<SessionCleanupService>();
+        return services;
+    }
+
+    private static TimeSpan ReadDuration(IConfigurationSection section, string key, TimeSpan fallback) =>
+        string.IsNullOrWhiteSpace(section[key]) ? fallback : TimeSpan.TryParse(section[key], out var value) ? value : throw new InvalidOperationException($"DropLink:Sessions:{key} must be a valid duration.");
+    private static int ReadInt(IConfigurationSection section, string key, int fallback) =>
+        string.IsNullOrWhiteSpace(section[key]) ? fallback : int.TryParse(section[key], out var value) ? value : throw new InvalidOperationException($"DropLink:Sessions:{key} must be an integer.");
+}
+
+public sealed record SessionCleanupOptions(TimeSpan Interval);

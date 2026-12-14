@@ -13,8 +13,8 @@ Browser-based cross-device file, text and link sharing.
 ![WebRTC — planned](https://img.shields.io/badge/WebRTC-planned-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Product planning and architecture completed · Backend scaffold in place
-The API currently contains only a health endpoint. The frontend and all sharing features remain planned.
+**Active development** · Product planning and architecture completed · Backend and frontend scaffolds in place
+The backend includes internal in-memory session management and cleanup. The API exposes only a health endpoint; public session endpoints and the sharing interface remain unimplemented.
 
 </div>
 
@@ -24,7 +24,7 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed. The .NET 10 backend scaffold and an initial React, TypeScript, Vite, and Tailwind CSS frontend scaffold are in place. The frontend includes a manual API liveness check; sharing behavior is not implemented. The API exposes only `GET /health`.
+**Early development:** product planning and architecture are completed. The .NET 10 backend has an internal in-memory session engine for creation, pairing reservation, participant authorization, creator approval/rejection, lifecycle deadlines, termination and periodic cleanup. It is not exposed through public session endpoints. The API exposes `GET /health`. The React and TypeScript frontend scaffold and same-origin backend health integration are implemented; there is no user-facing pairing interface or sharing functionality.
 
 ## The problem
 
@@ -57,7 +57,7 @@ Direct WebRTC connectivity is best effort. A paid TURN relay is not required by 
 
 ## Planned system architecture
 
-The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. The backend scaffold currently provides only a health endpoint; session state and direct transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
+The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. Internal session state and cleanup are implemented, but no public session endpoints, HTTP authentication middleware, SignalR hub or direct transfer are implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
 
 ```mermaid
 flowchart LR
@@ -85,13 +85,15 @@ flowchart LR
 
 ## Security and privacy design
 
-The design calls for temporary opaque participant credentials, per-operation authorization, explicit approval and consent, bounded resource use, safe handling of received text, links, and filenames, and lifecycle cleanup. The backend coordinates transfers but cannot inspect individual peer-to-peer content chunks or independently verify the receiver's assembled content. Credentials and transferred content are not intended for logs.
+Implemented internally: cryptographically random opaque participant credentials with server-side SHA-256 verifiers, constant-time verifier comparison, participant/role/permission checks, temporary bounded in-memory session state, pairing-code expiration, lifecycle deadlines, and cleanup. These controls have backend tests but are not reachable over HTTP. Planned but not implemented: transport authentication and authorization, SignalR connection binding, receiver consent/content validation, safe content rendering, file transfer controls and production security headers. The backend currently does not coordinate transfers or receive content. Diagnostic `ToString()` output is redacted for credential-bearing result types; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
 
 These are design intentions, not implemented or verified controls. DropLink does not claim malware scanning, malware-free content, guaranteed peer connectivity, or protection from compromised devices, browsers, or backend systems.
 
 ## Current repository structure
 
-This is the current repository layout. Backend projects are scaffolds, and the frontend contains only its initial application scaffold; product behavior has not been implemented.
+This is the current repository layout. Internal session management is implemented; public session endpoints and user-facing sharing behavior are not available.
+
+Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; and `backend/src/DropLink.Api/Sessions/` contains DI registration and periodic cleanup. `backend/tests/DropLink.UnitTests/` contains session creation/lifecycle tests, while `backend/tests/DropLink.IntegrationTests/SessionHostingTests.cs` checks API registration, cleanup hosting and health compatibility.
 
 ```text
 .
@@ -175,7 +177,7 @@ Milestones describe intended work and do not imply that application features or 
 
 ## Getting started
 
-The backend scaffold has been restored and verified with the .NET 10 SDK. The following commands reproduce restore, Debug and Release builds, and the integration health test runs.
+The backend has been built and tested with the .NET 10 SDK. The following commands reproduce restore, Debug and Release builds, and solution test runs.
 
 ### Prerequisites
 
@@ -193,12 +195,14 @@ dotnet build backend/DropLink.slnx --configuration Debug --no-restore
 dotnet build backend/DropLink.slnx --configuration Release --no-restore
 ```
 
-The test projects use xUnit v3 with Microsoft.Testing.Platform, selected in `global.json`. `DropLink.UnitTests` intentionally contains no tests until business logic is implemented. As a result, solution-level testing currently returns Microsoft.Testing.Platform exit code 8 for the empty unit test project. Run the integration tests directly:
+The test projects use xUnit v3 with Microsoft.Testing.Platform, selected in `global.json`. Run solution-level tests after building both configurations:
 
 ```powershell
-dotnet test --project backend/tests/DropLink.IntegrationTests/DropLink.IntegrationTests.csproj --configuration Debug --no-build --no-restore
-dotnet test --project backend/tests/DropLink.IntegrationTests/DropLink.IntegrationTests.csproj --configuration Release --no-build --no-restore
+dotnet test --solution backend/DropLink.slnx --configuration Debug --no-build --no-restore
+dotnet test --solution backend/DropLink.slnx --configuration Release --no-build --no-restore
 ```
+
+Session configuration uses the documented five-minute pairing-code, 60-second approval, 30-second connection, and 15-minute inactivity defaults. The periodic cleanup interval defaults to 30 seconds. Provisional engineering safety bounds (not production capacity targets) cap session lifetimes at 10 years for safe timestamp arithmetic, the in-memory session capacity at 10,000, collision retries at 20, and cleanup intervals between 1 millisecond and 1 day. The default capacity remains 1,000 and default collision retry count remains 10. Reassess these bounds with measured resource and load testing before deployment.
 
 Both integration test runs were verified with 1 passed, 0 failed, and 0 skipped. The integration test uses an in-memory ASP.NET Core host; its HTTPS request URI does not test real TLS. Separately, the API was started with its HTTPS profile and `GET /health` returned HTTP 200 over HTTPS.
 
@@ -259,12 +263,12 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- The backend foundation and health endpoint and the initial frontend scaffold with a manual API liveness check are present; sharing application code has not started.
-- Security controls are designed but not implemented or verified.
+- The internal session engine is not exposed to clients; public session endpoints and the pairing interface have not been implemented.
+- Internal credential, authorization, session-capacity and lifecycle controls are implemented and tested; HTTP authentication, transport-level controls, receiver-side content validation and production security configuration remain unimplemented.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.
-- The planned in-memory session model is not implemented; once implemented, a backend restart is expected to invalidate active sessions under the fail-closed approach.
+- Session state is in memory; a backend restart invalidates active sessions under the fail-closed approach.
 
 ## License
 

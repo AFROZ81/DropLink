@@ -18,5 +18,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\DropLink.Core\DropLink.Core.csproj" />
+    <ProjectReference Include="..\..\src\DropLink.Infrastructure\DropLink.Infrastructure.csproj" />
   </ItemGroup>
 </Project>
