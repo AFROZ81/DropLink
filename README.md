@@ -6,15 +6,14 @@
 
 Browser-based cross-device file, text and link sharing.
 
-![.NET 10 — backend scaffold](https://img.shields.io/badge/.NET%2010-backend%20scaffold-512BD4?style=flat-square)
-![React — planned](https://img.shields.io/badge/React-planned-149ECA?style=flat-square)
-![TypeScript — planned](https://img.shields.io/badge/TypeScript-planned-3178C6?style=flat-square)
+![.NET 10 — API implemented](https://img.shields.io/badge/.NET%2010-REST%20API-512BD4?style=flat-square)
+![React — scaffold](https://img.shields.io/badge/React-scaffold-149ECA?style=flat-square)
+![TypeScript — scaffold](https://img.shields.io/badge/TypeScript-scaffold-3178C6?style=flat-square)
 ![SignalR — planned](https://img.shields.io/badge/SignalR-planned-6B3FA0?style=flat-square)
 ![WebRTC — planned](https://img.shields.io/badge/WebRTC-planned-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Product planning and architecture completed · Backend and frontend scaffolds in place
-The backend includes internal in-memory session management and cleanup. The API exposes only a health endpoint; public session endpoints and the sharing interface remain unimplemented.
+**Active development** · Product planning and architecture completed · Session REST API implemented · Frontend sharing interface remains planned
 
 </div>
 
@@ -24,7 +23,7 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed. The .NET 10 backend has an internal in-memory session engine for creation, pairing reservation, participant authorization, creator approval/rejection, lifecycle deadlines, termination and periodic cleanup. It is not exposed through public session endpoints. The API exposes `GET /health`. The React and TypeScript frontend scaffold and same-origin backend health integration are implemented; there is no user-facing pairing interface or sharing functionality.
+**Early development:** product planning and architecture are completed. The .NET 10 API exposes session creation, pairing, participant authentication, scoped status, approval, rejection, withdrawal, connection reporting, and session closure. It uses temporary in-memory session state, bounded rate limiting, and HTTP security controls. The React and TypeScript scaffold can proxy same-origin `/health` and `/api` requests to the local HTTPS backend; no user-facing pairing interface exists yet. SignalR, WebRTC, and content transfer remain unimplemented.
 
 ## The problem
 
@@ -57,7 +56,7 @@ Direct WebRTC connectivity is best effort. A paid TURN relay is not required by 
 
 ## Planned system architecture
 
-The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. Internal session state and cleanup are implemented, but no public session endpoints, HTTP authentication middleware, SignalR hub or direct transfer are implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
+The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. Session REST endpoints, opaque participant authentication, lifecycle authorization, and HTTP security are implemented. SignalR, WebRTC, and direct transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
 
 ```mermaid
 flowchart LR
@@ -85,47 +84,39 @@ flowchart LR
 
 ## Security and privacy design
 
-Implemented internally: cryptographically random opaque participant credentials with server-side SHA-256 verifiers, constant-time verifier comparison, participant/role/permission checks, temporary bounded in-memory session state, pairing-code expiration, lifecycle deadlines, and cleanup. These controls have backend tests but are not reachable over HTTP. Planned but not implemented: transport authentication and authorization, SignalR connection binding, receiver consent/content validation, safe content rendering, file transfer controls and production security headers. The backend currently does not coordinate transfers or receive content. Diagnostic `ToString()` output is redacted for credential-bearing result types; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
+Implemented and exposed through the REST API: cryptographically random opaque participant credentials with server-side SHA-256 verifiers, constant-time verifier comparison, session-bound authentication, participant/role/permission checks, temporary bounded in-memory session state, pairing-code expiration, lifecycle deadlines, cleanup, rate limits, HTTPS redirection, production HSTS, and security response headers. These controls have backend automated tests; this is not a production security certification. Planned but not implemented: SignalR connection binding, receiver consent/content validation, safe content rendering, and file transfer controls. The backend does not coordinate transfers or receive content. Diagnostic `ToString()` output is redacted for credential-bearing result types; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
 
-These are design intentions, not implemented or verified controls. DropLink does not claim malware scanning, malware-free content, guaranteed peer connectivity, or protection from compromised devices, browsers, or backend systems.
+Remaining design intentions are not implemented or verified controls. DropLink does not claim malware scanning, malware-free content, guaranteed peer connectivity, or protection from compromised devices, browsers, or backend systems.
 
 ## Current repository structure
 
-This is the current repository layout. Internal session management is implemented; public session endpoints and user-facing sharing behavior are not available.
+This is the current repository layout. The REST session API and backend session management are implemented; user-facing pairing and sharing behavior are not available.
 
-Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; and `backend/src/DropLink.Api/Sessions/` contains DI registration and periodic cleanup. `backend/tests/DropLink.UnitTests/` contains session creation/lifecycle tests, while `backend/tests/DropLink.IntegrationTests/SessionHostingTests.cs` checks API registration, cleanup hosting and health compatibility.
+Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; and `backend/src/DropLink.Api/Sessions/` contains the HTTP controller, authentication handler, DTOs, rate-limit/security registration, DI registration and cleanup service. `backend/tests/DropLink.UnitTests/` contains session creation/lifecycle tests; `backend/tests/DropLink.IntegrationTests/` covers API, authorization, security and hosting behavior.
 
 ```text
-.
-├── .gitattributes
-├── .gitignore
-├── .editorconfig
-├── global.json
-├── AGENTS.md
-├── LICENSE
-├── README.md
-├── backend/
-│   ├── DropLink.slnx
-│   ├── src/
-│   │   ├── DropLink.Api/
-│   │   │   ├── DropLink.Api.csproj
-│   │   │   ├── Program.cs
-│   │   │   └── Properties/launchSettings.json
-│   │   ├── DropLink.Core/DropLink.Core.csproj
-│   │   └── DropLink.Infrastructure/DropLink.Infrastructure.csproj
-│   └── tests/
-│       ├── DropLink.UnitTests/DropLink.UnitTests.csproj
-│       └── DropLink.IntegrationTests/
-│           ├── DropLink.IntegrationTests.csproj
-│           └── HealthEndpointTests.cs
-└── docs/
-    ├── 01-Project-Overview.md
-    ├── 02-PRD.md
-    ├── 03-Functional-Requirements.md
-    ├── 04-Non-Functional-Requirements.md
-    ├── 05-Use-Cases.md
-    ├── 06-Security-and-Threat-Model.md
-    └── 07-System-Architecture.md
+DropLink/
+|-- AGENTS.md
+|-- README.md
+|-- LICENSE
+|-- backend/
+|   |-- DropLink.slnx
+|   |-- src/
+|   |   |-- DropLink.Api/
+|   |   |   |-- Program.cs
+|   |   |   `-- Sessions/ (controller, DTOs, authentication, HTTP security, cleanup)
+|   |   |-- DropLink.Core/Sessions/ (session domain and contracts)
+|   |   `-- DropLink.Infrastructure/Sessions/ (in-memory and cryptographic services)
+|   |-- tests/
+|       |-- DropLink.UnitTests/
+|       `-- DropLink.IntegrationTests/ (API, security and hosting tests)
+|-- docs/
+|   |-- 01-Project-Overview.md through 07-System-Architecture.md
+|   `-- 08-REST-API.md
+`-- frontend/
+    |-- package.json and package-lock.json
+    |-- vite.config.ts (secure /health and /api proxy in dev and preview)
+    `-- src/features/backendHealth/
 ```
 
 Frontend scaffold:
@@ -165,6 +156,7 @@ frontend/
 - [Use Cases](docs/05-Use-Cases.md)
 - [Security and Threat Model](docs/06-Security-and-Threat-Model.md)
 - [System Design &amp; Architecture](docs/07-System-Architecture.md)
+- [REST API](docs/08-REST-API.md)
 
 ## Development roadmap
 
@@ -202,9 +194,9 @@ dotnet test --solution backend/DropLink.slnx --configuration Debug --no-build --
 dotnet test --solution backend/DropLink.slnx --configuration Release --no-build --no-restore
 ```
 
-Session configuration uses the documented five-minute pairing-code, 60-second approval, 30-second connection, and 15-minute inactivity defaults. The periodic cleanup interval defaults to 30 seconds. Provisional engineering safety bounds (not production capacity targets) cap session lifetimes at 10 years for safe timestamp arithmetic, the in-memory session capacity at 10,000, collision retries at 20, and cleanup intervals between 1 millisecond and 1 day. The default capacity remains 1,000 and default collision retry count remains 10. Reassess these bounds with measured resource and load testing before deployment.
+Session configuration uses the five-minute pairing-code, 60-second approval, 30-second connection, and 15-minute inactivity defaults. The periodic cleanup interval defaults to 30 seconds. Provisional safety bounds cap pairing, approval, connection, and inactivity lifetimes at 1 hour, 10 minutes, 10 minutes, and 1 day respectively; cleanup intervals range from 1 second to 5 minutes. Capacity remains provisionally 1,000 sessions (configurable to 10,000), with 10 default code-generation attempts (maximum 20). These bounds and capacities are not measured production targets; reassess them with load testing.
 
-Both integration test runs were verified with 1 passed, 0 failed, and 0 skipped. The integration test uses an in-memory ASP.NET Core host; its HTTPS request URI does not test real TLS. Separately, the API was started with its HTTPS profile and `GET /health` returned HTTP 200 over HTTPS.
+Run the full Debug and Release solution test suites after building both configurations. The integration tests use an in-memory ASP.NET Core host; their HTTPS request URI does not test real TLS. Production HSTS behavior is covered by an HTTPS TestServer response, but this does not verify a deployed TLS termination setup.
 
 ### Run the API
 
@@ -214,7 +206,7 @@ dotnet run --project backend/src/DropLink.Api/DropLink.Api.csproj --launch-profi
 
 The local profile listens on `https://localhost:5001` and `http://localhost:5000`; HTTP redirects to HTTPS. Check the health endpoint at <https://localhost:5001/health>. It is intended to return HTTP 200 with `Healthy`. Real HTTPS requires a trusted development certificate.
 
-This scaffold has no sharing functionality yet. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
+The REST session lifecycle API is implemented, but peer-to-peer sharing functionality is not. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
 
 ### Run the frontend and backend together
 
@@ -231,11 +223,13 @@ cd frontend
 node --use-system-ca ./node_modules/vite/bin/vite.js
 ```
 
-The frontend is at `http://127.0.0.1:5173/`. The `/health` request is sent to the exact same-origin path and proxied by Vite to `https://localhost:5001/health`. Vite verifies the backend certificate (`secure: true`); do not disable TLS verification.
+The frontend is at `http://127.0.0.1:5173/`. Same-origin `/health` and `/api` requests are proxied by Vite to `https://localhost:5001`; TLS certificate verification remains enabled (`secure: true`). Session REST routes can be reached through `http://127.0.0.1:5173/api/...` without adding browser CORS configuration.
 
-In this Windows development environment, the ASP.NET Core HTTPS certificate is trusted by Windows, but the default Node.js Fetch trust did not include it (`DEPTH_ZERO_SELF_SIGNED_CERT`). `--use-system-ca` lets Node use the Windows system certificate store while keeping certificate verification enabled. The npm scripts remain available, but ordinary `npm run dev` and `npm run preview` may fail when proxying this HTTPS endpoint unless Node has appropriate certificate trust.
+In this Windows development environment, the ASP.NET Core HTTPS certificate is trusted by Windows, but the default Node.js trust store may not include it (`DEPTH_ZERO_SELF_SIGNED_CERT`). `--use-system-ca` lets Node use the system certificate store while keeping certificate verification enabled. Use these commands rather than disabling TLS verification or setting `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 
 Manually verify the backend response with `curl.exe -i https://localhost:5001/health`. The frontend health panel performs a manual check and expects HTTP 200, `text/plain`, and body `Healthy`. This is a basic API liveness response, not a comprehensive infrastructure readiness check. Frontend unit and component tests use mocked network responses and do not require the backend:
+
+Run these commands from the `frontend` directory:
 
 ```powershell
 npm run typecheck
@@ -244,14 +238,14 @@ npm test
 npm run build
 ```
 
-To preview the production build locally, run from `frontend`:
+To preview the production build locally with the same HTTPS trust settings, run from `frontend`:
 
 ```powershell
 npm run build
-node --use-system-ca ./node_modules/vite/bin/vite.js preview
+node --use-system-ca ./node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
-With Vite 8.4.2, preview inherits the configured development proxy unless `preview.proxy` is overridden. This local preview is not a production hosting solution. Production hosting must route a same-origin `/health` request to the backend, or use a separately approved cross-origin design. The frontend still has no session, pairing, authentication, SignalR, WebRTC, or file-transfer functionality. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by automated tests.
+The preview server also proxies `/health` and `/api` to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests to the backend or use a separately approved cross-origin design. The frontend still has no session, pairing, authentication, SignalR, WebRTC, or file-transfer interface. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by automated tests.
 
 ## Engineering methodology
 
@@ -263,8 +257,11 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- The internal session engine is not exposed to clients; public session endpoints and the pairing interface have not been implemented.
-- Internal credential, authorization, session-capacity and lifecycle controls are implemented and tested; HTTP authentication, transport-level controls, receiver-side content validation and production security configuration remain unimplemented.
+- The REST API exposes session lifecycle operations, but no user-facing pairing interface exists.
+- REST authentication, authorization, rate limiting, request limits, and HTTP security controls are implemented and covered by backend tests. They have not undergone an independent penetration test or production deployment review.
+- Session state and rate limits are in memory on one backend instance. Restart clears active sessions and rate-limit quotas; instances do not share state.
+- Hashed rate-limit bucket collisions may cause unrelated IPs or participants to share a quota. Forwarded headers are intentionally ignored; reverse-proxy IP configuration needs deployment-specific review.
+- A participant's connection report is not independent proof of WebRTC connectivity. SignalR, WebRTC, and content transfer are unimplemented.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.

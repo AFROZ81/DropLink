@@ -57,11 +57,48 @@ public sealed class InMemorySessionManager : ISessionManager
     }
     public SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential)
     {
-        lock (_gate) { var now = time.GetUtcNow(); Sweep(now); if (!_sessions.TryGetValue(sessionId, out var s)) return SessionOperationResult.Fail(SessionError.NotFound); var role = s.Creator?.ParticipantId == participantId ? ParticipantRole.Creator : ParticipantRole.Joiner; var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : s.JoinerPermission; if (s.Status != SessionStatus.Connecting || permission != ParticipantPermission.Approved || !Authorized(s, participantId, credential, role, permission)) return SessionOperationResult.Fail(SessionError.Unauthorized); if (!s.ReportConnected(role, now)) return SessionOperationResult.Fail(SessionError.InvalidState); return new(SessionError.None, s.Snapshot()); }
+        lock (_gate)
+        {
+            var now = time.GetUtcNow();
+            Sweep(now);
+            if (!_sessions.TryGetValue(sessionId, out var session)) return SessionOperationResult.Fail(SessionError.NotFound);
+            var role = session.Creator?.ParticipantId == participantId ? ParticipantRole.Creator : ParticipantRole.Joiner;
+            var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : session.JoinerPermission;
+            if (permission != ParticipantPermission.Approved || !Authorized(session, participantId, credential, role, permission))
+                return SessionOperationResult.Fail(SessionError.Unauthorized);
+            if (session.Status != SessionStatus.Connecting) return SessionOperationResult.Fail(SessionError.InvalidState);
+            if (!session.ReportConnected(role, now)) return SessionOperationResult.Fail(SessionError.InvalidState);
+            return new(SessionError.None, session.Snapshot());
+        }
     }
     public SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential)
     {
         lock (_gate) { var now = time.GetUtcNow(); Sweep(now); if (!_sessions.TryGetValue(sessionId, out var s)) return SessionOperationResult.Fail(SessionError.NotFound); var role = s.Creator?.ParticipantId == participantId ? ParticipantRole.Creator : ParticipantRole.Joiner; var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : s.JoinerPermission; if (!Authorized(s, participantId, credential, role, permission)) return SessionOperationResult.Fail(SessionError.Unauthorized); return new(SessionError.None, s.Snapshot()); }
+    }
+    public AuthenticatedParticipant? Authenticate(Guid sessionId, string? credential)
+    {
+        lock (_gate)
+        {
+            Sweep(time.GetUtcNow());
+            if (!_sessions.TryGetValue(sessionId, out var session) || session.Terminal) return null;
+            if (session.Creator is { } creator && credentials.Verify(credential, creator))
+                return new(session.Id, creator.ParticipantId, ParticipantRole.Creator, ParticipantPermission.Approved);
+            if (session.JoinerCredential is { } joiner && credentials.Verify(credential, joiner))
+                return new(session.Id, joiner.ParticipantId, ParticipantRole.Joiner, session.JoinerPermission);
+            return null;
+        }
+    }
+    public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential)
+    {
+        lock (_gate)
+        {
+            Sweep(time.GetUtcNow());
+            if (!_sessions.TryGetValue(sessionId, out var session)) return SessionOperationResult.Fail(SessionError.NotFound);
+            var role = session.Creator?.ParticipantId == participantId ? ParticipantRole.Creator : ParticipantRole.Joiner;
+            var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : session.JoinerPermission;
+            if (!Authorized(session, participantId, credential, role, permission)) return SessionOperationResult.Fail(SessionError.Unauthorized);
+            return new(SessionError.None, session.Snapshot());
+        }
     }
     public SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false)
     {

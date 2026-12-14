@@ -42,6 +42,8 @@ public sealed class SessionHostingTests
 
     [Theory]
     [InlineData("00:00:00")]
+    [InlineData("00:00:00.500")]
+    [InlineData("00:05:01")]
     [InlineData("2.00:00:00")]
     public void Unsupported_cleanup_intervals_are_rejected(string interval)
     {
@@ -52,9 +54,20 @@ public sealed class SessionHostingTests
     [Fact]
     public void Conservative_configuration_boundaries_are_accepted()
     {
-        var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { "DropLink:Sessions:MaximumSessions", "10000" }, { "DropLink:Sessions:CodeAttempts", "20" }, { "DropLink:Sessions:CleanupInterval", "1.00:00:00" } }).Build();
+        var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { "DropLink:Sessions:MaximumSessions", "10000" }, { "DropLink:Sessions:CodeAttempts", "20" }, { "DropLink:Sessions:CleanupInterval", "00:05:00" }, { "DropLink:Sessions:PairingCodeLifetime", "01:00:00" }, { "DropLink:Sessions:ApprovalLifetime", "00:10:00" }, { "DropLink:Sessions:ConnectionLifetime", "00:10:00" }, { "DropLink:Sessions:InactivityLifetime", "1.00:00:00" } }).Build();
         services.AddDropLinkSessions(config);
         Assert.Equal(10000, services.BuildServiceProvider().GetRequiredService<SessionOptions>().MaximumSessions);
+    }
+
+    [Theory]
+    [InlineData("PairingCodeLifetime", "01:00:01")]
+    [InlineData("ApprovalLifetime", "00:10:01")]
+    [InlineData("ConnectionLifetime", "00:10:01")]
+    [InlineData("InactivityLifetime", "1.00:00:01")]
+    public void Excessive_session_lifetimes_are_rejected(string option, string value)
+    {
+        var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { $"DropLink:Sessions:{option}", value } }).Build();
+        Assert.Throws<ArgumentOutOfRangeException>(() => services.AddDropLinkSessions(config));
     }
 
     [Fact]
@@ -90,6 +103,8 @@ public sealed class SessionHostingTests
         public SessionOperationResult Withdraw(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Connect(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Validate(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public AuthenticatedParticipant? Authenticate(Guid s, string? c) => null;
+        public SessionOperationResult ReadStatus(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Close(Guid s, Guid p, string? c, bool f = false) => SessionOperationResult.Fail(SessionError.InvalidState);
     }
 

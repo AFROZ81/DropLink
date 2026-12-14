@@ -19,7 +19,8 @@ public static class SessionServiceRegistration
             ReadInt(section, "CodeAttempts", defaults.CodeAttempts));
         options.Validate();
         var cleanup = ReadDuration(section, "CleanupInterval", TimeSpan.FromSeconds(30));
-        if (cleanup < TimeSpan.FromMilliseconds(1) || cleanup > TimeSpan.FromDays(1)) throw new InvalidOperationException("DropLink:Sessions:CleanupInterval must be between 1 millisecond and 1 day.");
+        // A one-second floor avoids a configuration-driven busy cleanup loop; five minutes bounds stale-state delay.
+        if (cleanup < TimeSpan.FromSeconds(1) || cleanup > TimeSpan.FromMinutes(5)) throw new InvalidOperationException("DropLink:Sessions:CleanupInterval must be between 1 second and 5 minutes.");
 
         services.AddSingleton(options);
         services.AddSingleton(TimeProvider.System);

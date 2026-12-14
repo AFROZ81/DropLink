@@ -10,5 +10,7 @@ public interface ISessionManager
     SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential);
     int CleanupExpiredSessions();
     SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential);
+    AuthenticatedParticipant? Authenticate(Guid sessionId, string? credential);
+    SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential);
     SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false);
 }
