@@ -24,7 +24,7 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed, and the five-project .NET 10 backend scaffold is in place. Manual verification confirmed successful restore, warning-free Debug and Release builds, and one passing integration health test in each configuration. The API exposes only `GET /health`, which returned HTTP 200 over HTTPS; the dependency audit reported no vulnerable packages. File sharing, authentication, session management, SignalR, WebRTC, and the frontend are not implemented.
+**Early development:** product planning and architecture are completed. The .NET 10 backend scaffold and an initial React, TypeScript, Vite, and Tailwind CSS frontend scaffold are in place. The frontend currently displays a development-status screen with one smoke test; sharing behavior is not implemented. The API exposes only `GET /health`. Manual backend verification and frontend commands are documented below.
 
 ## The problem
 
@@ -91,7 +91,7 @@ These are design intentions, not implemented or verified controls. DropLink does
 
 ## Current repository structure
 
-This is the current repository layout. Backend projects are scaffolds; product behavior and the frontend have not been implemented.
+This is the current repository layout. Backend projects are scaffolds, and the frontend contains only its initial application scaffold; product behavior has not been implemented.
 
 ```text
 .
@@ -124,6 +124,28 @@ This is the current repository layout. Backend projects are scaffolds; product b
     ├── 05-Use-Cases.md
     ├── 06-Security-and-Threat-Model.md
     └── 07-System-Architecture.md
+```
+
+Frontend scaffold:
+
+```text
+frontend/
+├── package.json
+├── package-lock.json
+├── index.html
+├── vite.config.ts
+├── eslint.config.js
+├── tsconfig.json
+├── tsconfig.app.json
+├── tsconfig.node.json
+└── src/
+    ├── App.tsx
+    ├── App.test.tsx
+    ├── main.tsx
+    ├── index.css
+    ├── vite-env.d.ts
+    └── test/
+        └── setup.ts
 ```
 
 ## Project documentation
@@ -184,6 +206,28 @@ The local profile listens on `https://localhost:5001` and `http://localhost:5000
 
 This scaffold has no sharing functionality yet. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
 
+### Run the frontend scaffold
+
+Prerequisites: Node.js **26.15.0** and npm **11.21.3**. From the repository root:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+The development server binds to `127.0.0.1:5173`. Available checks and production preview:
+
+```powershell
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm run preview
+```
+
+The preview server binds to `127.0.0.1:4173`. The current smoke test checks the heading and tagline only. The scaffold has no backend connection, session, pairing, authentication, SignalR, WebRTC, or transfer functionality. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by the smoke test.
+
 ## Engineering methodology
 
 DropLink uses a controlled AI-assisted workflow:
@@ -194,7 +238,7 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- Only the backend project foundation and health endpoint have been scaffolded; sharing application code has not started.
+- The backend foundation and health endpoint and the initial frontend scaffold are present; sharing application code has not started.
 - Security controls are designed but not implemented or verified.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
