@@ -66,6 +66,8 @@ public sealed class InMemorySessionManager : ISessionManager
             var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : session.JoinerPermission;
             if (permission != ParticipantPermission.Approved || !Authorized(session, participantId, credential, role, permission))
                 return SessionOperationResult.Fail(SessionError.Unauthorized);
+            if (session.Status == SessionStatus.Connected && session.HasReportedConnected(role))
+                return new(SessionError.None, session.Snapshot());
             if (session.Status != SessionStatus.Connecting) return SessionOperationResult.Fail(SessionError.InvalidState);
             if (!session.ReportConnected(role, now)) return SessionOperationResult.Fail(SessionError.InvalidState);
             return new(SessionError.None, session.Snapshot());
@@ -86,6 +88,46 @@ public sealed class InMemorySessionManager : ISessionManager
             if (session.JoinerCredential is { } joiner && credentials.Verify(credential, joiner))
                 return new(session.Id, joiner.ParticipantId, ParticipantRole.Joiner, session.JoinerPermission);
             return null;
+        }
+    }
+    public AuthenticatedParticipant? ResolveTicketParticipant(Guid sessionId, Guid participantId)
+    {
+        lock (_gate)
+        {
+            Sweep(time.GetUtcNow());
+            if (!_sessions.TryGetValue(sessionId, out var session) || session.Terminal) return null;
+            if (session.Creator?.ParticipantId == participantId)
+                return new(session.Id, participantId, ParticipantRole.Creator, ParticipantPermission.Approved);
+            if (session.JoinerId != participantId || session.JoinerCredential is null) return null;
+            if (session.Status == SessionStatus.AwaitingApproval && session.JoinerPermission == ParticipantPermission.Pending)
+                return new(session.Id, participantId, ParticipantRole.Joiner, ParticipantPermission.Pending);
+            if ((session.Status is SessionStatus.Connecting or SessionStatus.Connected) && session.JoinerPermission == ParticipantPermission.Approved)
+                return new(session.Id, participantId, ParticipantRole.Joiner, ParticipantPermission.Approved);
+            return null;
+        }
+    }
+    public SignalingParticipantContext? ResolveSignalingContext(Guid sessionId, Guid participantId)
+    {
+        lock (_gate)
+        {
+            Sweep(time.GetUtcNow());
+            if (!_sessions.TryGetValue(sessionId, out var session) ||
+                session.Status is not (SessionStatus.Connecting or SessionStatus.Connected) ||
+                session.Creator is not { } creator ||
+                session.JoinerCredential is not { } joiner ||
+                session.JoinerId is not { } joinerId ||
+                session.JoinerPermission != ParticipantPermission.Approved)
+                return null;
+
+            var creatorParticipant = new AuthenticatedParticipant(session.Id, creator.ParticipantId, ParticipantRole.Creator, ParticipantPermission.Approved);
+            var joinerParticipant = new AuthenticatedParticipant(session.Id, joinerId, ParticipantRole.Joiner, ParticipantPermission.Approved);
+            var sender = participantId == creator.ParticipantId ? creatorParticipant : participantId == joinerId ? joinerParticipant : null;
+            if (sender is null) return null;
+            var recipient = sender.Role == ParticipantRole.Creator ? joinerParticipant : creatorParticipant;
+            var signalingDeadline = session.Status == SessionStatus.Connecting
+                ? session.ConnectionDeadline ?? time.GetUtcNow()
+                : session.LastActivityAt + options.InactivityLifetime;
+            return new(session.Id, session.Status, session.ConnectionDeadline, signalingDeadline, sender, recipient);
         }
     }
     public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential)
@@ -109,16 +151,40 @@ public sealed class InMemorySessionManager : ISessionManager
         var stored = role == ParticipantRole.Creator ? s.Creator : s.JoinerCredential;
         return stored is not null && stored.SessionId == s.Id && stored.ParticipantId == pid && stored.Role == role && (role == ParticipantRole.Creator || s.JoinerPermission == permission) && !s.Terminal && credentials.Verify(token, stored);
     }
-    private void Sweep(DateTimeOffset now)
+    private void Sweep(DateTimeOffset now, List<SessionCleanupEvent>? transitions = null)
     {
         foreach (var s in _sessions.Values.ToArray())
         {
             if (s.Terminal) { _sessions.Remove(s.Id); RemoveCode(s.Id); continue; }
             // The original code deadline takes precedence over a pending approval deadline.
-            if ((s.Status is SessionStatus.WaitingForPeer or SessionStatus.AwaitingApproval) && now >= s.PairingCodeExpiresAt) { s.Terminate(SessionStatus.Expired, now); RemoveCode(s.Id); continue; }
-            if (s.Status == SessionStatus.AwaitingApproval && s.ApprovalDeadline <= now) { s.Withdraw(now); continue; }
-            if (s.Status == SessionStatus.Connecting && s.ConnectionDeadline <= now) { s.Terminate(SessionStatus.Failed, now); RemoveCode(s.Id); continue; }
-            if (s.Status != SessionStatus.Connecting && now - s.LastActivityAt >= options.InactivityLifetime) { s.Terminate(SessionStatus.Expired, now); RemoveCode(s.Id); }
+            if ((s.Status is SessionStatus.WaitingForPeer or SessionStatus.AwaitingApproval) && now >= s.PairingCodeExpiresAt)
+            {
+                var removedParticipantId = s.JoinerId;
+                s.Terminate(SessionStatus.Expired, now);
+                transitions?.Add(new(s.Snapshot(), removedParticipantId, "session_expired"));
+                RemoveCode(s.Id);
+                continue;
+            }
+            if (s.Status == SessionStatus.AwaitingApproval && s.ApprovalDeadline <= now)
+            {
+                var removedParticipantId = s.JoinerId;
+                s.Withdraw(now);
+                transitions?.Add(new(s.Snapshot(), removedParticipantId, "approval_expired"));
+                continue;
+            }
+            if (s.Status == SessionStatus.Connecting && s.ConnectionDeadline <= now)
+            {
+                s.Terminate(SessionStatus.Failed, now);
+                transitions?.Add(new(s.Snapshot(), null, "connection_timeout"));
+                RemoveCode(s.Id);
+                continue;
+            }
+            if (s.Status != SessionStatus.Connecting && now - s.LastActivityAt >= options.InactivityLifetime)
+            {
+                s.Terminate(SessionStatus.Expired, now);
+                transitions?.Add(new(s.Snapshot(), null, "inactivity_expired"));
+                RemoveCode(s.Id);
+            }
         }
         foreach (var s in _sessions.Values.Where(s => s.Terminal).ToArray()) _sessions.Remove(s.Id);
     }
@@ -126,5 +192,15 @@ public sealed class InMemorySessionManager : ISessionManager
     public int CleanupExpiredSessions()
     {
         lock (_gate) { var before = _sessions.Count; Sweep(time.GetUtcNow()); return before - _sessions.Count; }
+    }
+
+    public IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents()
+    {
+        lock (_gate)
+        {
+            var transitions = new List<SessionCleanupEvent>();
+            Sweep(time.GetUtcNow(), transitions);
+            return transitions;
+        }
     }
 }

@@ -96,7 +96,9 @@ public sealed class SessionHostingTests
     private sealed class CleanupSpy : ISessionManager
     {
         public int Count; public TaskCompletionSource Invoked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously); public TaskCompletionSource InvokedTwice { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public int CleanupExpiredSessions() { var count = Interlocked.Increment(ref Count); if (count >= 1) Invoked.TrySetResult(); if (count >= 2) InvokedTwice.TrySetResult(); return 0; }
+        public int CleanupExpiredSessions() { RecordCleanup(); return 0; }
+        public IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents() { RecordCleanup(); return []; }
+        private void RecordCleanup() { var count = Interlocked.Increment(ref Count); if (count >= 1) Invoked.TrySetResult(); if (count >= 2) InvokedTwice.TrySetResult(); }
         public SessionOperationResult Create() => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Join(string? code) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Approve(Guid s, Guid a, Guid p, string? c, bool b) => SessionOperationResult.Fail(SessionError.InvalidState);
@@ -104,6 +106,8 @@ public sealed class SessionHostingTests
         public SessionOperationResult Connect(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Validate(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public AuthenticatedParticipant? Authenticate(Guid s, string? c) => null;
+        public AuthenticatedParticipant? ResolveTicketParticipant(Guid s, Guid p) => null;
+        public SignalingParticipantContext? ResolveSignalingContext(Guid s, Guid p) => null;
         public SessionOperationResult ReadStatus(Guid s, Guid p, string? c) => SessionOperationResult.Fail(SessionError.InvalidState);
         public SessionOperationResult Close(Guid s, Guid p, string? c, bool f = false) => SessionOperationResult.Fail(SessionError.InvalidState);
     }

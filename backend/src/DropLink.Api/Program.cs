@@ -1,5 +1,8 @@
 using DropLink.Api.Sessions;
+using DropLink.Api.RealTime;
+using DropLink.Core.Sessions;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Http.Connections;
 using System.Buffers;
 using System.Text.Json;
 using System.Threading.RateLimiting;
@@ -8,6 +11,16 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddDropLinkSessions(builder.Configuration);
 builder.Services.AddDropLinkHttpSecurity(builder.Configuration);
+builder.Services.AddSingleton(sp => SignalRConnectionOptions.FromConfiguration(
+    builder.Configuration, sp.GetRequiredService<DropLink.Core.Sessions.SessionOptions>().MaximumSessions));
+builder.Services.AddSingleton<IConnectionTicketStore>(sp => new InMemoryConnectionTicketStore(
+    sp.GetRequiredService<SignalRConnectionOptions>().MaximumConnections,
+    sp.GetRequiredService<TimeProvider>(),
+    sp.GetRequiredService<ISessionManager>()));
+builder.Services.AddSingleton(sp => new ParticipantConnectionRegistry(
+    sp.GetRequiredService<SignalRConnectionOptions>().MaximumConnections));
+builder.Services.AddSingleton<SessionSignalingRelay>();
+builder.Services.AddSingleton<SessionNotificationPublisher>();
 
 builder.Services.AddControllers();
 builder.Services.Configure<Microsoft.AspNetCore.Mvc.ApiBehaviorOptions>(options =>
@@ -25,8 +38,20 @@ builder.Services.Configure<Microsoft.AspNetCore.Mvc.ApiBehaviorOptions>(options 
     });
 builder.Services.AddHealthChecks();
 builder.Services.AddAuthentication(SessionAuthenticationDefaults.Scheme)
-    .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, SessionBearerHandler>(SessionAuthenticationDefaults.Scheme, _ => { });
-builder.Services.AddAuthorization();
+    .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, SessionBearerHandler>(SessionAuthenticationDefaults.Scheme, _ => { })
+    .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, SessionTicketAuthenticationHandler>(SessionHubAuthorization.AuthenticationScheme, _ => { });
+builder.Services.AddAuthorization(options => options.AddPolicy(SessionHubAuthorization.Policy, policy =>
+    policy.AddAuthenticationSchemes(SessionHubAuthorization.AuthenticationScheme).RequireAuthenticatedUser()));
+builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+builder.Services.AddSignalR(options =>
+{
+    options.EnableDetailedErrors = false;
+    options.MaximumReceiveMessageSize = 32 * 1024;
+    options.MaximumParallelInvocationsPerClient = 1;
+    options.HandshakeTimeout = TimeSpan.FromSeconds(15);
+    options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+    options.ClientTimeoutInterval = TimeSpan.FromSeconds(30);
+});
 
 var app = builder.Build();
 
@@ -59,6 +84,13 @@ app.Use(async (context, next) =>
         context.Response.Headers.CacheControl = "no-store";
     }
 
+    await next();
+});
+
+app.UseWebSockets();
+app.Use(async (context, next) =>
+{
+    SessionTicketTransport.CaptureAndRedact(context);
     await next();
 });
 
@@ -121,12 +153,27 @@ app.Use(async (context, next) =>
     await next();
 });
 
+var signalRConnectionOptions = app.Services.GetRequiredService<SignalRConnectionOptions>();
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.Equals("/hubs/session", StringComparison.OrdinalIgnoreCase) &&
+        context.WebSockets.IsWebSocketRequest &&
+        !signalRConnectionOptions.AllowsOrigin(context.Request.Headers.Origin.ToString()))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+
+    await next();
+});
+
 app.UseRouting();
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapHub<SessionHub>("/hubs/session", options => options.Transports = HttpTransportType.WebSockets);
 app.MapHealthChecks("/health");
 
 static async Task WriteRequestTooLarge(HttpContext context)

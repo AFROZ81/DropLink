@@ -23,7 +23,12 @@ public sealed record JoinSessionResponse(Guid SessionId, Guid ParticipantId, str
     public override string ToString() => $"{nameof(JoinSessionResponse)} {{ SessionId = {SessionId}, ParticipantId = {ParticipantId}, Status = {Status}, Permission = {Permission} }}";
 }
 
-public sealed record SessionStatusResponse(Guid SessionId, string Status, Guid ParticipantId, string Role, string Permission, DateTimeOffset CreatedAt, Guid? PendingParticipantId = null)
+public sealed record SessionStatusResponse(Guid SessionId, string Status, Guid ParticipantId, string Role, string Permission, DateTimeOffset CreatedAt, long Revision, Guid? PendingParticipantId = null)
 {
     public override string ToString() => $"{nameof(SessionStatusResponse)} {{ SessionId = {SessionId}, Status = {Status}, ParticipantId = {ParticipantId}, Role = {Role}, Permission = {Permission} }}";
+}
+
+public sealed record ConnectionTicketResponse(string Ticket, DateTimeOffset ExpiresAt)
+{
+    public override string ToString() => $"{nameof(ConnectionTicketResponse)} {{ ExpiresAt = {ExpiresAt} }}";
 }

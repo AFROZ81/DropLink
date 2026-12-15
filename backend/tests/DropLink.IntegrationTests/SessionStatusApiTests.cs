@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using DropLink.Api.Sessions;
+using DropLink.Api.RealTime;
 using DropLink.Core.Sessions;
 using DropLink.Infrastructure.Sessions;
 using Microsoft.AspNetCore.Http;
@@ -26,10 +27,35 @@ public sealed class SessionStatusApiTests
         using var creatorJson=JsonDocument.Parse(await creatorResponse.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal(HttpStatusCode.OK,creatorResponse.StatusCode);Assert.Equal(creator.ParticipantId.ToString(),creatorJson.RootElement.GetProperty("participantId").GetString());
         Assert.Equal("Creator",creatorJson.RootElement.GetProperty("role").GetString());Assert.Equal("no-store",creatorResponse.Headers.CacheControl!.ToString());
+        Assert.Equal(f.Factory.Services.GetRequiredService<ISessionManager>().ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Revision,
+            creatorJson.RootElement.GetProperty("revision").GetInt64());
         using var joinResponse=await Status(client,join.SessionId,join.Credential);var body=await joinResponse.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
         using var joinJson=JsonDocument.Parse(body);Assert.Equal("Pending",joinJson.RootElement.GetProperty("permission").GetString());
         Assert.Equal(join.ParticipantId.ToString(),joinJson.RootElement.GetProperty("participantId").GetString());
         Assert.DoesNotContain("credential",body,StringComparison.OrdinalIgnoreCase);Assert.DoesNotContain("verifier",body,StringComparison.OrdinalIgnoreCase);Assert.DoesNotContain("pairingCode",body,StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Duplicate_connection_confirmation_preserves_revision_and_activity_time()
+    {
+        using var f = Create();
+        using var client = f.Factory.CreateClient(ClientOptions);
+        var creator = await CreateSession(client);
+        var joiner = await Join(client, creator.Code);
+        var manager = f.Factory.Services.GetRequiredService<ISessionManager>();
+        Assert.True(manager.Approve(creator.SessionId, creator.ParticipantId, joiner.ParticipantId, creator.Credential, true).Succeeded);
+        Assert.True(manager.Connect(creator.SessionId, creator.ParticipantId, creator.Credential).Succeeded);
+        Assert.True(manager.Connect(joiner.SessionId, joiner.ParticipantId, joiner.Credential).Succeeded);
+        var before = manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+        f.Clock.Advance(TimeSpan.FromSeconds(10));
+
+        using var duplicate = await Lifecycle(client, creator, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, duplicate.StatusCode);
+        using var duplicateJson = JsonDocument.Parse(await duplicate.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var after = manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+        Assert.Equal(before.Revision, after.Revision);
+        Assert.Equal(before.LastActivityAt, after.LastActivityAt);
+        Assert.Equal(before.Revision, duplicateJson.RootElement.GetProperty("revision").GetInt64());
     }
 
     [Fact]
@@ -57,7 +83,8 @@ public sealed class SessionStatusApiTests
     [Fact]
     public void Controller_generated_authentication_failure_sets_bearer_challenge()
     {
-        var controller = new SessionsController(new InMemorySessionManager(SessionOptions.Default, new TestClock(), new Codes(), new CryptographicCredentialService()))
+        var manager = new InMemorySessionManager(SessionOptions.Default, new TestClock(), new Codes(), new CryptographicCredentialService());
+        var controller = new SessionsController(manager, new InMemoryConnectionTicketStore(2000, new TestClock(), manager))
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
         };
@@ -101,6 +128,8 @@ public sealed class SessionStatusApiTests
     {using var request=JsonContent.Create(new{pairingCode=code});using var response=await client.PostAsync("/api/sessions/join",request,TestContext.Current.CancellationToken);using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));var e=json.RootElement;return new(e.GetProperty("sessionId").GetGuid(),e.GetProperty("participantId").GetGuid(),e.GetProperty("credential").GetString()!,code);}
     private static Task<HttpResponseMessage> Status(HttpClient client,Guid id,string token)
     {var request=new HttpRequestMessage(HttpMethod.Get,$"/api/sessions/{id}");request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",token);return client.SendAsync(request,TestContext.Current.CancellationToken);}
+    private static Task<HttpResponseMessage> Lifecycle(HttpClient client, SessionData actor, string operation, object? body)
+    {var request=new HttpRequestMessage(HttpMethod.Post,$"/api/sessions/{actor.SessionId}/{operation}");request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",actor.Credential);if(body is not null)request.Content=JsonContent.Create(body);return client.SendAsync(request,TestContext.Current.CancellationToken);}
     private static void AssertBearerChallenge(HttpResponseMessage response)
     {
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);

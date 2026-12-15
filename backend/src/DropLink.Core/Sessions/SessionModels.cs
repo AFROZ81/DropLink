@@ -6,7 +6,9 @@ public enum ParticipantPermission { Pending, Approved }
 public enum SessionError { None, InvalidInput, NotFound, CapacityReached, CodeUnavailable, Unauthorized, InvalidState, Expired, Conflict }
 public sealed record ParticipantSnapshot(Guid ParticipantId, ParticipantRole Role, ParticipantPermission Permission);
 public sealed record AuthenticatedParticipant(Guid SessionId, Guid ParticipantId, ParticipantRole Role, ParticipantPermission Permission);
-public sealed record SessionSnapshot(Guid SessionId, SessionStatus Status, DateTimeOffset CreatedAt, DateTimeOffset PairingCodeExpiresAt, DateTimeOffset LastActivityAt, ParticipantSnapshot Creator, ParticipantSnapshot? Joiner, DateTimeOffset? ApprovalDeadline, DateTimeOffset? ConnectionDeadline);
+public sealed record SignalingParticipantContext(Guid SessionId, SessionStatus Status, DateTimeOffset? ConnectionDeadline, DateTimeOffset SignalingDeadline, AuthenticatedParticipant Sender, AuthenticatedParticipant Recipient);
+public sealed record SessionSnapshot(Guid SessionId, SessionStatus Status, DateTimeOffset CreatedAt, DateTimeOffset PairingCodeExpiresAt, DateTimeOffset LastActivityAt, ParticipantSnapshot Creator, ParticipantSnapshot? Joiner, DateTimeOffset? ApprovalDeadline, DateTimeOffset? ConnectionDeadline, long Revision = 0);
+public sealed record SessionCleanupEvent(SessionSnapshot Session, Guid? RemovedParticipantId, string Reason);
 public sealed record IssuedParticipantCredential(Guid SessionId, Guid ParticipantId, string Credential, SessionSnapshot Session)
 {
     public override string ToString() => $"{nameof(IssuedParticipantCredential)} {{ SessionId = {SessionId}, ParticipantId = {ParticipantId} }}";

@@ -4,11 +4,11 @@ Version: 0.1 | Status: Implemented local-development API; production deployment 
 
 ## 1. Scope and overview
 
-This document describes the current ASP.NET Core implementation. It covers temporary session creation and joining, participant authentication, status, and session lifecycle operations. It does not describe proposed SignalR, WebRTC, or content-transfer endpoints; those features are not implemented.
+This document describes the current ASP.NET Core implementation. It covers temporary session creation and joining, participant authentication, status, session lifecycle operations, short-lived SignalR connection authentication, best-effort session notifications, and bounded WebRTC signaling metadata. Browser peer connections and content-transfer operations are not implemented.
 
-Local HTTPS base URL: `https://localhost:5001`. The local HTTP endpoint on port 5000 redirects to HTTPS. Vite development and preview servers proxy same-origin `/api` requests to the HTTPS API; see [Getting started](../README.md#getting-started).
+Local HTTPS base URL: `https://localhost:5001`. The local HTTP endpoint on port 5000 redirects to HTTPS. Vite development and preview servers proxy same-origin `/api` requests and the WebSocket-only `/hubs/session` endpoint to the HTTPS API; the proxy retains certificate verification and the browser's original `Origin` header. See [Getting started](../README.md#getting-started).
 
-The API uses temporary, bounded, single-process in-memory session state. It has no required database, permanent account record, transfer history, or content storage. A backend restart clears sessions and rate-limit quotas.
+The API uses temporary, bounded, single-process in-memory session state. It has no required database, permanent account record, transfer history, or content storage. A backend restart clears sessions and rate-limit quotas. The complete implemented SignalR ticket, notification, hub method, and signaling schemas are documented in [09-SignalR-and-WebRTC-Signaling.md](09-SignalR-and-WebRTC-Signaling.md).
 
 The REST API supports the session management path associated with FR-002, FR-004, FR-005, FR-013, FR-014, and FR-016. Relevant abuse and privacy requirements include NFR-001, NFR-011, and NFR-012; relevant session rules include BR-002–BR-018. This API does not complete the broader product requirements for sharing, consent to content, transfer progress, or cancellation.
 
@@ -27,6 +27,8 @@ Create and join return a raw participant credential once. Store it only as neede
 Successful and failed `/api` responses set `Cache-Control: no-store`. The API sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`. Non-Development environments add HSTS and use generic exception responses; HTTP is redirected to HTTPS. No wildcard CORS policy is configured.
 
 Every **401 Unauthorized** response includes `WWW-Authenticate: Bearer`, including authentication challenges and controller-generated authentication failures. The response body remains generic Problem Details with the stable `authentication_required` code.
+
+SignalR does not accept the primary participant credential. The authenticated REST endpoint below issues a one-use, 30-second connection ticket. The future browser SignalR client must use WebSockets with negotiation skipped; the server maps no other SignalR transport. The ticket is passed only as the `access_token` query value on the exact `/hubs/session` WebSocket upgrade, together with its non-secret `sessionId`. It is consumed only on that WebSocket request, is verifier-backed in memory, and is rechecked against current participant membership. A wrong session, replay, expiry or revoked participant is rejected. The query ticket is removed from the application request query before subsequent middleware, and ASP.NET Core hosting request logs at Information level are suppressed to avoid logging request URLs. A short-lived ticket in a URL still has residual exposure risk. Production proxy, hosting and diagnostic log behavior must be separately verified and configured to redact query strings.
 
 ## 3. Endpoints
 
@@ -89,6 +91,7 @@ Requires the credential of a participant in `{id}`. Returns **200 OK** with only
   "role": "Creator",
   "permission": "Approved",
   "createdAt": "2026-12-14T12:00:00+00:00",
+  "revision": 4,
   "pendingParticipantId": "1cb81c78-eab4-41bd-a04d-3e46c0191e3e"
 }
 ```
@@ -119,6 +122,7 @@ Approval returns the creator-scoped response shape below with the promoted parti
   "role": "Creator",
   "permission": "Approved",
   "createdAt": "2026-12-14T12:00:00+00:00",
+  "revision": 5,
   "pendingParticipantId": null
 }
 ```
@@ -143,11 +147,12 @@ Requires an approved participant credential. Each approved participant reports i
   "role": "Joiner",
   "permission": "Approved",
   "createdAt": "2026-12-14T12:00:00+00:00",
+  "revision": 6,
   "pendingParticipantId": null
 }
 ```
 
-These reports are participant claims. They are not independent proof that a WebRTC connection exists or that a peer is reachable. WebRTC and SignalR have not been implemented.
+These reports are participant claims. They are not independent proof that a WebRTC connection exists or that a peer is reachable. Repeating a report after that participant has already reported is idempotent: it returns current status without advancing revision or changing activity timestamps. Both participant reports remain required to reach `Connected`.
 
 ### 3.7 Close a session
 
@@ -156,6 +161,39 @@ These reports are participant claims. They are not independent proof that a WebR
 Requires an approved participant credential. Success returns **200 OK** with the caller-scoped terminal status. The session is closed and its credentials are revoked. Terminal states cannot be reopened.
 
 The response has the same status shape shown above, with `status` set to `Closed`.
+
+### 3.8 Issue a temporary SignalR connection ticket
+
+`POST /api/sessions/{id}/connection-ticket`
+
+Requires the participant's primary credential in the `Authorization` header. The endpoint revalidates the credential, session membership, role, permission and lifecycle state. Both the creator and current pending participant may receive a ticket so the pending participant can receive pairing coordination when those hub operations are added. Ticket issuance does not extend session inactivity.
+
+On success the API returns **200 OK** with `Cache-Control: no-store`:
+
+```json
+{
+  "ticket": "<temporary-connection-ticket>",
+  "expiresAt": "2026-12-15T12:00:30+00:00"
+}
+```
+
+Tickets contain 256 bits of cryptographically random material encoded as canonical unpadded Base64URL. The server stores only a SHA-256 verifier, bound to the session and participant. There is at most one outstanding ticket per participant; issuing another invalidates its predecessor. Tickets are atomically consumed once and current membership is rechecked. Rejection, withdrawal, and session termination revoke outstanding tickets. Ticket and connection registry capacity is bounded to twice the configured maximum session count. Expired and invalid tickets are cleaned during ticket operations and the existing periodic session cleanup.
+
+### 3.9 Session SignalR hub
+
+The hub endpoint is `/hubs/session`. Connection authentication requires a ticket issued by section 3.8. The `access_token` URL value is accepted only for a WebSocket `GET` at this exact endpoint; the REST participant credential is not accepted by this authentication scheme. Negotiation and unrelated requests do not consume tickets, but a ticket is spent before the SignalR protocol handshake and cannot be reused if that handshake fails. Clients must use WebSockets and skip negotiation. The hub exposes only the `SendOffer`, `SendAnswer` and `SendIceCandidate` application methods. It sends typed `PairingRequested`, `PairingApproved`, `PairingRejected`, `PairingWithdrawn`, `SessionStateChanged`, `SessionTerminated`, `OfferReceived`, `AnswerReceived` and `IceCandidateReceived` events. Lifecycle events follow successful REST operations and applicable background cleanup transitions. Signaling events are sent only to the other currently approved participant through the bounded connection registry; callers cannot select a recipient or connection ID. Event payloads include the session, negotiation and server-derived sender identifiers as applicable, never credentials, tickets, verifiers or pairing codes. A terminal event may be attempted once on the exact previously authenticated connection after its registry binding is removed. Delivery is time-bounded; the server then aborts the physical SignalR connection even if delivery fails. Signaling delivery uses the exact sender and recipient bindings and is cancelled when either binding is revoked where the transport supports cancellation. An already transmitted message cannot be retracted. A client can miss the terminal event because SignalR send completion does not confirm receipt and the connection is aborted without an acknowledgement exchange. The event does not authorize later messages.
+
+Signaling is limited to the initial negotiation. While the session is `Connecting`, the creator may send one SDP offer and the approved joiner may send one answer for that accepted offer. Either approved participant may relay ICE candidates for that negotiation while `Connecting` and after reaching `Connected`, so late candidates from the same initial ICE gathering can be delivered. Once `Connected`, new offers, answers, renegotiation, and ICE restart are rejected. Repeated offers and answers are rejected deterministically; repeated ICE candidates are relayed again and do not advance negotiation state or extend session inactivity. Stale negotiation identifiers are rejected. Signaling never marks a session `Connected`; the existing bilateral connection reports remain authoritative.
+
+The backend keeps at most one small negotiation record per active session, containing participant/negotiation identifiers, transition flags and a deadline, never SDP or candidate text. Before `Connected`, it is bounded by the connection deadline; after a completed offer/answer reaches `Connected`, it is bounded by the session's existing inactivity deadline. It is removed when the session terminates or the applicable deadline expires. The per-participant rolling rate window is bounded by session participant capacity and expires after one minute of inactivity.
+
+Each hub invocation completes with `{ "succeeded": true, "errorCode": null }` or `{ "succeeded": false, "errorCode": "..." }`. Stable error codes include `signaling_unauthorized`, `signaling_invalid_state`, `invalid_signaling_payload`, `signaling_payload_too_large`, `signaling_rate_limited`, `negotiation_conflict`, `stale_negotiation`, `duplicate_offer`, `duplicate_answer`, `signaling_peer_unavailable`, and `signaling_capacity_reached`. They contain no exception details. Field-level request JSON converters are scoped to signaling request DTOs; notification contract serialization remains compatible.
+
+SDP is limited to 16 KiB UTF-8 and must have a basic `v=0` session line. An ICE candidate string is limited to 2 KiB UTF-8 and includes `sdpMid` and/or a nonnegative `sdpMLineIndex`; `sdpMid` is limited to 256 UTF-8 bytes. The end-of-candidates marker is represented by an empty candidate string with its media identifier. Malformed Unicode, control characters, missing fields and oversized payloads are rejected. Each participant is limited to 120 signaling invocations in a rolling one-minute window; reconnecting or obtaining another ticket does not reset that window. The existing SignalR receive-message limit is 32 KiB. Raw SDP and candidates are not retained or logged.
+
+Notifications and signaling are best-effort. They have no durable queue or history, and a disconnected recipient can miss a message. A signaling call fails with a stable unavailable error when the peer connection is not currently registered. SignalR send completion does not prove browser receipt or successful peer connectivity. State notifications and authenticated REST status responses include the authoritative session revision so clients can ignore stale or duplicate updates and reconcile against REST. Status is authoritative while the session remains in memory. Once terminal lifecycle handling removes a session, no history remains; former participants receive an unavailable or unauthorized response and cannot retrieve a terminal snapshot. A future frontend must treat authentication failure as requiring credential/session invalidation, treat unavailable sessions as terminal for that client, and compare notification revisions with REST status before applying state. Because initial offers and answers have no durable replay, a client that disconnects or misses either message during negotiation must fail closed, close its peer connection, and require a new session. No implicit renegotiation or ICE restart is performed. If cancellation occurs during an offer or answer delivery, the pending negotiation record is removed; if delivery had already reached the peer, the server cannot retract it. Successful session operations are not rolled back when lifecycle notification delivery fails; sanitized delivery failures are logged.
+
+WebSocket origins must exactly match an origin configured under `DropLink:SignalR:TrustedOrigins`. No origins are trusted by default, and wildcard values are invalid. For local development only, configure `http://127.0.0.1:5173` and `http://127.0.0.1:4173`; do not add these origins to production configuration. Production origins should use HTTPS. The in-memory connection registry permits one active connection per participant and is bounded by twice the configured maximum session count. Connection establishment does not change the session lifecycle state. HTTP request limits apply to HTTP requests only and do not rate-limit individual WebSocket messages. Application and Vite proxy diagnostics redact the temporary `access_token`; reverse proxies, hosting providers, and external telemetry may still log the original query string and require separate redaction configuration.
 
 ## 4. Participant permissions
 
@@ -166,6 +204,7 @@ The response has the same status shape shown above, with `status` set to `Closed
 | Withdraw own pending request | No | Yes | No |
 | Report connection established | During `Connecting` | No | During `Connecting` |
 | Close session | Yes | No | Yes |
+| Issue a temporary connection ticket | Yes | Yes | Yes |
 
 Every protected call is checked against the credential, session membership, participant identity, role, permission, resource and current lifecycle state. A connection ID, participant ID, or pairing code alone is never authorization.
 
@@ -223,6 +262,8 @@ Fixed one-minute windows have no queue. Current provisional defaults and accepte
 
 Global and IP limits are enforced before reading session request bodies and before bearer credential verification. Creation and pairing policies are applied to their anonymous endpoints. The authenticated operation policy runs after authentication and partitions using the verified participant ID. Rate-limit memory is bounded to one global bucket, up to 3 × 1,024 hashed IP-policy buckets (global, creation, and pairing), and 4,096 hashed participant buckets. Queue capacity is zero.
 
+The same pre-authentication global and per-IP limits cover hub negotiation and WebSocket upgrade HTTP requests. They apply once per HTTP request and do not limit SignalR invocations or individual WebSocket messages; those controls remain a later design task.
+
 Hashed bucket collisions can cause unrelated clients to share a quota. Limits are in-process and reset after application restart; they are not shared across multiple instances. Forwarded headers, including `X-Forwarded-For`, are intentionally not trusted. Behind a reverse proxy the observed remote address may be the proxy address; production proxy configuration and per-client rate-limit behavior require deployment-specific review.
 
 All session API requests are limited to **4,096 bytes**, including bodies without `Content-Length`. The bounded body reader rejects oversized payloads before model binding. This REST limit does not apply to a future WebRTC DataChannel; that functionality is not implemented.
@@ -242,6 +283,8 @@ No secrets belong in configuration. Values are read from `DropLink:Sessions:*`:
 | `CleanupInterval` | `00:00:30` | `00:00:01`–`00:05:00` |
 
 Lifetime and capacity ceilings are provisional operational safeguards, not measured production defaults. The capacity and retry defaults also remain provisional. Startup fails for values outside supported bounds.
+
+`DropLink:SignalR:TrustedOrigins` is a list of explicit origins (for example, `https://app.example`). It has no default trusted origin; WebSocket connections are rejected until an origin is configured. Entries cannot include wildcard hosts, paths, query strings, or fragments. For local development, set `DropLink__SignalR__TrustedOrigins__0=http://127.0.0.1:5173` and `DropLink__SignalR__TrustedOrigins__1=http://127.0.0.1:4173` in the backend process environment only. Do not put these origins in shared or production configuration.
 
 ## 9. Local examples
 
@@ -273,7 +316,7 @@ curl --include 'https://localhost:5001/api/sessions/00000000-0000-4000-8000-0000
   --header 'Authorization: Bearer <participant-credential>'
 ```
 
-Use a trusted local HTTPS certificate. Do not place credentials in URLs or shell history in shared environments. For browser development, Vite proxies same-origin `/api` calls to the HTTPS backend and retains certificate verification; the Node process must trust the local development certificate. See the README for the Node system-CA startup commands.
+Use a trusted local HTTPS certificate. Never place the primary participant credential in a URL or shared shell history. The short-lived SignalR ticket is the only credential permitted in the hub WebSocket query and remains sensitive. For browser development, Vite proxies same-origin `/api` calls to the HTTPS backend and retains certificate verification; the Node process must trust the local development certificate. See the README for the Node system-CA startup commands.
 
 ## 10. Known limitations
 
@@ -283,6 +326,7 @@ Use a trusted local HTTPS certificate. Do not place credentials in URLs or shell
 - Fixed windows can allow boundary bursts. There are no queued requests, adaptive limits, code-specific partitions, or shared quotas across instances.
 - The exact limits are provisional and have not been load-tested against production traffic.
 - HTTPS/HSTS behavior is configured, but local integration hosts do not establish production TLS or deployment correctness.
+- Application request URL logging is suppressed and the hub ticket is removed from the application query before later middleware. Reverse-proxy, hosting-provider and external diagnostic logs have not been verified and must redact query strings.
 - Participant connection reports are not independent proof of WebRTC connectivity.
-- SignalR, WebRTC, transfer admission, receiver consent, file/text/link transfer, transfer progress, and transfer cancellation remain unimplemented.
+- SignalR connection authentication, best-effort lifecycle notifications, and the bounded initial WebRTC signaling relay are implemented. Browser peer connections, STUN/TURN configuration, DataChannels, transfer admission, receiver consent, file/text/link transfer, transfer progress, and transfer cancellation remain unimplemented.
 - No production deployment, penetration test, real-network connectivity test, or browser compatibility certification is claimed.
