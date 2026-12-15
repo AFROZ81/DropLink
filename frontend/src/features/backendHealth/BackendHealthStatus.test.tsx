@@ -57,9 +57,9 @@ describe("BackendHealthStatus", () => {
     render(<BackendHealthStatus />);
 
     fireEvent.click(screen.getByRole("button", { name: "Check backend" }));
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await screen.findByText(
       "Backend is unavailable. Confirm the local API is running, then retry.",
-    );
+    )).toHaveAttribute("role", "status");
 
     fireEvent.click(screen.getByRole("button", { name: "Retry check" }));
     await waitFor(() =>

@@ -1,6 +1,28 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { StrictMode } from "react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+
+const realtimeMock = vi.hoisted(() => ({ start: vi.fn() }));
+
+vi.mock("./features/session/realtime/sessionRealtimeClient", () => ({
+  SessionRealtimeClient: class {
+    start(options: { sessionId: string }) {
+      realtimeMock.start(options);
+      return Promise.resolve({ connected: false, failure: "connection_failed" });
+    }
+    stop() { return Promise.resolve(true); }
+  },
+}));
+
+const sessionId = "11111111-1111-4111-8111-111111111111";
+const participantId = "22222222-2222-4222-8222-222222222222";
+const pendingParticipantId = "33333333-3333-4333-8333-333333333333";
+const created = { sessionId, participantId, credential: "A".repeat(43), pairingCode: "001234", expiresAt: "2030-01-01T00:05:00Z", status: "WaitingForPeer" };
+let statusPayload: Record<string, unknown>;
+const statusResponse = () => new Response(JSON.stringify(statusPayload), { status: 200, headers: { "Content-Type": "application/json" } });
+
+afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe("App", () => {
   it("renders the DropLink heading and tagline", () => {
@@ -14,5 +36,113 @@ describe("App", () => {
     ).toBeInTheDocument();
 
     expect(screen.getByText("Connect. Share. Done.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Start sharing" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Join session" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Backend connectivity" })).toBeInTheDocument();
   });
+
+  it("creates and reconciles a backend-shaped creator session without resetting health in StrictMode", async () => {
+    const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+    const createPayload = {
+      sessionId,
+      participantId,
+      credential: "A".repeat(43),
+      pairingCode: "001234",
+      expiresAt,
+      status: "WaitingForPeer",
+    };
+    const authoritativeStatus = {
+      sessionId,
+      status: "WaitingForPeer",
+      participantId,
+      role: "Creator",
+      permission: "Approved",
+      createdAt: new Date().toISOString(),
+      revision: 1,
+      pendingParticipantId: null,
+    };
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const responseStatuses: number[] = [];
+    const respond = (body: string, status: number, contentType: string) => {
+      const response = new Response(body, { status, headers: { "Content-Type": contentType } });
+      responseStatuses.push(response.status);
+      return response;
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url === "/health") {
+        return respond("Healthy", 200, "text/plain");
+      }
+      if (url === "/api/sessions" && init?.method === "POST") {
+        return respond(JSON.stringify(createPayload), 201, "application/json");
+      }
+      if (url === `/api/sessions/${sessionId}` && init?.method === "GET") {
+        return respond(JSON.stringify(authoritativeStatus), 200, "application/json");
+      }
+      throw new Error("Unexpected test request");
+    }));
+
+    render(<StrictMode><App /></StrictMode>);
+    fireEvent.click(screen.getByRole("button", { name: "Check backend" }));
+    expect(await screen.findByText("Backend is available.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create session" }));
+
+    expect(await screen.findByRole("heading", { name: "Waiting for another device" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Pairing code")).toHaveTextContent("001234");
+    expect(screen.getByText(/Code valid for about/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeEnabled();
+    expect(screen.getByText("Backend is available.")).toBeInTheDocument();
+
+    await waitFor(() => expect(realtimeMock.start).toHaveBeenCalledWith(expect.objectContaining({ sessionId })));
+    expect(calls.map(({ url }) => url)).toEqual(["/health", "/api/sessions", `/api/sessions/${sessionId}`]);
+    expect(responseStatuses).toEqual([200, 201, 200]);
+    expect(calls[1]?.init?.method).toBe("POST");
+    expect(calls[2]?.init?.method).toBe("GET");
+    expect(new Headers(calls[2]?.init?.headers).get("Authorization")).toBe(`Bearer ${createPayload.credential}`);
+    expect(document.body.textContent).not.toContain(createPayload.credential);
+  });
+
+  it("routes an authoritative creator pairing request to approval and then connection status", async () => {
+    statusPayload = { sessionId, participantId, role: "Creator", permission: "Approved", status: "AwaitingApproval",
+      createdAt: "2030-01-01T00:00:00Z", revision: 2, pendingParticipantId };
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); calls.push({ url, init });
+      if (url === "/api/sessions") return new Response(JSON.stringify(created), { status: 201, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/approve")) {
+        statusPayload = { ...statusPayload, status: "Connecting", pendingParticipantId: null, revision: 3 };
+        return statusResponse();
+      }
+      if (url === `/api/sessions/${sessionId}`) return statusResponse();
+      throw new Error("Unexpected test request");
+    }));
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Create session" }));
+    expect(await screen.findByRole("heading", { name: /Someone entered your pairing code/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve connection" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve connection" }));
+    expect(await screen.findByRole("heading", { name: "Preparing the connection" })).toBeInTheDocument();
+    const approvalCall = calls.find((call) => call.url.endsWith("/approve"));
+    expect(JSON.parse(String(approvalCall?.init?.body))).toEqual({ pendingParticipantId });
+    await waitFor(() => expect(screen.getByText(/peer connection setup is not yet confirmed/i)).toBeInTheDocument());
+    expect(screen.queryByText(/transfer progress/i)).not.toBeInTheDocument();
+  });
+
+  it.each([["2", "Wait about 2 seconds"], ["not-a-duration", "Wait a little before trying again"]])(
+    "renders sanitized rate-limit guidance for Retry-After %s",
+    async (retryAfter, expected) => {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code: "rate_limit_exceeded", detail: "PRIVATE-RESPONSE" }), {
+        status: 429,
+        headers: { "Content-Type": "application/problem+json", "Retry-After": retryAfter },
+      })));
+      render(<App />);
+      fireEvent.click(screen.getByRole("button", { name: "Create session" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+      expect(document.body.textContent).not.toContain("PRIVATE-RESPONSE");
+      expect(document.body.textContent).not.toMatch(/credential|ticket/i);
+    },
+  );
 });

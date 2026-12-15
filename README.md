@@ -7,13 +7,13 @@
 Browser-based cross-device file, text and link sharing.
 
 ![.NET 10 — API implemented](https://img.shields.io/badge/.NET%2010-REST%20API-512BD4?style=flat-square)
-![React — scaffold](https://img.shields.io/badge/React-scaffold-149ECA?style=flat-square)
-![TypeScript — scaffold](https://img.shields.io/badge/TypeScript-scaffold-3178C6?style=flat-square)
-![SignalR — backend signaling implemented](https://img.shields.io/badge/SignalR-backend%20signaling%20implemented-6B3FA0?style=flat-square)
+![React — pairing interface implemented](https://img.shields.io/badge/React-pairing%20interface-149ECA?style=flat-square)
+![TypeScript — typed session client](https://img.shields.io/badge/TypeScript-typed%20session%20client-3178C6?style=flat-square)
+![SignalR — authenticated frontend client](https://img.shields.io/badge/SignalR-authenticated%20client-6B3FA0?style=flat-square)
 ![WebRTC — planned](https://img.shields.io/badge/WebRTC-planned-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Product planning and architecture completed · Session REST API and backend SignalR signaling implemented · Browser sharing interface remains planned
+**Active development** · Session pairing interface and backend coordination are implemented · Browser WebRTC and content sharing remain planned
 
 </div>
 
@@ -23,7 +23,9 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Early development:** product planning and architecture are completed. The .NET 10 API exposes session creation, pairing, participant authentication, scoped status, approval, rejection, withdrawal, connection reporting, and session closure. Its SignalR hub provides temporary connection tickets, lifecycle notifications, and an authorized, bounded SDP/ICE signaling relay. The React and TypeScript scaffold can proxy same-origin `/health`, `/api`, and `/hubs/session` requests to the local HTTPS backend; no user-facing pairing interface or SignalR client exists yet. Browser WebRTC connectivity and content transfer remain unimplemented.
+**Active development:** product planning and architecture are complete. The React and TypeScript frontend provides session creation and joining, creator approval and rejection, joiner withdrawal, live lifecycle updates, status refresh, explicit SignalR recovery, typed REST integration, in-memory credential handling, sanitized error feedback, and an application error boundary. The .NET 10 API provides the corresponding authorized session lifecycle and SignalR coordination/signaling contracts. The developer confirmed the G.8 manual browser acceptance checks, including a pairing flow reaching authoritative `Connecting` with SignalR live updates connected. Automated checks and the G.8.2 regression correction are recorded in [Frontend Architecture](docs/10-Frontend-Architecture.md). Browser WebRTC peer connections, DataChannels, frontend connectivity confirmation, content sharing, PWA functionality, and production deployment are not implemented.
+
+G.8.1 backend Debug and Release tests both passed **123/123**, after correcting a test-helper race following remote WebSocket closure. The latest frontend checks passed **162/162**. G.8.2 added an App-level StrictMode regression test; it reproduced a reducer-generation synchronization defect and the provider setup was corrected. The regression test does not establish that this was the cause of every symptom in the original browser report. The developer has now confirmed the manual browser acceptance checks passed. These checks establish session coordination only, not WebRTC connectivity.
 
 ## The problem
 
@@ -31,24 +33,24 @@ Moving a file or a short piece of text between devices can require accounts, set
 
 ## Planned MVP
 
-The following are planned capabilities, not implemented features:
+The MVP includes implemented session coordination and planned content-sharing capabilities:
 
-- Temporary browser-based sharing sessions discovered with a pairing code.
-- Explicit creator approval before a participant joins and explicit receiver consent before content is sent.
+- Temporary sessions discovered with a pairing code, including creator approval, rejection, and joiner withdrawal (implemented and covered by user-confirmed manual browser acceptance).
+- Explicit receiver consent before content is sent (planned; no content sending is implemented).
 - File, text, and link sharing with transfer progress and cancellation.
 - Peer-to-peer content transfer when browser and network connectivity permit.
-- Session expiration and resource cleanup.
-- A responsive browser experience, without mandatory user registration.
+- Session expiration and backend resource cleanup (implemented); the developer confirmed the requested responsive viewport and keyboard checks.
+- A complete sharing experience without mandatory registration (planned beyond the implemented pairing interface).
 
 The documented initial limits include two occupied participant slots, one transfer per session, and a maximum file size of 100 MiB inclusive. Text limits and other lifecycle behavior are specified in the requirements documents. Automatic transfer resume, permanent transfer history, and cloud content storage are outside the MVP scope.
 
 ## Planned technology
 
-The badges show the current backend scaffold or planned technologies; they do not indicate that product features are implemented or verified.
+Badges identify the current frontend/backend implementation or planned technology. They do not certify production readiness or browser compatibility.
 
 - **Backend:** ASP.NET Core Web API on .NET 10, organized as a single-instance modular monolith.
 - **Frontend:** React, TypeScript, and Vite, with Tailwind CSS.
-- **Coordination:** The backend implements HTTP session operations and ASP.NET Core SignalR ticket authentication, lifecycle notifications, and bounded WebRTC SDP/ICE signaling. The frontend SignalR client is not implemented.
+- **Coordination:** The backend implements HTTP session operations and ASP.NET Core SignalR ticket authentication, lifecycle notifications, and bounded WebRTC SDP/ICE signaling. The frontend has a typed REST client and authenticated SignalR lifecycle client.
 - **Content transfer:** WebRTC DataChannel between participant browsers, using reliable, ordered delivery initially.
 - **Backend state:** Temporary, bounded in-memory state; no required database or permanent server-side content storage.
 
@@ -56,7 +58,7 @@ Direct WebRTC connectivity is best effort. A paid TURN relay is not required by 
 
 ## Planned system architecture
 
-The planned system uses HTTP and SignalR as the **control plane** for authorized coordination, and WebRTC DataChannel as the **data plane** for peer-to-peer content. Session REST endpoints, opaque participant authentication, lifecycle authorization, HTTP security, and the backend SignalR ticket/notification/signaling path are implemented. The browser SignalR client, `RTCPeerConnection`, WebRTC connectivity, DataChannel, and direct content transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
+The system uses HTTP and SignalR as the **control plane** for authorized coordination, with WebRTC DataChannel planned as the **data plane** for peer-to-peer content. Session REST endpoints, opaque participant authentication, lifecycle authorization, HTTP security, the backend SignalR signaling path, and the frontend pairing/lifecycle client are implemented. Browser `RTCPeerConnection`, DataChannels, frontend connectivity confirmation, and direct content transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
 
 ```mermaid
 flowchart LR
@@ -90,7 +92,7 @@ Remaining design intentions are not implemented or verified controls. DropLink d
 
 ## Current repository structure
 
-This is the current repository layout. The REST session API and backend SignalR ticket, notification, and signaling services are implemented; user-facing pairing and sharing behavior are not available.
+This is the current repository layout. The frontend implements pairing and session lifecycle coordination; browser peer connections and content sharing are not available.
 
 Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; `backend/src/DropLink.Api/Sessions/` contains HTTP controllers, DTOs, authentication, security and cleanup; and `backend/src/DropLink.Api/RealTime/` contains ticket authentication, the SignalR hub, connection registry, notifications, and signaling relay. Backend unit and integration tests cover the session lifecycle, HTTP, WebSocket, authorization, security, and hosting behavior.
 
@@ -114,14 +116,17 @@ DropLink/
 |-- docs/
 |   |-- 01-Project-Overview.md through 07-System-Architecture.md
 |   |-- 08-REST-API.md
-|   `-- 09-SignalR-and-WebRTC-Signaling.md
+|   |-- 09-SignalR-and-WebRTC-Signaling.md
+|   `-- 10-Frontend-Architecture.md
 `-- frontend/
     |-- package.json and package-lock.json
-    |-- vite.config.ts (secure /health and /api proxy in dev and preview)
-    `-- src/features/backendHealth/
+    |-- vite.config.ts (secure /health, /api, and /hubs/session proxies)
+    `-- src/ (session and backend-health features)
 ```
 
-Frontend scaffold:
+The frontend keeps typed HTTP contracts, temporary credentials, reducer/context state, SignalR lifecycle handling, and pairing views in separate feature modules. See [10-Frontend-Architecture.md](docs/10-Frontend-Architecture.md) for the architecture and security boundaries.
+
+Foundational frontend files (the current session feature modules are summarized above and detailed in the architecture document):
 
 ```text
 frontend/
@@ -160,6 +165,7 @@ frontend/
 - [System Design &amp; Architecture](docs/07-System-Architecture.md)
 - [REST API](docs/08-REST-API.md)
 - [SignalR and WebRTC Signaling](docs/09-SignalR-and-WebRTC-Signaling.md)
+- [Frontend Architecture](docs/10-Frontend-Architecture.md)
 
 ## Development roadmap
 
@@ -211,7 +217,7 @@ dotnet run --project backend/src/DropLink.Api/DropLink.Api.csproj --launch-profi
 
 The local profile listens on `https://localhost:5001` and `http://localhost:5000`; HTTP redirects to HTTPS. Check the health endpoint at <https://localhost:5001/health>. It is intended to return HTTP 200 with `Healthy`. Real HTTPS requires a trusted development certificate.
 
-The REST session lifecycle API and backend SignalR signaling are implemented, but the frontend SignalR client and peer-to-peer sharing functionality are not. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
+The REST session lifecycle API, frontend pairing interface, and authenticated frontend SignalR lifecycle client are implemented. Peer-to-peer sharing is not. Local development and testing remain the zero-additional-cost fallback; public hosting options remain subject to verification.
 
 ### Run the frontend and backend together
 
@@ -252,7 +258,7 @@ npm run build
 node --use-system-ca ./node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
-The preview server also proxies `/health`, `/api`, and `/hubs/session` to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The frontend still has no session, pairing, authentication, SignalR client, WebRTC, or file-transfer interface. Browser compatibility, responsive rendering, accessibility compliance, and real-device behavior have not been established by automated tests.
+The preview server also proxies `/health`, `/api`, and `/hubs/session` to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The developer confirmed the G.8 manual pairing, lifecycle, recovery, responsive viewport, keyboard, and browser-storage checks. This does not certify broader browser compatibility or assistive-technology behavior. WebRTC peer connections, DataChannels, frontend connectivity confirmation, and file, text, or link transfer are not implemented.
 
 ## Engineering methodology
 
@@ -264,11 +270,11 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- The REST API exposes session lifecycle operations, but no user-facing pairing interface exists.
+- The developer confirmed the required G.8 manual browser acceptance checks. Broader browser compatibility, assistive-technology behavior, and production deployment remain unverified.
 - REST authentication, authorization, rate limiting, request limits, and HTTP security controls are implemented and covered by backend tests. They have not undergone an independent penetration test or production deployment review.
 - Session state and rate limits are in memory on one backend instance. Restart clears active sessions and rate-limit quotas; instances do not share state.
 - Hashed rate-limit bucket collisions may cause unrelated IPs or participants to share a quota. Forwarded headers are intentionally ignored; reverse-proxy IP configuration needs deployment-specific review.
-- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented. Participant connection reports do not prove WebRTC connectivity; browser SignalR, WebRTC, and content transfer are unimplemented.
+- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented, along with the frontend authenticated lifecycle client. Participant connection reports do not prove WebRTC connectivity; browser peer connections and content transfer are unimplemented.
 - Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
 - Browser compatibility, performance, and real-network behavior remain unverified.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.

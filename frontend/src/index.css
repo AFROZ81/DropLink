@@ -19,3 +19,13 @@ body {
   min-height: 100vh;
   margin: 0;
 }
+
+button,
+input {
+  font: inherit;
+}
+
+::selection {
+  color: #0f172a;
+  background: #bfdbfe;
+}

@@ -255,4 +255,4 @@ Direct deployment requires a publicly trusted TLS certificate, WSS routing, expl
 
 ## 10. Frontend and backend test evidence
 
-Backend WebSocket integration tests exercise ticket authentication, notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. They simulate the HTTP participant connectivity reports; they do not create browser peer connections. The frontend currently contains no SignalR client and no WebRTC implementation.
+Backend WebSocket integration tests exercise ticket authentication, notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. They simulate the HTTP participant connectivity reports; they do not create browser peer connections. The frontend has an authenticated SignalR client for pairing and lifecycle notifications. Browser WebRTC signaling invocations, peer connectivity, DataChannel, and content transfer remain unimplemented.

@@ -644,19 +644,24 @@ public sealed class SessionSignalingTests
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(4));
             var bytes = new byte[1024];
+            await _receiveLock.WaitAsync(timeout.Token);
             try
             {
                 while (_socket.State is WebSocketState.Open or WebSocketState.CloseSent)
                 {
                     var received = await _socket.ReceiveAsync(bytes, timeout.Token);
-                    if (received.MessageType == WebSocketMessageType.Close) return;
+                    if (received.MessageType == WebSocketMessageType.Close) break;
                 }
             }
-            catch (WebSocketException)
+            catch (WebSocketException) when (IsTerminatedState(_socket.State))
             {
-                return;
+                // A transport error is accepted only when the socket is observably terminal.
             }
-            Assert.Contains(_socket.State, new[] { WebSocketState.CloseReceived, WebSocketState.Closed, WebSocketState.Aborted });
+            finally
+            {
+                _receiveLock.Release();
+            }
+            Assert.True(IsTerminatedState(_socket.State), $"Expected a terminated WebSocket, but its state was {_socket.State}.");
         }
 
         private async Task<T> ReadMatchingAsync<T>(Func<JsonElement, bool> predicate, Func<JsonElement, T> result, CancellationToken cancellationToken = default)
@@ -677,6 +682,9 @@ public sealed class SessionSignalingTests
                         return result(matching);
                     }
 
+                    if (IsTerminatedState(_socket.State))
+                        throw new WebSocketException("The SignalR socket has already reached a terminal state.");
+
                     await ReceiveMessagesAsync(linked.Token);
                 }
             }
@@ -689,6 +697,9 @@ public sealed class SessionSignalingTests
 
         private async Task ReceiveMessagesAsync(CancellationToken cancellationToken)
         {
+            if (IsTerminatedState(_socket.State))
+                throw new WebSocketException("The SignalR socket has already reached a terminal state.");
+
             var bytes = new byte[16 * 1024];
             var received = await _socket.ReceiveAsync(bytes, cancellationToken);
             if (received.MessageType == WebSocketMessageType.Close) throw new WebSocketException("The SignalR socket closed unexpectedly.");
@@ -705,6 +716,9 @@ public sealed class SessionSignalingTests
                 _messages.Add(document.RootElement.Clone());
             }
         }
+
+        private bool IsTerminatedState(WebSocketState state) =>
+            state is WebSocketState.CloseReceived or WebSocketState.Closed or WebSocketState.Aborted;
 
         public void Dispose()
         {

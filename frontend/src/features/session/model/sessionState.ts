@@ -1,0 +1,62 @@
+import type { SessionApiErrorKind } from "../api/sessionApiErrors";
+import type { ParticipantPermission, ParticipantRole, SessionStatus, SessionStatusResponse } from "./sessionContracts";
+
+export type SessionOperation = "create" | "join" | "refresh" | "approve" | "reject" | "withdraw" | "close";
+export type SessionTerminalStatus = Extract<SessionStatus, "Closed" | "Expired" | "Failed">;
+export type SessionRealtimeStatus = "not_started" | "connecting" | "transport_connected" | "disconnected" | "failed";
+export type SessionRealtimeFailure = "ticket_unavailable" | "connection_failed" | "connection_timeout" | "shutdown_timeout";
+export type SessionOutcome = "pairing_rejected" | "approval_expired" | "request_withdrawn" | "session_closed" | "session_expired" | "session_failed" | "authorization_lost" | "session_unavailable";
+
+export interface SessionIdentity {
+  sessionId: string;
+  participantId: string;
+  role: ParticipantRole;
+  permission: ParticipantPermission;
+}
+
+export interface SessionProjection extends SessionIdentity {
+  /** Null until the caller-scoped status endpoint supplies an authoritative snapshot. */
+  status: SessionStatus | null;
+  revision: number | null;
+  pendingParticipantId: string | null;
+  createdAt: string | null;
+  pairingCode: string | null;
+  pairingCodeExpiresAt: string | null;
+  reconciliationRequired: boolean;
+  terminalStatus: SessionTerminalStatus | null;
+}
+
+export interface PendingOperation {
+  id: number;
+  kind: SessionOperation;
+}
+
+export interface SessionState {
+  generation: number;
+  session: SessionProjection | null;
+  pendingOperations: readonly PendingOperation[];
+  error: SessionApiErrorKind | "conflicting_snapshot" | null;
+  errorStatus: number | null;
+  retryAfterMs: number | null;
+  errorOperation: SessionOperation | null;
+  outcome: SessionOutcome | null;
+  signalR: SessionRealtimeStatus;
+  signalRFailure: SessionRealtimeFailure | null;
+  webRtc: "not_started";
+}
+
+export function createInitialSessionState(generation = 0): SessionState {
+  return { generation, session: null, pendingOperations: [], error: null, errorStatus: null, retryAfterMs: null, errorOperation: null,
+    outcome: null, signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
+}
+
+export function isTerminalStatus(status: SessionStatus | null): status is SessionTerminalStatus {
+  return status === "Closed" || status === "Expired" || status === "Failed";
+}
+
+export function sameAuthoritativeSnapshot(left: SessionStatusResponse, right: SessionStatusResponse): boolean {
+  return left.sessionId === right.sessionId && left.status === right.status &&
+    left.participantId === right.participantId && left.role === right.role &&
+    left.permission === right.permission && left.createdAt === right.createdAt &&
+    left.revision === right.revision && left.pendingParticipantId === right.pendingParticipantId;
+}
