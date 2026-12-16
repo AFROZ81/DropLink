@@ -2,20 +2,50 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { StrictMode, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionApiError } from "../api/sessionApiErrors";
-import type { SessionRealtimeNotification } from "../realtime/sessionRealtimeContracts";
+import type { SessionRealtimeNotification, SessionSignalingEvent } from "../realtime/sessionRealtimeContracts";
 import { useSession } from "./useSession";
 import { SessionProvider } from "./SessionProvider";
 
 const realtimeMock = vi.hoisted(() => ({
   start: vi.fn<(options: unknown) => Promise<unknown>>(),
   stop: vi.fn<() => Promise<boolean>>(),
+  sendOffer: vi.fn<(request: unknown, options: unknown) => Promise<unknown>>(),
+  sendAnswer: vi.fn<(request: unknown, options: unknown) => Promise<unknown>>(),
+  sendIceCandidate: vi.fn<(request: unknown, options: unknown) => Promise<unknown>>(),
   options: [] as unknown[],
 }));
+const webRtcMock = vi.hoisted(() => ({ create: vi.fn<(options: unknown) => unknown>(), options: [] as Array<Record<string, unknown>>,
+  activateReadiness: [] as Array<(ready: boolean) => void>, setChannelStatus: [] as Array<(status: string) => void>, controllers: [] as unknown[] }));
 
 vi.mock("../realtime/sessionRealtimeClient", () => ({
   SessionRealtimeClient: class {
     start(options: unknown) { realtimeMock.options.push(options); return realtimeMock.start(options); }
     stop() { return realtimeMock.stop(); }
+    sendOffer(request: unknown, options: unknown) { return realtimeMock.sendOffer(request, options); }
+    sendAnswer(request: unknown, options: unknown) { return realtimeMock.sendAnswer(request, options); }
+    sendIceCandidate(request: unknown, options: unknown) { return realtimeMock.sendIceCandidate(request, options); }
+  },
+}));
+
+vi.mock("../../webrtc/connection/webrtcSessionController", () => ({
+  WebRtcSessionController: {
+    create: (options: Record<string, unknown>) => {
+      webRtcMock.options.push(options);
+      const callbacks = options.callbacks as { onStatus(status: string): void; onDataChannelStatus?(status: string): void; onReadiness?(ready: boolean): void };
+      const identity = options.identity as { sessionId: string; participantId: string; generation: number; role: "Creator" | "Joiner"; ownershipScope: object };
+      let locallyReady = false;
+      const controller = {
+        identity,
+        isDisposed: false,
+        get isLocallyReady() { return locallyReady; },
+        dispose: vi.fn(function (this: { isDisposed: boolean }) { if (this.isDisposed) return; this.isDisposed = true; callbacks.onStatus("closed"); }),
+        startInitialNegotiation: vi.fn(async () => ({ succeeded: true, negotiationId: "33333333-3333-4333-8333-333333333333" })),
+      };
+      webRtcMock.controllers.push(controller);
+      webRtcMock.activateReadiness.push((ready) => { locallyReady = ready; callbacks.onReadiness?.(ready); });
+      webRtcMock.setChannelStatus.push((status) => callbacks.onDataChannelStatus?.(status));
+      return { created: true, controller };
+    },
   },
 }));
 
@@ -41,16 +71,25 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  webRtcMock.options.length = 0;
+  webRtcMock.activateReadiness.length = 0;
+  webRtcMock.setChannelStatus.length = 0;
+  webRtcMock.controllers.length = 0;
   realtimeMock.options.length = 0;
   realtimeMock.start.mockReset().mockResolvedValue({ connected: false, failure: "connection_failed" });
   realtimeMock.stop.mockReset().mockResolvedValue(true);
+  realtimeMock.sendOffer.mockReset().mockResolvedValue({ kind: "accepted" });
+  realtimeMock.sendAnswer.mockReset().mockResolvedValue({ kind: "accepted" });
+  realtimeMock.sendIceCandidate.mockReset().mockResolvedValue({ kind: "accepted" });
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 interface RealtimeOptionsForTest {
   sessionId: string;
+  generation?: number;
   getFreshTicket(): Promise<string>;
   onNotification(notification: SessionRealtimeNotification): void;
+  onSignaling?(event: SessionSignalingEvent): void;
   onClosed(): void;
   signal: AbortSignal;
 }
@@ -71,6 +110,221 @@ describe("SessionProvider", () => {
     expect(requests.map(({ input }) => String(input))).toEqual(["/api/sessions", `/api/sessions/${sessionId}`]);
     expect(requests[1]?.init?.headers).toBeInstanceOf(Headers);
     expect(new Headers(requests[1]?.init?.headers).get("Authorization")).toBe(`Bearer ${credential}`);
+  });
+
+  it("activates the controller after approved Connecting and reports local readiness once through authenticated REST", async () => {
+    let authoritativeStatus: "WaitingForPeer" | "Connecting" | "Connected" = "WaitingForPeer";
+    let revision = 1;
+    const pendingReport = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) return pendingReport.promise;
+      if (init?.method === "GET") return json(status({ status: authoritativeStatus, revision }));
+      return json(status({ status: authoritativeStatus, revision }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      const options = rawOptions as RealtimeOptionsForTest;
+      await options.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    const realtime = realtimeMock.options.at(-1) as RealtimeOptionsForTest;
+    authoritativeStatus = "Connecting";
+    revision = 2;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
+    await waitFor(() => expect(webRtcMock.options.length).toBe(1));
+    expect(result.current.state.session?.status).toBe("Connecting");
+
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/connected"))).toHaveLength(1));
+    const reportCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/connected"));
+    expect(new Headers(reportCall?.[1]?.headers).get("Authorization")).toBe(`Bearer ${credential}`);
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/connected"))).toHaveLength(1);
+
+    authoritativeStatus = "Connected";
+    revision = 4;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision }));
+    pendingReport.resolve(json(status({ status: "Connecting", revision: 3 })));
+    await waitFor(() => expect(result.current.state.session?.status).toBe("Connected"));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+  });
+
+  it("reconciles an ambiguous readiness report once and closes instead of retrying", async () => {
+    let authoritativeStatus: "WaitingForPeer" | "Connecting" = "WaitingForPeer";
+    let revision = 1;
+    let realtime!: RealtimeOptionsForTest;
+    let statusReads = 0;
+    let reports = 0;
+    let closes = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) { reports += 1; throw new TypeError("network"); }
+      if (url.endsWith("/close")) { closes += 1; return json(status({ status: "Closed", revision: 4 })); }
+      if (init?.method === "GET") { statusReads += 1; return json(status({ status: authoritativeStatus, revision })); }
+      return json(status({ status: authoritativeStatus, revision }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtime = rawOptions as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritativeStatus = "Connecting";
+    revision = 2;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
+    await waitFor(() => expect(webRtcMock.options.length).toBe(1));
+    await act(async () => { webRtcMock.activateReadiness[0]?.(true); });
+    await waitFor(() => expect(closes).toBe(1));
+    expect(reports).toBe(1);
+    expect(statusReads).toBe(4); // Bootstrap, SignalR startup reconciliation, Connecting reconciliation, one ambiguous-outcome read.
+    await waitFor(() => expect(result.current.state.session?.terminalStatus).toBe("Closed"));
+    expect(result.current.state.outcome).toBe("session_closed");
+  });
+
+  it("aborts an in-flight readiness report when the DataChannel closes and still attempts session closure", async () => {
+    let authoritativeStatus: "WaitingForPeer" | "Connecting" = "WaitingForPeer";
+    let revision = 1;
+    let realtime!: RealtimeOptionsForTest;
+    const reportSignals: AbortSignal[] = [];
+    let closes = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) return new Promise<Response>((_resolve, reject) => {
+        if (init?.signal) reportSignals.push(init.signal);
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("cancelled", "AbortError")), { once: true });
+      });
+      if (url.endsWith("/close")) { closes += 1; return json(status({ status: "Closed", revision: 4 })); }
+      if (init?.method === "GET") return json(status({ status: authoritativeStatus, revision }));
+      return json(status({ status: authoritativeStatus, revision }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtime = rawOptions as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritativeStatus = "Connecting";
+    revision = 2;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
+    await waitFor(() => expect(webRtcMock.options.length).toBe(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(reportSignals).toHaveLength(1));
+    act(() => webRtcMock.setChannelStatus[0]?.("closed"));
+    await waitFor(() => expect(closes).toBe(1));
+    expect(reportSignals[0]?.aborted).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/connected"))).toHaveLength(1);
+  });
+
+  it("disposes local peer resources before explicit closure and keeps a sanitized reset path if closure fails", async () => {
+    let realtime!: RealtimeOptionsForTest;
+    let localPeerDisposed = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/close")) {
+        expect(localPeerDisposed).toBe(true);
+        return json({ code: "internal_error", detail: "must not be rendered" }, 503);
+      }
+      if (init?.method === "GET") return json(status({ status: "Connecting", revision: 2 }));
+      return json(status());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtime = rawOptions as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    const controller = webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> };
+    controller.dispose.mockImplementation(() => { localPeerDisposed = true; });
+
+    await act(async () => { expect(await result.current.close()).toBe(false); });
+    expect(controller.dispose).toHaveBeenCalledOnce();
+    expect(result.current.state.webRtc).toBe("terminated");
+    expect(result.current.state.error).toBe("service_unavailable");
+    expect(JSON.stringify(result.current.state)).not.toContain("must not be rendered");
+  });
+
+  it("withdraws healthy peer state when SignalR loss disposes the owned controller and closure is unavailable", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/close")) throw new TypeError("network");
+      return json(status({ status: "Connecting", revision: 2 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      const options = rawOptions as RealtimeOptionsForTest;
+      await options.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    const realtime = realtimeMock.options.at(-1) as RealtimeOptionsForTest;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    const controller = webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> };
+
+    act(() => realtime.onClosed());
+    await waitFor(() => expect(result.current.state.webRtc).toBe("failed"));
+    expect(result.current.state.signalR).toBe("disconnected");
+    expect(controller.dispose).toHaveBeenCalledOnce();
+    expect(realtimeMock.start).toHaveBeenCalledOnce();
+  });
+
+  it("disposes peer ownership on a terminal notification without issuing a redundant close", async () => {
+    let authoritativeStatus: "WaitingForPeer" | "Connecting" = "WaitingForPeer";
+    let revision = 1;
+    let realtime!: RealtimeOptionsForTest;
+    let closes = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/close")) { closes += 1; return json(status({ status: "Closed", revision: 4 })); }
+      if (init?.method === "GET") return json(status({ status: authoritativeStatus, revision }));
+      return json(status({ status: authoritativeStatus, revision }));
+    }));
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtime = rawOptions as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritativeStatus = "Connecting";
+    revision = 2;
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
+    await waitFor(() => expect(webRtcMock.options.length).toBe(1));
+    act(() => realtime.onNotification({ event: "SessionTerminated", sessionId, state: "Closed", revision: 3 }));
+    expect(result.current.state.session).toBeNull();
+    expect(result.current.state.webRtc).toBe("not_started");
+    await Promise.resolve();
+    expect(closes).toBe(0);
   });
 
   it("never writes credentials or other session secrets to browser storage", async () => {
@@ -361,6 +615,260 @@ describe("SessionProvider", () => {
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { await result.current.create(); });
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/connected"))).toBe(false);
+  });
+
+  it("retains one early offer for ten seconds and delivers it once to the matching session consumer", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    let approved = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/sessions/join") return json(joinResponse);
+      if (String(input).endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      return json({ ...status({ role: "Joiner", permission: approved ? "Approved" : "Pending", status: approved ? "Connecting" : "AwaitingApproval", revision: approved ? 2 : 1 }), participantId: joinerId });
+    }));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.join("001234")).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    const outgoing = { sessionId, negotiationId: pendingId, sdp: "v=0\n" };
+    await act(async () => { await result.current.sendSignalingOffer?.(outgoing); });
+    expect(realtimeMock.sendOffer).not.toHaveBeenCalled();
+    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" };
+    const ice: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+    act(() => realtimeOptions.onSignaling?.(ice));
+    act(() => realtimeOptions.onSignaling?.(ice));
+    act(() => realtimeOptions.onSignaling?.(offer));
+    expect(result.current.state.session?.status).toBe("AwaitingApproval");
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    let unsubscribe!: () => void;
+    act(() => { unsubscribe = result.current.subscribeSignaling!({ onEvent, onFailure }); });
+    expect(onEvent).not.toHaveBeenCalled();
+    approved = true;
+    act(() => realtimeOptions.onNotification({ event: "PairingApproved", sessionId, participantId: joinerId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(result.current.state.session?.status).toBe("Connecting"));
+    expect(onEvent).toHaveBeenCalledTimes(2);
+    expect(onEvent.mock.calls.map(([event]) => event.event)).toEqual(["OfferReceived", "IceCandidateReceived"]);
+    expect(onEvent).toHaveBeenNthCalledWith(1, offer);
+    expect(onEvent).toHaveBeenNthCalledWith(2, ice);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => unsubscribe());
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports an early-offer handoff expiry without retaining or delivering the offer", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    vi.useFakeTimers();
+    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" };
+    act(() => realtimeOptions.onSignaling?.(offer));
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    act(() => realtimeOptions.onSignaling?.(offer));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledOnce();
+    expect(onFailure).toHaveBeenCalledWith("early_offer_expired");
+  });
+
+  it("fails a conflicting early offer without overwriting the first offer", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\na=conflict\r\n" }));
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith("early_offer_conflict");
+  });
+
+  it("reports early ICE count overflow even when no consumer has subscribed yet", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    for (let index = 1; index <= 17; index += 1) {
+      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+        senderParticipantId: participantId, candidate: `candidate:${index} 1 UDP 2122260223 192.0.2.1 5000 typ host`, sdpMid: "0", sdpMLineIndex: 0 }));
+    }
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith("early_signaling_overflow");
+  });
+
+  it("enforces the provider handoff UTF-8 byte cap before retaining the overflowing candidate", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    for (let index = 1; index <= 16; index += 1) {
+      const prefix = `candidate:${index} 1 UDP 2122260223 192.0.2.1 5000 typ host x `;
+      const candidate = `${prefix}${"a".repeat(2_040 - prefix.length)}`;
+      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+        senderParticipantId: participantId, candidate, sdpMid: "0", sdpMLineIndex: 0 }));
+    }
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith("early_signaling_overflow");
+  });
+
+  it("keeps early ICE retention fixed from the first candidate despite duplicates", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    vi.useFakeTimers();
+    const candidate: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+    act(() => realtimeOptions.onSignaling?.(candidate));
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    act(() => realtimeOptions.onSignaling?.(candidate));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith("early_signaling_expired");
+  });
+
+  it("rejects candidate identity conflicts in the early provider handoff", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions/join"
+      ? json(joinResponse)
+      : String(input).endsWith("/connection-ticket")
+        ? json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" })
+        : json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId })));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: "77777777-7777-4777-8777-777777777777",
+      senderParticipantId: participantId, candidate: "candidate:2 1 UDP 2122260223 192.0.2.2 5001 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith("early_signaling_conflict");
+  });
+
+  it("clears the early-offer handoff when the session generation is reset", async () => {
+    const joinResponse = { sessionId, participantId: joinerId, credential: joinerCredential, status: "AwaitingApproval", permission: "Pending" };
+    let creatingReplacement = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/sessions") return json(created, 201);
+      if (String(input) === "/api/sessions/join") return json(joinResponse);
+      if (String(input).endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (creatingReplacement) return json(status());
+      return json({ ...status({ role: "Joiner", permission: "Pending", status: "AwaitingApproval", revision: 1 }), participantId: joinerId });
+    }));
+    let realtimeOptions!: RealtimeOptionsForTest;
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      realtimeOptions = rawOptions as RealtimeOptionsForTest;
+      await realtimeOptions.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { await result.current.join("001234"); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
+    const oldRealtimeOptions = realtimeOptions;
+    act(() => result.current.reset());
+    expect(result.current.state.session).toBeNull();
+    expect(result.current.state).not.toHaveProperty("signalingBuffer");
+    creatingReplacement = true;
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    const onEvent = vi.fn();
+    const onFailure = vi.fn();
+    act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
+    act(() => oldRealtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
+    act(() => oldRealtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      senderParticipantId: participantId, candidate: "candidate:2 1 UDP 2122260223 192.0.2.2 5001 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
   });
 
   it("keeps ticket delivery out of Context and obtains a ticket inside explicit connection recovery", async () => {

@@ -1,6 +1,6 @@
 import type { CreateSessionResponse, JoinSessionResponse, SessionStatusResponse } from "./sessionContracts";
 import type { SessionApiErrorKind } from "../api/sessionApiErrors";
-import { createInitialSessionState, isTerminalStatus, sameAuthoritativeSnapshot, type PendingOperation, type SessionOperation, type SessionOutcome, type SessionRealtimeFailure, type SessionRealtimeStatus, type SessionState } from "./sessionState";
+import { createInitialSessionState, isTerminalStatus, sameAuthoritativeSnapshot, type PendingOperation, type SessionOperation, type SessionOutcome, type SessionRealtimeFailure, type SessionRealtimeStatus, type SessionState, type SessionWebRtcStatus } from "./sessionState";
 
 export type SessionAction =
   | { type: "operationStarted"; generation: number; operation: PendingOperation }
@@ -13,6 +13,7 @@ export type SessionAction =
   | { type: "withdrawn"; generation: number; operationId: number }
   | { type: "realtimeSnapshotReceived"; generation: number; snapshot: SessionStatusResponse }
   | { type: "realtimeStatusChanged"; generation: number; sessionId: string; participantId: string; status: SessionRealtimeStatus; failure?: SessionRealtimeFailure | null }
+  | { type: "webRtcStatusChanged"; generation: number; sessionId: string; participantId: string; status: SessionWebRtcStatus }
   | { type: "sessionInvalidated"; generation: number; error: SessionApiErrorKind | null; outcome?: SessionOutcome | null }
   | { type: "credentialsCleared"; generation: number; preserveTerminal: boolean; outcome?: SessionOutcome | null }
   | { type: "outcomeDismissed"; generation: number }
@@ -58,13 +59,16 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "realtimeStatusChanged":
       if (state.session?.sessionId !== action.sessionId || state.session.participantId !== action.participantId || isTerminalStatus(state.session.status)) return state;
       return { ...state, signalR: action.status, signalRFailure: action.failure ?? null };
+    case "webRtcStatusChanged":
+      if (state.session?.sessionId !== action.sessionId || state.session.participantId !== action.participantId || isTerminalStatus(state.session.status)) return state;
+      return { ...state, webRtc: action.status };
     case "sessionInvalidated":
       return { ...state, session: null, pendingOperations: [], error: action.error, errorStatus: null, retryAfterMs: null, errorOperation: null,
         outcome: action.outcome ?? (action.error === "authentication_or_authorization" ? "authorization_lost" : action.error === "session_unavailable" ? "session_unavailable" : null),
-        signalR: "not_started", signalRFailure: null };
+        signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
     case "authorizationLost":
       if (!state.pendingOperations.some((item) => item.id === action.operationId)) return state;
-      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: "authentication_or_authorization", errorStatus: 401, retryAfterMs: null, errorOperation: null, outcome: "authorization_lost", signalR: "not_started", signalRFailure: null };
+      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: "authentication_or_authorization", errorStatus: 401, retryAfterMs: null, errorOperation: null, outcome: "authorization_lost", signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
     case "operationFailed": {
       const failedOperation = state.pendingOperations.find((item) => item.id === action.operationId);
       if (!failedOperation) return state;
@@ -73,7 +77,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     }
     case "withdrawn":
       if (!state.pendingOperations.some((item) => item.id === action.operationId)) return state;
-      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: null, errorStatus: null, retryAfterMs: null, errorOperation: null, outcome: "request_withdrawn", signalR: "not_started", signalRFailure: null };
+      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: null, errorStatus: null, retryAfterMs: null, errorOperation: null, outcome: "request_withdrawn", signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
     case "credentialsCleared":
       return {
         ...state,
@@ -88,6 +92,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         outcome: action.outcome ?? state.outcome,
         signalR: "not_started",
         signalRFailure: null,
+        webRtc: action.preserveTerminal ? "terminated" : "not_started",
       };
     case "outcomeDismissed":
       return { ...state, outcome: null };
@@ -124,6 +129,10 @@ function applySnapshot(state: SessionState, incoming: SessionStatusResponse): Se
       reconciliationRequired: false,
       terminalStatus: terminal,
     },
+    webRtc: terminal ? "terminated"
+      : incoming.status === "AwaitingApproval" ? "waiting_for_approval"
+        : incoming.status === "Connecting" && state.webRtc === "waiting_for_approval" ? "establishing"
+          : state.webRtc,
   };
 }
 

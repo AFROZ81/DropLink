@@ -133,7 +133,7 @@ public sealed class SessionsController(ISessionManager sessions, IConnectionTick
         if (!TryGetAuthenticatedActor(id, out var participantId, out var credential))
             return ProblemResult(StatusCodes.Status401Unauthorized, "authentication_required", "Valid session credentials are required.");
         var result = operation(id, participantId, credential);
-        if (result.Succeeded && result.Session is { } snapshot)
+        if (result.Succeeded && result.StateChanged && result.Session is { } snapshot)
         {
             if (notifications is not null)
             {

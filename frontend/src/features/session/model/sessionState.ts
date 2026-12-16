@@ -1,7 +1,8 @@
 import type { SessionApiErrorKind } from "../api/sessionApiErrors";
 import type { ParticipantPermission, ParticipantRole, SessionStatus, SessionStatusResponse } from "./sessionContracts";
 
-export type SessionOperation = "create" | "join" | "refresh" | "approve" | "reject" | "withdraw" | "close";
+export type SessionOperation = "create" | "join" | "refresh" | "approve" | "reject" | "withdraw" | "close" | "report_connected";
+export type SessionWebRtcStatus = "not_started" | "waiting_for_approval" | "establishing" | "negotiating" | "opening_data_channel" | "local_ready" | "awaiting_peer_confirmation" | "connected" | "temporarily_interrupted" | "failed" | "terminated";
 export type SessionTerminalStatus = Extract<SessionStatus, "Closed" | "Expired" | "Failed">;
 export type SessionRealtimeStatus = "not_started" | "connecting" | "transport_connected" | "disconnected" | "failed";
 export type SessionRealtimeFailure = "ticket_unavailable" | "connection_failed" | "connection_timeout" | "shutdown_timeout";
@@ -42,7 +43,7 @@ export interface SessionState {
   outcome: SessionOutcome | null;
   signalR: SessionRealtimeStatus;
   signalRFailure: SessionRealtimeFailure | null;
-  webRtc: "not_started";
+  webRtc: SessionWebRtcStatus;
 }
 
 export function createInitialSessionState(generation = 0): SessionState {

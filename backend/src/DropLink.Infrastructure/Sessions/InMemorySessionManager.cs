@@ -10,13 +10,14 @@ public sealed class InMemorySessionManager : ISessionManager
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Session> _sessions = [];
     private readonly Dictionary<string, Guid> _codes = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, SessionCleanupEvent> _pendingCleanupEvents = [];
     public InMemorySessionManager(SessionOptions options, TimeProvider time, IPairingCodeGenerator codes, ICredentialService credentials) { options.Validate(); this.options = options; this.time = time; this.codes = codes; this.credentials = credentials; }
     public SessionOperationResult Create()
     {
         lock (_gate)
         {
             var now = time.GetUtcNow(); Sweep(now);
-            if (_sessions.Count >= options.MaximumSessions) return SessionOperationResult.Fail(SessionError.CapacityReached);
+            if (OccupiedSessionSlots() >= options.MaximumSessions) return SessionOperationResult.Fail(SessionError.CapacityReached);
             for (var i = 0; i < options.CodeAttempts; i++)
             {
                 var code = codes.Generate(); if (code.Length != 6 || code.Any(c => c < '0' || c > '9')) continue;
@@ -66,8 +67,10 @@ public sealed class InMemorySessionManager : ISessionManager
             var permission = role == ParticipantRole.Creator ? ParticipantPermission.Approved : session.JoinerPermission;
             if (permission != ParticipantPermission.Approved || !Authorized(session, participantId, credential, role, permission))
                 return SessionOperationResult.Fail(SessionError.Unauthorized);
-            if (session.Status == SessionStatus.Connected && session.HasReportedConnected(role))
-                return new(SessionError.None, session.Snapshot());
+            if (session.HasReportedConnected(role))
+                return session.Status is SessionStatus.Connecting or SessionStatus.Connected
+                    ? new(SessionError.None, session.Snapshot(), StateChanged: false)
+                    : SessionOperationResult.Fail(SessionError.InvalidState);
             if (session.Status != SessionStatus.Connecting) return SessionOperationResult.Fail(SessionError.InvalidState);
             if (!session.ReportConnected(role, now)) return SessionOperationResult.Fail(SessionError.InvalidState);
             return new(SessionError.None, session.Snapshot());
@@ -161,7 +164,7 @@ public sealed class InMemorySessionManager : ISessionManager
             {
                 var removedParticipantId = s.JoinerId;
                 s.Terminate(SessionStatus.Expired, now);
-                transitions?.Add(new(s.Snapshot(), removedParticipantId, "session_expired"));
+                RecordTransition(new(s.Snapshot(), removedParticipantId, "session_expired"), transitions);
                 RemoveCode(s.Id);
                 continue;
             }
@@ -169,25 +172,31 @@ public sealed class InMemorySessionManager : ISessionManager
             {
                 var removedParticipantId = s.JoinerId;
                 s.Withdraw(now);
-                transitions?.Add(new(s.Snapshot(), removedParticipantId, "approval_expired"));
+                RecordTransition(new(s.Snapshot(), removedParticipantId, "approval_expired"), transitions);
                 continue;
             }
             if (s.Status == SessionStatus.Connecting && s.ConnectionDeadline <= now)
             {
                 s.Terminate(SessionStatus.Failed, now);
-                transitions?.Add(new(s.Snapshot(), null, "connection_timeout"));
+                RecordTransition(new(s.Snapshot(), null, "connection_timeout"), transitions);
                 RemoveCode(s.Id);
                 continue;
             }
             if (s.Status != SessionStatus.Connecting && now - s.LastActivityAt >= options.InactivityLifetime)
             {
                 s.Terminate(SessionStatus.Expired, now);
-                transitions?.Add(new(s.Snapshot(), null, "inactivity_expired"));
+                RecordTransition(new(s.Snapshot(), null, "inactivity_expired"), transitions);
                 RemoveCode(s.Id);
             }
         }
         foreach (var s in _sessions.Values.Where(s => s.Terminal).ToArray()) _sessions.Remove(s.Id);
     }
+    private void RecordTransition(SessionCleanupEvent transition, List<SessionCleanupEvent>? transitions)
+    {
+        if (transitions is not null) transitions.Add(transition);
+        else _pendingCleanupEvents[transition.Session.SessionId] = transition;
+    }
+    private int OccupiedSessionSlots() => _sessions.Count + _pendingCleanupEvents.Keys.Count(id => !_sessions.ContainsKey(id));
     private void RemoveCode(Guid sessionId) { var entry = _codes.FirstOrDefault(p => p.Value == sessionId); if (entry.Key is not null) _codes.Remove(entry.Key); }
     public int CleanupExpiredSessions()
     {
@@ -200,7 +209,10 @@ public sealed class InMemorySessionManager : ISessionManager
         {
             var transitions = new List<SessionCleanupEvent>();
             Sweep(time.GetUtcNow(), transitions);
-            return transitions;
+            var latestBySession = new Dictionary<Guid, SessionCleanupEvent>(_pendingCleanupEvents);
+            foreach (var transition in transitions) latestBySession[transition.Session.SessionId] = transition;
+            _pendingCleanupEvents.Clear();
+            return latestBySession.Values.ToArray();
         }
     }
 }

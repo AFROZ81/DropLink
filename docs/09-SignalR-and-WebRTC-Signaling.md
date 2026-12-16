@@ -2,9 +2,11 @@
 
 Version: 0.1 | Status: Implemented backend signaling contract; production deployment not approved
 
-This document is the frontend integration reference for the current backend real-time contract. It documents session coordination and bounded SDP/ICE signaling only. It does not document an implemented browser WebRTC client: `RTCPeerConnection`, WebRTC connectivity, DataChannel content, receiver consent, and file/text/link transfer are not implemented.
+This document is the frontend integration reference for the current backend real-time contract. It documents session coordination and bounded SDP/ICE signaling used by the active browser WebRTC integration. The browser now owns one initial `RTCPeerConnection`, one SDP offer/answer exchange, bounded trickle ICE, and the expected reliable ordered DataChannel used for local readiness. This contract does not implement application content messages, receiver consent, or file/text/link transfer. Live browser connectivity remains pending H.8 verification.
 
 The related HTTP session contract is in [08-REST-API.md](08-REST-API.md). The backend source of truth is the typed hub client and request contracts in `backend/src/DropLink.Api/RealTime/`.
+
+The implemented browser peer-connection lifecycle, candidate ordering and bounds, DataChannel shape, and connectivity-report policy are described in [11-WebRTC-Architecture.md](11-WebRTC-Architecture.md). The document distinguishes automated verification from live browser and network results.
 
 ## 1. Endpoint, transport, and development configuration
 
@@ -207,7 +209,7 @@ POST /api/sessions/{sessionId}/connected
 Authorization: Bearer <participant-credential>
 ```
 
-Both approved participants must report. The first report leaves state `Connecting`; the second changes authoritative state to `Connected`. Repeating an authorized report after that is idempotent and does not modify revision, last-activity time, deadlines, or state. These reports are client claims, not proof that `RTCPeerConnection` is connected or that a DataChannel exists.
+Both approved participants must report. The first report leaves state `Connecting`; the second distinct participant's report changes authoritative state to `Connected`. Repeating the first participant's authorized report while the session is still `Connecting` succeeds without counting as the other participant, changing revision, updating activity, or extending deadlines. Repeating after `Connected` is also idempotent. Expiration and authorization checks still take precedence. These reports are client claims, not proof that `RTCPeerConnection` is connected or that a DataChannel exists.
 
 `GET /api/sessions/{sessionId}` returns the caller-scoped REST status, including `status` and integer `revision`. Use the REST status for reconciliation after missed notifications or reconnect; compare `revision` to discard stale notifications. REST does not contain or recover SDP, ICE state, local peer-connection objects, or candidate queues.
 
@@ -255,4 +257,4 @@ Direct deployment requires a publicly trusted TLS certificate, WSS routing, expl
 
 ## 10. Frontend and backend test evidence
 
-Backend WebSocket integration tests exercise ticket authentication, notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. They simulate the HTTP participant connectivity reports; they do not create browser peer connections. The frontend has an authenticated SignalR client for pairing and lifecycle notifications. Browser WebRTC signaling invocations, peer connectivity, DataChannel, and content transfer remain unimplemented.
+Backend WebSocket integration tests exercise ticket authentication, notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. They simulate participant connectivity reports; they do not create browser peer connections. The frontend integration performs the initial browser SDP/ICE exchange, observes peer and DataChannel readiness, and reports through the authenticated REST API. H.8 live browser results are pending. No application DataChannel messages or content transfer are implemented.

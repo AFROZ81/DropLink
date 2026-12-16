@@ -10,10 +10,10 @@ Browser-based cross-device file, text and link sharing.
 ![React — pairing interface implemented](https://img.shields.io/badge/React-pairing%20interface-149ECA?style=flat-square)
 ![TypeScript — typed session client](https://img.shields.io/badge/TypeScript-typed%20session%20client-3178C6?style=flat-square)
 ![SignalR — authenticated frontend client](https://img.shields.io/badge/SignalR-authenticated%20client-6B3FA0?style=flat-square)
-![WebRTC — planned](https://img.shields.io/badge/WebRTC-planned-333333?style=flat-square)
+![WebRTC — browser peer connection](https://img.shields.io/badge/WebRTC-peer%20connection%20active-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Session pairing interface and backend coordination are implemented · Browser WebRTC and content sharing remain planned
+**Active development** · Session coordination and browser peer-connection setup are implemented · Content sharing remains unimplemented
 
 </div>
 
@@ -23,9 +23,13 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Active development:** product planning and architecture are complete. The React and TypeScript frontend provides session creation and joining, creator approval and rejection, joiner withdrawal, live lifecycle updates, status refresh, explicit SignalR recovery, typed REST integration, in-memory credential handling, sanitized error feedback, and an application error boundary. The .NET 10 API provides the corresponding authorized session lifecycle and SignalR coordination/signaling contracts. The developer confirmed the G.8 manual browser acceptance checks, including a pairing flow reaching authoritative `Connecting` with SignalR live updates connected. Automated checks and the G.8.2 regression correction are recorded in [Frontend Architecture](docs/10-Frontend-Architecture.md). Browser WebRTC peer connections, DataChannels, frontend connectivity confirmation, content sharing, PWA functionality, and production deployment are not implemented.
+**Active development:** product planning and architecture are complete. The React and TypeScript frontend provides session creation and joining, creator approval and rejection, joiner withdrawal, live lifecycle updates, typed REST integration, in-memory credential handling, sanitized errors, and an application error boundary. After approval, it owns a generation-scoped browser peer connection, negotiates one SDP offer/answer, exchanges bounded ICE candidates, observes the expected reliable ordered DataChannel, and reports local readiness through the API. Backend Connected requires reports from both distinct authorized participants. The user has confirmed H.8 browser acceptance: both browser contexts connected at the peer, ICE, signaling, and DTLS layers; the expected DataChannels opened; and the backend reached authoritative Connected. H.8.1 adds an End session action for both approved participants. File, text, and link transfer, PWA functionality, and production deployment are not implemented.
 
-G.8.1 backend Debug and Release tests both passed **123/123**, after correcting a test-helper race following remote WebSocket closure. The latest frontend checks passed **162/162**. G.8.2 added an App-level StrictMode regression test; it reproduced a reducer-generation synchronization defect and the provider setup was corrected. The regression test does not establish that this was the cause of every symptom in the original browser report. The developer has now confirmed the manual browser acceptance checks passed. These checks establish session coordination only, not WebRTC connectivity.
+H.8 and H.8.1 manual browser acceptance is user-confirmed for two browser contexts on the same computer. Both participants observed connected peer and ICE states, stable signaling, successful host candidate pairs, connected DTLS, and open `droplink-content-v1` DataChannels; the backend reached authoritative Connected. Reload returned to Create/Join without restoring the prior session. Creator and joiner each ended an established session successfully, with remote termination observed; a fresh session also connected. The user confirmed no participant credentials were present in localStorage or sessionStorage. These results are specific to the tested same-computer setup and do not establish physical-device or cross-network connectivity.
+
+Final closure verification passed: Debug and Release backend builds each reported 0 warnings and 0 errors; each solution test run passed 126 tests with 0 failures and 0 skips. Frontend typecheck, lint, 252 tests across 19 files, and production build passed. NuGet and npm audits reported no vulnerable packages. H.7's same-participant connectivity reports remain idempotent; only a distinct participant completes the backend transition. Operation-discovered expirations are retained for bounded cleanup after immediate credential/code invalidation. A temporary post-establishment interruption has a provisional fixed 10-second grace on the same peer; this is not automatic reconnection. Host-only ICE is best effort and cannot guarantee connectivity on other devices or networks. Backend Connected by itself is not proof of peer connectivity outside the user's observed browser session.
+
+H.7 makes same-participant connectivity reports idempotent; only a distinct participant completes the backend transition. Operation-discovered expirations are retained for bounded cleanup after immediate credential/code invalidation. A temporary post-establishment interruption has a provisional fixed 10-second grace on the same peer; this is not automatic reconnection. Host-only ICE is best effort and cannot guarantee cross-network connectivity.
 
 ## The problem
 
@@ -37,8 +41,8 @@ The MVP includes implemented session coordination and planned content-sharing ca
 
 - Temporary sessions discovered with a pairing code, including creator approval, rejection, and joiner withdrawal (implemented and covered by user-confirmed manual browser acceptance).
 - Explicit receiver consent before content is sent (planned; no content sending is implemented).
-- File, text, and link sharing with transfer progress and cancellation.
-- Peer-to-peer content transfer when browser and network connectivity permit.
+- Planned: file, text, and link sharing with transfer progress and cancellation.
+- Planned: peer-to-peer content transfer when browser and network connectivity permit.
 - Session expiration and backend resource cleanup (implemented); the developer confirmed the requested responsive viewport and keyboard checks.
 - A complete sharing experience without mandatory registration (planned beyond the implemented pairing interface).
 
@@ -50,15 +54,15 @@ Badges identify the current frontend/backend implementation or planned technolog
 
 - **Backend:** ASP.NET Core Web API on .NET 10, organized as a single-instance modular monolith.
 - **Frontend:** React, TypeScript, and Vite, with Tailwind CSS.
-- **Coordination:** The backend implements HTTP session operations and ASP.NET Core SignalR ticket authentication, lifecycle notifications, and bounded WebRTC SDP/ICE signaling. The frontend has a typed REST client and authenticated SignalR lifecycle client.
-- **Content transfer:** WebRTC DataChannel between participant browsers, using reliable, ordered delivery initially.
+- **Coordination:** The backend implements HTTP session operations, SignalR ticket authentication and lifecycle notifications, and bounded SDP/ICE signaling. The frontend has typed REST and authenticated SignalR clients plus an active browser peer-connection controller.
+- **Content transfer:** The expected reliable, ordered WebRTC DataChannel is created and monitored for readiness. Application messages, receiver consent, and file, text, or link transfer are not implemented.
 - **Backend state:** Temporary, bounded in-memory state; no required database or permanent server-side content storage.
 
-Direct WebRTC connectivity is best effort. A paid TURN relay is not required by the design; some network paths may therefore fail to connect directly.
+The current browser configuration uses host-only ICE. Direct WebRTC connectivity is best effort and may fail behind NATs, firewalls, mDNS restrictions, or across networks. A paid TURN relay is not required by the design; no STUN or TURN provider is configured.
 
-## Planned system architecture
+## System architecture
 
-The system uses HTTP and SignalR as the **control plane** for authorized coordination, with WebRTC DataChannel planned as the **data plane** for peer-to-peer content. Session REST endpoints, opaque participant authentication, lifecycle authorization, HTTP security, the backend SignalR signaling path, and the frontend pairing/lifecycle client are implemented. Browser `RTCPeerConnection`, DataChannels, frontend connectivity confirmation, and direct content transfer are not implemented. In the planned direct-transfer path, file chunks do not pass through the backend.
+The system uses HTTP and SignalR as the **control plane** for authorized coordination and initial SDP/ICE signaling. After approval, browsers establish one WebRTC peer connection and an expected reliable, ordered DataChannel. The frontend reports local readiness; the backend reaches authoritative Connected only after distinct reports from both authorized participants. The backend does not inspect or carry peer content. No application-level DataChannel protocol or file, text, or link transfer is implemented.
 
 ```mermaid
 flowchart LR
@@ -79,20 +83,20 @@ flowchart LR
     R <-->|Control plane: HTTP| API
     S <-->|Control plane: SignalR| HUB
     R <-->|Control plane: SignalR| HUB
-    S <-->|Data plane: WebRTC DataChannel content| R
+    S <-->|WebRTC peer connection and DataChannel readiness| R
 ```
 
-*Planned architecture; implementation and connectivity behavior have not been verified.*
+*Browser peer-connection and DataChannel readiness were verified by the user in two same-computer browser contexts. Physical-device and cross-network connectivity remain unverified.*
 
 ## Security and privacy design
 
-Implemented through the REST API and SignalR backend: cryptographically random opaque participant credentials with server-side SHA-256 verifiers, constant-time verifier comparison, session-bound authentication, one-use temporary SignalR tickets, exact participant connection binding, participant/role/permission checks, temporary bounded in-memory session state, pairing-code expiration, lifecycle deadlines, cleanup, rate limits, HTTPS redirection, production HSTS, security response headers, and authorized SDP/ICE signaling. These controls have backend automated tests; this is not a production security certification. Planned but not implemented: browser peer-connection handling, receiver consent/content validation, safe content rendering, and file transfer controls. The backend does not coordinate transfers or receive content. Diagnostic `ToString()` output is redacted for credential-bearing result types; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
+Implemented security boundaries include session-bound backend authorization, one-use SignalR tickets, exact participant connection binding, authorized SDP/ICE signaling, browser peer-generation ownership, bounded candidate buffers and operation deadlines, and fail-closed lifecycle cleanup. Backend controls have automated tests; this is not a production security certification. Receiver consent, content validation/rendering, and transfer controls remain unimplemented because no content transfer exists. The backend does not coordinate transfers or receive content. Credential-bearing diagnostic ToString output is redacted; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
 
 Remaining design intentions are not implemented or verified controls. DropLink does not claim malware scanning, malware-free content, guaranteed peer connectivity, or protection from compromised devices, browsers, or backend systems.
 
 ## Current repository structure
 
-This is the current repository layout. The frontend implements pairing and session lifecycle coordination; browser peer connections and content sharing are not available.
+This is the current repository layout. The frontend implements pairing, lifecycle coordination, and browser peer-connection setup; content sharing is not available.
 
 Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; `backend/src/DropLink.Api/Sessions/` contains HTTP controllers, DTOs, authentication, security and cleanup; and `backend/src/DropLink.Api/RealTime/` contains ticket authentication, the SignalR hub, connection registry, notifications, and signaling relay. Backend unit and integration tests cover the session lifecycle, HTTP, WebSocket, authorization, security, and hosting behavior.
 
@@ -117,7 +121,8 @@ DropLink/
 |   |-- 01-Project-Overview.md through 07-System-Architecture.md
 |   |-- 08-REST-API.md
 |   |-- 09-SignalR-and-WebRTC-Signaling.md
-|   `-- 10-Frontend-Architecture.md
+|   |-- 10-Frontend-Architecture.md
+|   `-- 11-WebRTC-Architecture.md
 `-- frontend/
     |-- package.json and package-lock.json
     |-- vite.config.ts (secure /health, /api, and /hubs/session proxies)
@@ -166,6 +171,7 @@ frontend/
 - [REST API](docs/08-REST-API.md)
 - [SignalR and WebRTC Signaling](docs/09-SignalR-and-WebRTC-Signaling.md)
 - [Frontend Architecture](docs/10-Frontend-Architecture.md)
+- [WebRTC Architecture](docs/11-WebRTC-Architecture.md)
 
 ## Development roadmap
 
@@ -258,7 +264,7 @@ npm run build
 node --use-system-ca ./node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
-The preview server also proxies `/health`, `/api`, and `/hubs/session` to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The developer confirmed the G.8 manual pairing, lifecycle, recovery, responsive viewport, keyboard, and browser-storage checks. This does not certify broader browser compatibility or assistive-technology behavior. WebRTC peer connections, DataChannels, frontend connectivity confirmation, and file, text, or link transfer are not implemented.
+The preview server also proxies /health, /api, and /hubs/session to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The user confirmed H.8 and H.8.1 browser acceptance in two browser contexts on one computer, including peer/ICE/DTLS connectivity, stable signaling, open DataChannels, authoritative Connected state, reload cleanup, and successful creator- and joiner-initiated termination with remote observation. The H.8.1 End session action is covered by frontend regression tests for both approved roles. Physical-device connectivity, cross-network behavior, broader browser compatibility, assistive-technology behavior, and production deployment remain unverified. Host-only ICE remains configured; the interruption grace remains a provisional 10 seconds. File, text, and link transfer are unimplemented.
 
 ## Engineering methodology
 
@@ -270,13 +276,13 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 
 ## Known limitations
 
-- The developer confirmed the required G.8 manual browser acceptance checks. Broader browser compatibility, assistive-technology behavior, and production deployment remain unverified.
+- The user confirmed H.8/H.8.1 same-computer, two-context browser acceptance, including WebRTC readiness and explicit session termination by both roles. Physical-device connectivity, cross-network behavior, broader browser compatibility, assistive-technology behavior, and production deployment remain unverified.
 - REST authentication, authorization, rate limiting, request limits, and HTTP security controls are implemented and covered by backend tests. They have not undergone an independent penetration test or production deployment review.
 - Session state and rate limits are in memory on one backend instance. Restart clears active sessions and rate-limit quotas; instances do not share state.
 - Hashed rate-limit bucket collisions may cause unrelated IPs or participants to share a quota. Forwarded headers are intentionally ignored; reverse-proxy IP configuration needs deployment-specific review.
-- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented, along with the frontend authenticated lifecycle client. Participant connection reports do not prove WebRTC connectivity; browser peer connections and content transfer are unimplemented.
-- Direct WebRTC connectivity depends on browsers and network conditions; no paid TURN relay is planned.
-- Browser compatibility, performance, and real-network behavior remain unverified.
+- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented, along with the frontend peer-connection controller and DataChannel readiness observation. User-supplied H.8 results verified these on two browser contexts on one computer; participant reports alone do not prove WebRTC connectivity in other environments. Content transfer is unimplemented.
+- Host-only ICE is configured. Direct WebRTC connectivity depends on browser and network conditions; physical-device and cross-network connectivity remain unverified. No paid TURN relay is planned.
+- Broader browser compatibility, performance, assistive-technology behavior, and production deployment remain unverified.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.
 - Session state is in memory; a backend restart invalidates active sessions under the fail-closed approach.
 

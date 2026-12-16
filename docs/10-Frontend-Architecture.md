@@ -1,10 +1,10 @@
 # DropLink — Frontend Architecture
 
-Version: 0.1 | Status: Frontend implementation reference; G.8 manual browser acceptance user-confirmed complete
+Version: 0.1 | Status: Frontend implementation reference; H.8/H.8.1 same-computer browser acceptance user-confirmed complete
 
 ## 1. Purpose and status
 
-This document describes the implemented React pairing and lifecycle interface, its REST and SignalR integration, security boundaries, and the separate future WebRTC/transfer boundary. The frontend includes typed REST contracts, an in-memory credential owner, reducer/context session state, authenticated SignalR lifecycle notifications, create/join, creator approval/rejection, joiner withdrawal, status refresh, explicit recovery, sanitized errors, and an application error boundary. Backend contracts are documented in [08-REST-API.md](08-REST-API.md) and [09-SignalR-and-WebRTC-Signaling.md](09-SignalR-and-WebRTC-Signaling.md). The developer confirmed the G.8 manual browser acceptance checks. Browser peer connections, DataChannels, frontend connectivity confirmation, content sharing, PWA functionality, and production deployment are not implemented.
+This document describes the implemented React pairing and lifecycle interface, REST and SignalR integration, and active H.3-H.7 WebRTC connection foundation. The frontend includes typed REST contracts, in-memory credential ownership, reducer/context state, authenticated SignalR lifecycle and signaling, create/join and approval flows, revision-aware reconciliation, sanitized errors, an application error boundary, and a generation-scoped peer controller. That controller conducts one SDP offer/answer exchange, bounded ICE exchange, observes the expected DataChannel, and reports local readiness. The user confirmed H.8/H.8.1 browser acceptance in two browser contexts on one computer, including peer connectivity, DataChannel readiness, authoritative Connected state, and termination initiated by both approved participants. Physical-device and cross-network connectivity remain unverified. File, text, and link transfer, PWA functionality, and production deployment are not implemented.
 
 The frontend uses React, TypeScript, Vite, Tailwind CSS, native Fetch, React Context, and `useReducer`. The only new runtime dependency approved for this architecture baseline is the official `@microsoft/signalr` JavaScript client, pinned exactly in `frontend/package.json`. No state-management, routing, HTTP, or component library is introduced.
 
@@ -51,16 +51,16 @@ Shared modules belong under `src/shared/` only when actual use across features d
 | UI state and user intent | Session feature reducer/context | Serializable, render-safe session projection, safe errors, pending operations, and SignalR transport condition; no credential secret or large binary content |
 | REST communication | Session API feature | Native Fetch, typed request/response mapping, cancellation, and sanitized errors |
 | SignalR communication | Session realtime feature | Ticket acquired from REST, fresh ticket per new connection, typed event registration and teardown |
-| Peer connection and ICE state (future) | Dedicated WebRTC feature | Browser-owned; separate from backend session status and SignalR connection state |
+| Peer connection and ICE state | WebRTC feature | Browser-owned native state; separate from backend lifecycle and SignalR transport state |
 | File/text buffers (future) | Transfer engine | Outside React render state; lifecycle and memory cleanup owned by transfer modules |
 
 Dependency direction is presentation → session hooks/actions → session API/realtime contracts. The API and realtime modules do not import React UI components. The backend remains the authorization and lifecycle authority; client state is a scoped projection for rendering and intent handling.
 
 ## 4. Session lifecycle state
 
-The frontend will model backend lifecycle values without inventing new terminal or recovery states. The session reducer should hold the current session identifier, participant role and permission needed by the UI, status, latest applied revision, pending participant identifier when creator-scoped, connection-display state, and a sanitized user-facing error. Credential material is held separately by the credential owner and is not reducer state.
+The frontend models backend lifecycle values without inventing server terminal states. The session reducer holds the current session identifier, participant role and permission, status, latest applied revision, pending participant identifier when creator-scoped, local connection-display state, and a sanitized user-facing error. Credential material is held separately by the credential owner and is not reducer state.
 
-Apply an incoming REST status only when its revision is greater than the latest applied revision. Equal/older revisions are ignored; identical revisions are idempotent and conflicting equal-revision snapshots cannot overwrite accepted state. SignalR notifications are validated triggers to fetch caller-scoped REST status; their partial fields are never used to synthesize authoritative snapshots. Coalesce overlapping reads, defer notification-triggered reads while a user operation is active, and process any newer notification queued during a read. SignalR transport state is separate from backend lifecycle and future WebRTC connectivity; an established hub connection is not peer connectivity or consent.
+Apply an incoming REST status only when its revision is greater than the latest applied revision. Equal/older revisions are ignored; identical revisions are idempotent and conflicting equal-revision snapshots cannot overwrite accepted state. SignalR notifications are validated triggers to fetch caller-scoped REST status; their partial fields are never used to synthesize authoritative snapshots. Coalesce overlapping reads, defer notification-triggered reads while a user operation is active, and process any newer notification queued during a read. SignalR transport, browser-local WebRTC readiness, and backend lifecycle are separate states; an established hub connection is not peer connectivity or receiver consent.
 
 Clear the credential owner and session UI state on 401 authorization loss, explicit session closure, or a terminal/expired state. Do not preserve credentials across reloads. Do not use localStorage, sessionStorage, IndexedDB, cookies, URLs, or browser-managed persistence for participant credentials.
 
@@ -76,17 +76,19 @@ The session realtime feature uses the pinned `@microsoft/signalr` client through
 
 The browser SignalR client must put its access token in the WebSocket query parameter because browser WebSocket APIs cannot set the required authorization header. The ticket is a short-lived bearer secret. The SignalR library transiently retains/uses it while constructing and opening the WebSocket URL; application code cannot guarantee memory erasure. The backend removes `access_token` from later application request diagnostics and the existing Vite proxy redacts it, but browser, extension, endpoint, reverse-proxy, hosting, and infrastructure retention remain outside the frontend's control. Configure SignalR logging to `LogLevel.None`, never forward library exception messages to Context/UI, and report only safe failure categories.
 
-Register the six documented pairing/lifecycle event names before starting the connection and validate each payload at runtime. Treat notifications as transient hints, reject malformed/cross-session/recipient-inapplicable events, and reconcile through REST. On disconnect, reconcile once; keep credentials if status remains authorized, and clear them on definitive authorization loss, unavailable session, or recipient-scoped revocation/termination. The client has bounded startup/shutdown, one active connection per provider, no automatic reconnect, and explicit recovery with a fresh ticket. Dispose handlers and stop obsolete connections on reset, termination, authorization loss, or provider cleanup. If initial offer/answer signaling is later missed, follow the backend's fail-closed policy; do not implement automatic renegotiation or ICE restart.
+Register lifecycle and signaling event handlers before starting the connection and validate each payload at runtime. Treat notifications as transient hints, reject malformed/cross-session/recipient-inapplicable events, and reconcile through REST. On disconnect, reconcile once; keep credentials only if status remains authorized, and clear them on definitive authorization loss, unavailable session, or recipient-scoped revocation/termination. The client has bounded startup/shutdown, one active connection per provider, no automatic reconnect, and explicit recovery with a fresh ticket. Dispose handlers and stop obsolete connections on reset, termination, authorization loss, or provider cleanup. If the initial offer/answer is missed, fail closed and require a new session; do not renegotiate or restart ICE.
 
 The Vite development and preview proxies retain TLS verification and the browser Origin. Do not weaken `secure: true`, add wildcard CORS, or silently add development origins to production configuration.
 
-## 7. Future WebRTC boundary
+## 7. WebRTC connection foundation and transfer boundary
 
-WebRTC is a later feature. A dedicated peer-connection module will own `RTCPeerConnection`, local ICE gathering, remote candidate application, and connectivity observations. Through a narrow signaling interface it may later invoke the authenticated hub's `SendOffer`, `SendAnswer`, and `SendIceCandidate` methods and consume `OfferReceived`, `AnswerReceived`, and `IceCandidateReceived` events according to [09-SignalR-and-WebRTC-Signaling.md](09-SignalR-and-WebRTC-Signaling.md). G.4 does not invoke those methods or create peer connections. Backend `Connected` means both participants reported completion; it is not proof of a browser peer connection or DataChannel. No WebRTC renegotiation, ICE restart, DataChannel, or transfer code is implemented here.
+The WebRTC foundation is implemented through H.7. After authoritative approved `Connecting` state and authenticated SignalR readiness, `SessionProvider` owns one generation-scoped controller. It performs one initial SDP/ICE negotiation, monitors one reliable ordered DataChannel, and reports readiness only after local peer and channel readiness. Initial establishment completion is latched; subsequent native candidate operations remain capped and valid late ICE does not reapply the original establishment deadline. A temporary post-establishment disconnection withdraws local readiness and receives a provisional fixed 10-second monotonic grace period on the same peer connection. Recovery is passive; expiry, permanent failure, channel failure, authorization loss, and terminal lifecycle state dispose local resources and fail closed. The user can explicitly end or locally reset an interrupted/failed session; a local reset does not claim the backend session was closed. UI state contains only safe status summaries. Backend `Connected` records distinct participant reports; it is not independent proof of peer connectivity. No DataChannel application protocol, file/text/link transfer, renegotiation, or ICE restart is implemented. See [11-WebRTC-Architecture.md](11-WebRTC-Architecture.md) for the exact implementation boundary and provisional limits.
+
+Backend connectivity reports from the same participant are idempotent while the session remains `Connecting`; only the distinct peer report completes the transition. When an API or SignalR operation discovers expiry, the backend invalidates credentials and pairing codes synchronously and preserves a bounded cleanup event for ticket revocation, connection cleanup, and best-effort notification. A pending event can temporarily retain its session-capacity slot until cleanup processes it.
 
 ## 8. Error handling and cleanup
 
-Expected REST outcomes become typed feature results; transport errors and malformed responses become sanitized failures. Safe error categories remain distinct in the UI, valid `Retry-After` values provide rounded wait guidance, and caller cancellation is not presented as a failure. An ambiguous mutation is described as unconfirmed and is never automatically repeated. Authorization loss clears sensitive state and stops real-time activity. A terminal session also clears credentials, listeners, timers, peer resources when introduced, and transient view state. Cleanup operations must be idempotent. Do not retry non-idempotent lifecycle calls blindly. Reconciliation reads backend status and revision before presenting a recovered view. An application error boundary outside the session provider presents a safe reload fallback for rendering failures; asynchronous and event-handler failures remain handled by their respective operation paths.
+Expected REST outcomes become typed feature results; transport errors and malformed responses become sanitized failures. Safe error categories remain distinct in the UI, valid `Retry-After` values provide rounded wait guidance, and caller cancellation is not presented as a failure. An ambiguous mutation is described as unresolved and is never automatically repeated. The connectivity report receives at most one authenticated status reconciliation; unresolved `Connecting` fails closed and attempts authorized session closure. Authorization loss clears sensitive state and stops real-time and peer activity. A terminal session also clears credentials, listeners, timers, peer resources, and transient view state. Cleanup operations are idempotent. Do not retry non-idempotent lifecycle calls blindly. Reconciliation reads backend status and revision before presenting a recovered view. An application error boundary outside the session provider presents a safe reload fallback for rendering failures; asynchronous and event-handler failures remain handled by their respective operation paths.
 
 ## 9. Testing strategy
 
@@ -94,7 +96,7 @@ Use the existing Vitest, React Testing Library, and jsdom setup. Automated cover
 
 ## 10. Phase 6 implementation sequence
 
-The table records the implementation sequence. G.1 through G.7 frontend implementation is present. G.8 automated checks and the user-confirmed manual acceptance are recorded below. Phase 6 frontend integration acceptance is complete; browser WebRTC and content transfer remain outside the implemented scope.
+The table records the implementation sequence. G.1-G.8 frontend session coordination and H.3-H.7 browser peer-connection functionality are implemented. The user confirmed the H.8/H.8.1 same-computer, two-context browser acceptance described in Section 18. Physical-device and cross-network connectivity remain unverified; content transfer remains outside the implemented scope.
 
 | Milestone | Planned scope |
 |---|---|
@@ -107,7 +109,7 @@ The table records the implementation sequence. G.1 through G.7 frontend implemen
 | G.7 | Pairing-flow integration, authorization-loss/terminal cleanup, and end-to-end UI verification |
 | G.8 | Accessibility, responsive behavior, security review, and final frontend verification |
 
-Future WebRTC connection management and content transfer remain separate later work and require their own approved scope. The order can be refined during each Stage 1 review without changing existing requirement meanings.
+The H.3-H.7 WebRTC connection foundation is implemented as described in section 7. Content transfer remains separate future work and requires its own approved scope. The order can be refined during each Stage 1 review without changing existing requirement meanings.
 
 ## 11. Dependency and security verification record
 
@@ -173,5 +175,34 @@ This reproduction establishes the defect exercised by the regression test. It do
 
 The developer confirmed all required G.8 manual browser acceptance checks passed. The reported successful pairing workflow reached authoritative backend state `Connecting` while SignalR live updates were connected. Confirmation covered session creation/joining, incoming pairing, approval, pairing-code invalidation, closure and remote termination, rejection/replacement, withdrawal, invalid/expired codes, interruption and explicit recovery, reload cleanup, the requested viewport sizes, keyboard/focus behavior, and absence of credentials from persistent browser storage.
 
-This verifies the browser session-coordination workflow at the tested setup. It does **not** mean that the browser established an `RTCPeerConnection`, exchanged media connectivity, opened a WebRTC DataChannel, or transferred files, text, or links. WebRTC connectivity and content sharing remain unimplemented.
+This verifies the browser session-coordination workflow at the tested setup and time. The later H.8 browser acceptance, recorded in Section 18, separately verified the peer connection, ICE, DataChannel readiness, bilateral backend connectivity state, reload cleanup, and H.8.1 session termination. File, text, and link sharing remain unimplemented.
+
+## 16. H.6 WebRTC readiness implementation and verification
+
+H.6 activates one peer controller for an approved session generation after authoritative `Connecting` state and authenticated SignalR readiness. The controller observes the expected reliable, ordered DataChannel and reports local readiness only after SDP completion, `connectionState === "connected"`, and `readyState === "open"`. The provider sends at most one authenticated connectivity report per generation, reconciles by session revision, and fails closed on unresolved report outcomes. Local status remains separate from backend lifecycle status. No live H.6 browser run is claimed.
+
+| H.6 check | Result |
+|---|---|
+| Frontend typecheck | Passed (`npm run typecheck`) |
+| Frontend lint | Passed (`npm run lint`) |
+| Frontend tests | 241 passed across 19 files |
+| Production build | Passed (`npm run build`) |
+| Dependency audit | 0 vulnerabilities (`npm audit --audit-level=low`) |
+| Browser WebRTC connectivity | Not verified live; deterministic mocks do not establish browser interoperability or network connectivity |
+
+## 17. H.8 automated verification status
+
+The H.8 automated verification completed with backend Debug and Release builds passing with 0 warnings and 0 errors. Debug and Release solution tests each passed 126 tests with 0 failures and 0 skips. Frontend typecheck, lint, 248 Vitest tests across 19 files, and production build passed. NuGet and npm vulnerability audits reported no vulnerable packages. The user subsequently confirmed H.8/H.8.1 manual browser acceptance; see Section 18. Physical-device and cross-network connectivity remain unverified, and no file, text, or link transfer is implemented.
+
+## 18. H.8/H.8.1 manual browser acceptance
+
+The user confirmed successful testing in two browser contexts on the same computer. Both native peer connections and ICE connections reached `connected`; signaling reached `stable`; host candidate pairs succeeded; both DTLS transports reached `connected`; and the expected `droplink-content-v1` DataChannels opened. The backend reached authoritative `Connected`. Reload returned each context to Create/Join without restoring the previous session, and no participant credentials appeared in localStorage or sessionStorage.
+
+The user also confirmed H.8.1 behavior: End session is visible to both creator and approved joiner. The existing close action disposes local WebRTC resources before attempting backend closure. The creator ended an established session and the joiner observed termination; a fresh session connected; then the joiner ended an established session and the creator observed termination. These are user-supplied manual results, not automated browser-test results. Automated panel regression coverage verifies that both approved roles receive the action and that duplicate closure clicks are suppressed while closure is pending.
+
+This acceptance does not verify connectivity between physical devices or across networks, broad browser compatibility, or production deployment. Host-only ICE remains configured. The post-establishment interruption grace period remains a provisional 10 seconds. File, text, and link transfers are not implemented.
+
+## 19. H.8.1 final closure verification
+
+The final closure run passed backend Debug and Release builds with 0 warnings and 0 errors. Debug and Release solution tests each passed 126 tests, with 0 failures and 0 skips. The NuGet vulnerability audit reported no vulnerable packages. Frontend typecheck, lint, 252 Vitest tests across 19 files, and production build passed; `npm audit --audit-level=low` reported 0 vulnerabilities. The focused SessionStatusPanel suite passed 11 tests, including creator and joiner End session access, duplicate-click prevention while closure is pending, pending-joiner restriction, refresh, and existing recovery controls.
 

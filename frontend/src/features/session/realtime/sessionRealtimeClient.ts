@@ -6,10 +6,25 @@ import {
   type HubConnection,
   type IHttpConnectionOptions,
 } from "@microsoft/signalr";
-import { parseSessionRealtimeNotification, type SessionRealtimeEventName, type SessionRealtimeNotification } from "./sessionRealtimeContracts";
+import {
+  parseSessionRealtimeNotification,
+  parseSessionSignalingEvent,
+  parseSignalingInvocationResult,
+  validateSessionSignalingRequest,
+  type IceCandidateRequest,
+  type SessionRealtimeEventName,
+  type SessionRealtimeHubEventName,
+  type SessionRealtimeNotification,
+  type SessionSignalingEvent,
+  type SessionSignalingEventName,
+  type SdpAnswerRequest,
+  type SdpOfferRequest,
+  type SignalingInvocationOutcome,
+} from "./sessionRealtimeContracts";
 
 export const SESSION_REALTIME_START_TIMEOUT_MS = 20_000;
 export const SESSION_REALTIME_STOP_TIMEOUT_MS = 5_000;
+export const SESSION_SIGNALING_INVOKE_TIMEOUT_MS = 10_000;
 
 export type SessionRealtimeFailure = "ticket_unavailable" | "connection_failed" | "connection_timeout" | "shutdown_timeout" | "cancelled";
 export type SessionRealtimeStartResult = { connected: true } | { connected: false; failure: SessionRealtimeFailure };
@@ -19,6 +34,7 @@ export interface RealtimeHubConnection {
   on(methodName: string, newMethod: (...args: unknown[]) => void): void;
   off(methodName: string, method?: (...args: unknown[]) => void): void;
   onclose(callback: (error?: Error) => void): void;
+  invoke<T = unknown>(methodName: string, ...args: unknown[]): Promise<T>;
   start(): Promise<void>;
   stop(): Promise<void>;
 }
@@ -29,26 +45,39 @@ export interface SessionRealtimeStartOptions {
   sessionId: string;
   getFreshTicket(): Promise<string>;
   onNotification(notification: SessionRealtimeNotification): void;
+  onSignaling?(event: SessionSignalingEvent): void;
   onClosed(): void;
   signal?: AbortSignal;
+  generation?: number;
+}
+
+export interface SessionSignalingInvokeOptions {
+  generation: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 interface ConnectionAttempt {
   connection: RealtimeHubConnection;
   options: SessionRealtimeStartOptions;
-  handlers: Map<SessionRealtimeEventName, (...args: unknown[]) => void>;
+  handlers: Map<SessionRealtimeHubEventName, (...args: unknown[]) => void>;
   obsolete: boolean;
   stopPromise: Promise<boolean> | null;
   startTask: Promise<void> | null;
   startSettled: boolean;
   stopCompleted: boolean;
+  signalingInFlight: boolean;
+  signalingFaulted: boolean;
+  obsoleteController: AbortController;
 }
 
 type DeadlineResult<T> = { kind: "completed"; value: T } | { kind: "failed" } | { kind: "timeout" } | { kind: "cancelled" };
 
-const eventNames: readonly SessionRealtimeEventName[] = [
+const lifecycleEventNames: readonly SessionRealtimeEventName[] = [
   "PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated",
 ];
+const signalingEventNames: readonly SessionSignalingEventName[] = ["OfferReceived", "AnswerReceived", "IceCandidateReceived"];
+const eventNames: readonly SessionRealtimeHubEventName[] = [...lifecycleEventNames, ...signalingEventNames];
 
 export function createSignalRConnection(url: string, options: IHttpConnectionOptions): HubConnection {
   return new HubConnectionBuilder()
@@ -77,15 +106,89 @@ export class SessionRealtimeClient {
   async stop(): Promise<boolean> {
     const attempt = this.current;
     if (!attempt) return true;
-    attempt.obsolete = true;
+    this.markObsolete(attempt);
     this.removeNotificationHandlers(attempt);
     return this.stopAttempt(attempt);
+  }
+
+  sendOffer(request: SdpOfferRequest, options: SessionSignalingInvokeOptions): Promise<SignalingInvocationOutcome> {
+    return this.invokeSignaling("SendOffer", request, options);
+  }
+
+  sendAnswer(request: SdpAnswerRequest, options: SessionSignalingInvokeOptions): Promise<SignalingInvocationOutcome> {
+    return this.invokeSignaling("SendAnswer", request, options);
+  }
+
+  sendIceCandidate(request: IceCandidateRequest, options: SessionSignalingInvokeOptions): Promise<SignalingInvocationOutcome> {
+    return this.invokeSignaling("SendIceCandidate", request, options);
+  }
+
+  private async invokeSignaling(
+    method: "SendOffer" | "SendAnswer" | "SendIceCandidate",
+    request: SdpOfferRequest | SdpAnswerRequest | IceCandidateRequest,
+    options: SessionSignalingInvokeOptions,
+  ): Promise<SignalingInvocationOutcome> {
+    const attempt = this.current;
+    if (!attempt || attempt.obsolete || this.current !== attempt || attempt.options.generation !== options.generation)
+      return { kind: "failed", reason: "obsolete", ambiguous: false };
+    const normalized = validateSessionSignalingRequest(method, request, attempt.options.sessionId);
+    if (!normalized) return { kind: "failed", reason: "local_validation", ambiguous: false };
+    if (options.signal?.aborted) return { kind: "failed", reason: "cancelled", ambiguous: false };
+    if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0))
+      return { kind: "failed", reason: "local_validation", ambiguous: false };
+    if (options.timeoutMs === 0) return { kind: "failed", reason: "timeout", ambiguous: false };
+    if (attempt.connection.state !== HubConnectionState.Connected) return { kind: "failed", reason: "disconnected", ambiguous: false };
+    if (attempt.signalingInFlight || attempt.signalingFaulted) return { kind: "failed", reason: "busy", ambiguous: attempt.signalingFaulted };
+
+    const requestedTimeout = options.timeoutMs;
+    const timeoutMs = Math.max(1, Math.min(SESSION_SIGNALING_INVOKE_TIMEOUT_MS,
+      requestedTimeout !== undefined && Number.isFinite(requestedTimeout) ? requestedTimeout : SESSION_SIGNALING_INVOKE_TIMEOUT_MS));
+    attempt.signalingInFlight = true;
+    let timedOutOrCancelled = false;
+    let invocation: Promise<unknown>;
+    try { invocation = Promise.resolve(attempt.connection.invoke<unknown>(method, normalized)); }
+    catch { invocation = Promise.reject(new Error("SignalR invocation failed.")); }
+    const outcome = await new Promise<SignalingInvocationOutcome>((resolve) => {
+      let settled = false;
+      const obsolete = () => finish({ kind: "failed", reason: "obsolete", ambiguous: true });
+      const finish = (result: SignalingInvocationOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", cancel);
+        attempt.obsoleteController.signal.removeEventListener("abort", obsolete);
+        resolve(result);
+      };
+      const cancel = () => {
+        timedOutOrCancelled = true;
+        finish({ kind: "failed", reason: "cancelled", ambiguous: true });
+      };
+      const timer = setTimeout(() => {
+        timedOutOrCancelled = true;
+        finish({ kind: "failed", reason: "timeout", ambiguous: true });
+      }, timeoutMs);
+      options.signal?.addEventListener("abort", cancel, { once: true });
+      attempt.obsoleteController.signal.addEventListener("abort", obsolete, { once: true });
+      if (options.signal?.aborted) cancel();
+      if (attempt.obsoleteController.signal.aborted) obsolete();
+      void invocation.then((value) => {
+        if (attempt.obsolete || this.current !== attempt || attempt.options.generation !== options.generation) {
+          finish({ kind: "failed", reason: "obsolete", ambiguous: true });
+          return;
+        }
+        finish(parseSignalingInvocationResult(value));
+      }, () => finish({ kind: "failed", reason: "transport_error", ambiguous: true }));
+    });
+    attempt.signalingInFlight = false;
+    if (timedOutOrCancelled || outcome.kind === "failed" && (outcome.reason === "transport_error" || outcome.reason === "malformed_result"))
+      attempt.signalingFaulted = true;
+    return outcome;
   }
 
   private async startNew(options: SessionRealtimeStartOptions): Promise<SessionRealtimeStartResult> {
     const previous = this.current;
     if (previous) {
-      previous.obsolete = true;
+      this.markObsolete(previous);
       this.removeNotificationHandlers(previous);
       if (!await this.stopAttempt(previous)) return { connected: false, failure: "shutdown_timeout" };
       if (previous.startTask && !previous.startSettled) {
@@ -120,8 +223,9 @@ export class SessionRealtimeClient {
     }
 
     const attempt: ConnectionAttempt = {
-      connection, options, handlers: new Map(), obsolete: false, stopPromise: null,
-      startTask: null, startSettled: false, stopCompleted: false,
+      connection, options: { ...options, generation: options.generation ?? 0 }, handlers: new Map(), obsolete: false, stopPromise: null,
+      startTask: null, startSettled: false, stopCompleted: false, signalingInFlight: false, signalingFaulted: false,
+      obsoleteController: new AbortController(),
     };
     this.current = attempt;
     this.registerNotificationHandlers(attempt);
@@ -133,7 +237,7 @@ export class SessionRealtimeClient {
     try { startTask = connection.start(); }
     catch {
       attempt.startSettled = true;
-      attempt.obsolete = true;
+      this.markObsolete(attempt);
       return await this.cleanupAfterStartFailure(attempt, "connection_failed");
     }
     // A WebSocket may complete after our bounded start deadline; in that case the exact obsolete
@@ -156,14 +260,14 @@ export class SessionRealtimeClient {
     const outcome = await withDeadline(startTask, SESSION_REALTIME_START_TIMEOUT_MS, options.signal);
     if (outcome.kind === "completed") {
       if (attempt.obsolete || this.current !== attempt || options.signal?.aborted) {
-        attempt.obsolete = true;
+        this.markObsolete(attempt);
         const stopped = await this.stopAttempt(attempt);
         return { connected: false, failure: stopped ? "cancelled" : "shutdown_timeout" };
       }
       return { connected: true };
     }
 
-    attempt.obsolete = true;
+    this.markObsolete(attempt);
     const failure: SessionRealtimeFailure = outcome.kind === "timeout" ? "connection_timeout"
       : outcome.kind === "cancelled" ? "cancelled"
       : ticketFailed ? "ticket_unavailable" : "connection_failed";
@@ -174,6 +278,12 @@ export class SessionRealtimeClient {
   private async cleanupAfterStartFailure(attempt: ConnectionAttempt, failure: SessionRealtimeFailure): Promise<SessionRealtimeStartResult> {
     const stopped = await this.stopAttempt(attempt);
     return { connected: false, failure: stopped ? failure : "shutdown_timeout" };
+  }
+
+  private markObsolete(attempt: ConnectionAttempt): void {
+    if (attempt.obsolete) return;
+    attempt.obsolete = true;
+    attempt.obsoleteController.abort();
   }
 
   private stopAttempt(attempt: ConnectionAttempt): Promise<boolean> {
@@ -205,7 +315,13 @@ export class SessionRealtimeClient {
     for (const event of eventNames) {
       const handler = (...args: unknown[]) => {
         if (attempt.obsolete || this.current !== attempt || args.length !== 1) return;
-        const notification = parseSessionRealtimeNotification(event, args[0], attempt.options.sessionId);
+        if ((signalingEventNames as readonly string[]).includes(event)) {
+          const signalingEvent = parseSessionSignalingEvent(event as SessionSignalingEventName, args[0], attempt.options.sessionId);
+          if (!signalingEvent || !attempt.options.onSignaling) return;
+          try { attempt.options.onSignaling(signalingEvent); } catch { /* Consumer failures do not escape the transport handler. */ }
+          return;
+        }
+        const notification = parseSessionRealtimeNotification(event as SessionRealtimeEventName, args[0], attempt.options.sessionId);
         if (!notification) return;
         try { attempt.options.onNotification(notification); } catch { /* Untrusted event callbacks cannot escape the transport handler. */ }
       };

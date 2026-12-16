@@ -13,10 +13,10 @@ public sealed record IssuedParticipantCredential(Guid SessionId, Guid Participan
 {
     public override string ToString() => $"{nameof(IssuedParticipantCredential)} {{ SessionId = {SessionId}, ParticipantId = {ParticipantId} }}";
 }
-public sealed record SessionOperationResult(SessionError Error, SessionSnapshot? Session = null, IssuedParticipantCredential? IssuedCredential = null, string? PairingCode = null)
+public sealed record SessionOperationResult(SessionError Error, SessionSnapshot? Session = null, IssuedParticipantCredential? IssuedCredential = null, string? PairingCode = null, bool StateChanged = true)
 {
     public bool Succeeded => Error == SessionError.None;
-    public static SessionOperationResult Fail(SessionError error) => new(error);
+    public static SessionOperationResult Fail(SessionError error) => new(error, StateChanged: false);
     public override string ToString() => $"{nameof(SessionOperationResult)} {{ Error = {Error}, Succeeded = {Succeeded} }}";
 }
 public sealed record SessionOptions(TimeSpan PairingCodeLifetime, TimeSpan ApprovalLifetime, TimeSpan ConnectionLifetime, TimeSpan InactivityLifetime, int MaximumSessions, int CodeAttempts)

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HubConnectionBuilder, HubConnectionState, HttpTransportType, LogLevel, type HubConnection, type IHttpConnectionOptions } from "@microsoft/signalr";
-import { createSignalRConnection, SessionRealtimeClient, SESSION_REALTIME_START_TIMEOUT_MS, SESSION_REALTIME_STOP_TIMEOUT_MS, type RealtimeHubConnection, type RealtimeConnectionFactory } from "./sessionRealtimeClient";
+import { createSignalRConnection, SessionRealtimeClient, SESSION_REALTIME_START_TIMEOUT_MS, SESSION_REALTIME_STOP_TIMEOUT_MS, SESSION_SIGNALING_INVOKE_TIMEOUT_MS, type RealtimeHubConnection, type RealtimeConnectionFactory } from "./sessionRealtimeClient";
 import { parseSessionRealtimeNotification, type SessionRealtimeEventName } from "./sessionRealtimeContracts";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
@@ -13,6 +13,7 @@ class FakeConnection implements RealtimeHubConnection {
   readonly handlers = new Map<string, (...args: unknown[]) => void>();
   readonly startMock = vi.fn<() => Promise<void>>();
   readonly stopMock = vi.fn<() => Promise<void>>();
+  readonly invokeMock = vi.fn<(methodName: string, ...args: unknown[]) => Promise<unknown>>();
   readonly offMock = vi.fn<(name: string, handler?: (...args: unknown[]) => void) => void>();
   readonly onClose: Array<(error?: Error) => void> = [];
   readonly url: string;
@@ -27,6 +28,7 @@ class FakeConnection implements RealtimeHubConnection {
       this.state = HubConnectionState.Connected;
     });
     this.stopMock.mockImplementation(async () => { this.state = HubConnectionState.Disconnected; });
+    this.invokeMock.mockResolvedValue({ succeeded: true, errorCode: null });
   }
 
   on(name: string, handler: (...args: unknown[]) => void): void { this.handlers.set(name, handler); }
@@ -37,6 +39,7 @@ class FakeConnection implements RealtimeHubConnection {
   onclose(callback: (error?: Error) => void): void { this.onClose.push(callback); }
   start(): Promise<void> { return this.startMock(); }
   stop(): Promise<void> { return this.stopMock(); }
+  invoke<T = unknown>(methodName: string, ...args: unknown[]): Promise<T> { return this.invokeMock(methodName, ...args) as Promise<T>; }
   emit(name: string, ...args: unknown[]): void { this.handlers.get(name)?.(...args); }
   closeRemotely(): void { this.state = HubConnectionState.Disconnected; for (const callback of this.onClose) callback(); }
 }
@@ -112,7 +115,7 @@ describe("SessionRealtimeClient", () => {
     let handlersPresentAtStart = false;
     const client = new SessionRealtimeClient(factoryFor(connections, (connection) => {
       connection.startMock.mockImplementation(async () => {
-        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated"].every((name) => connection.handlers.has(name));
+        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "OfferReceived", "AnswerReceived", "IceCandidateReceived"].every((name) => connection.handlers.has(name));
         await connection.options.accessTokenFactory?.();
         connection.state = HubConnectionState.Connected;
       });
@@ -155,20 +158,27 @@ describe("SessionRealtimeClient", () => {
     const connections: FakeConnection[] = [];
     const client = new SessionRealtimeClient(factoryFor(connections));
     const received: unknown[] = [];
-    await client.start({ sessionId, getFreshTicket: async () => "ticket", onNotification: (event) => received.push(event), onClosed: () => undefined });
+    const signalingReceived: unknown[] = [];
+    await client.start({ sessionId, getFreshTicket: async () => "ticket", onNotification: (event) => received.push(event),
+      onSignaling: (event) => signalingReceived.push(event), onClosed: () => undefined });
     const connection = connections[0]!;
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
+    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" });
     connection.emit("SessionStateChanged", notification("SessionStateChanged", { sessionId: "44444444-4444-4444-8444-444444444444" }));
     connection.emit("PairingRequested", notification("PairingRequested"), {});
     expect(received).toHaveLength(1);
+    expect(signalingReceived).toHaveLength(1);
     const staleHandler = connection.handlers.get("SessionStateChanged")!;
+    const staleSignalingHandler = connection.handlers.get("OfferReceived")!;
     expect(await client.stop()).toBe(true);
     expect(connection.handlers.size).toBe(0);
-    expect(connection.offMock).toHaveBeenCalledTimes(6);
+    expect(connection.offMock).toHaveBeenCalledTimes(9);
     await client.start({ sessionId, getFreshTicket: async () => "fresh-ticket", onNotification: (event) => received.push(event), onClosed: () => undefined });
     staleHandler(notification("SessionStateChanged", { revision: 9 }));
+    staleSignalingHandler({ sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" });
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
     expect(received).toHaveLength(1);
+    expect(signalingReceived).toHaveLength(1);
   });
 
   it("bounds startup, actively stops, and stops again if the obsolete start completes late", async () => {
@@ -266,5 +276,115 @@ describe("SessionRealtimeClient", () => {
     connections[0]!.closeRemotely();
     expect(closed).toHaveBeenCalledTimes(1);
     expect(connections).toHaveLength(1);
+  });
+
+  it("invokes the exact signaling methods with normalized payloads and accepts only relay acceptance", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, generation: 7, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
+    const connection = connections[0]!;
+    const offer = { sessionId, negotiationId: pendingId, sdp: "v=0\r\n" };
+    await expect(client.sendOffer(offer, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
+    expect(connection.invokeMock).toHaveBeenLastCalledWith("SendOffer", offer);
+    await expect(client.sendAnswer({ ...offer }, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
+    expect(connection.invokeMock).toHaveBeenLastCalledWith("SendAnswer", offer);
+    const candidate = { sessionId, negotiationId: pendingId, candidate: "", sdpMid: "0", sdpMLineIndex: null };
+    await expect(client.sendIceCandidate(candidate, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
+    expect(connection.invokeMock).toHaveBeenLastCalledWith("SendIceCandidate", candidate);
+  });
+
+  it("rejects invalid local requests without sending and preserves only known backend error codes", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, generation: 1, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
+    const connection = connections[0]!;
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "secret" }, { generation: 1 }))
+      .resolves.toEqual({ kind: "failed", reason: "local_validation", ambiguous: false });
+    expect(connection.invokeMock).not.toHaveBeenCalled();
+    connection.invokeMock.mockResolvedValueOnce({ succeeded: false, errorCode: "signaling_rate_limited" });
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 1 }))
+      .resolves.toEqual({ kind: "rejected", errorCode: "signaling_rate_limited" });
+    connection.invokeMock.mockResolvedValueOnce({ succeeded: false, errorCode: "secret from server" });
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 1 }))
+      .resolves.toEqual({ kind: "failed", reason: "malformed_result", ambiguous: true });
+  });
+
+  it("delivers validated signaling events before and after lifecycle events without exposing malformed or cross-session data", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    const notifications: unknown[] = [];
+    const signaling: unknown[] = [];
+    await client.start({ sessionId, generation: 2, getFreshTicket: async () => "ticket", onNotification: (event) => notifications.push(event), onSignaling: (event) => signaling.push(event), onClosed: () => undefined });
+    const connection = connections[0]!;
+    expect([...connection.handlers.keys()]).toContain("OfferReceived");
+    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" });
+    connection.emit("OfferReceived", { sessionId: "44444444-4444-4444-8444-444444444444", negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" });
+    connection.emit("IceCandidateReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, candidate: "", sdpMid: null, sdpMLineIndex: null });
+    connection.emit("SessionStateChanged", notification("SessionStateChanged"));
+    expect(signaling).toHaveLength(1);
+    expect(signaling[0]).toMatchObject({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId });
+    expect(notifications).toHaveLength(1);
+  });
+
+  it("bounds invocation waiting, distinguishes cancellation, and ignores late completions without retry", async () => {
+    expect(SESSION_SIGNALING_INVOKE_TIMEOUT_MS).toBe(10_000);
+    vi.useFakeTimers();
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, generation: 3, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
+    const connection = connections[0]!;
+    let finish!: (value: unknown) => void;
+    connection.invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const timed = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 3, timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(timed).resolves.toEqual({ kind: "failed", reason: "timeout", ambiguous: true });
+    expect(vi.getTimerCount()).toBe(0);
+    finish({ succeeded: true, errorCode: null });
+    await Promise.resolve();
+    expect(connection.invokeMock).toHaveBeenCalledTimes(1);
+    await expect(client.sendAnswer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 3 }))
+      .resolves.toEqual({ kind: "failed", reason: "busy", ambiguous: true });
+  });
+
+  it("does not send when already cancelled and suppresses a late result from an obsolete generation", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, generation: 4, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
+    const connection = connections[0]!;
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 4, signal: cancelled.signal }))
+      .resolves.toEqual({ kind: "failed", reason: "cancelled", ambiguous: false });
+    expect(connection.invokeMock).not.toHaveBeenCalled();
+    let finish!: (value: unknown) => void;
+    connection.invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const obsolete = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 4 });
+    await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
+    await client.stop();
+    finish({ succeeded: true, errorCode: null });
+    await expect(obsolete).resolves.toEqual({ kind: "failed", reason: "obsolete", ambiguous: true });
+  });
+
+  it("distinguishes a disconnected transport and cancellation after send begins", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, generation: 6, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
+    const connection = connections[0]!;
+    connection.state = HubConnectionState.Disconnected;
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 6 }))
+      .resolves.toEqual({ kind: "failed", reason: "disconnected", ambiguous: false });
+    expect(connection.invokeMock).not.toHaveBeenCalled();
+    connection.state = HubConnectionState.Connected;
+    let rejectInvocation!: (reason?: unknown) => void;
+    connection.invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectInvocation = reject; }));
+    const controller = new AbortController();
+    const pending = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 6, signal: controller.signal });
+    await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
+    controller.abort();
+    await expect(pending).resolves.toEqual({ kind: "failed", reason: "cancelled", ambiguous: true });
+    rejectInvocation(new Error("synthetic private transport detail"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(connection.invokeMock).toHaveBeenCalledOnce();
   });
 });

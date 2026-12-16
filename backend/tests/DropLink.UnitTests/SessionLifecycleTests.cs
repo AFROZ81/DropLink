@@ -12,6 +12,39 @@ public sealed class SessionLifecycleTests
     [Fact]
     public void Requires_both_authorized_participants_to_report_connection()
     { var f = NewFixture(); var c = f.Creator.IssuedCredential!; var j = f.Join.IssuedCredential!; Assert.True(f.Manager.Approve(c.SessionId, c.ParticipantId, j.ParticipantId, c.Credential, true).Succeeded); Assert.Equal(SessionStatus.Connecting, f.Manager.Connect(c.SessionId, j.ParticipantId, j.Credential).Session!.Status); Assert.Equal(SessionError.Unauthorized, f.Manager.Connect(c.SessionId, j.ParticipantId, "bad").Error); Assert.Equal(SessionStatus.Connected, f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential).Session!.Status); }
+
+    [Fact]
+    public void Repeated_connectivity_report_while_connecting_is_idempotent_and_does_not_count_as_peer_report()
+    {
+        var f = NewFixture(); var c = f.Creator.IssuedCredential!; var j = f.Join.IssuedCredential!;
+        Assert.True(f.Manager.Approve(c.SessionId, c.ParticipantId, j.ParticipantId, c.Credential, true).Succeeded);
+        var first = f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential);
+        Assert.True(first.Succeeded); Assert.True(first.StateChanged); Assert.Equal(SessionStatus.Connecting, first.Session!.Status);
+        f.Clock.Advance(TimeSpan.FromSeconds(3));
+        var duplicate = f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential);
+        Assert.True(duplicate.Succeeded); Assert.False(duplicate.StateChanged);
+        Assert.Equal(first.Session.Revision, duplicate.Session!.Revision);
+        Assert.Equal(first.Session.LastActivityAt, duplicate.Session.LastActivityAt);
+        Assert.Equal(SessionStatus.Connecting, duplicate.Session.Status);
+        var peer = f.Manager.Connect(j.SessionId, j.ParticipantId, j.Credential);
+        Assert.True(peer.Succeeded); Assert.True(peer.StateChanged); Assert.Equal(SessionStatus.Connected, peer.Session!.Status);
+    }
+
+    [Fact]
+    public async Task Concurrent_duplicate_connectivity_reports_change_state_once()
+    {
+        var f = NewFixture(); var c = f.Creator.IssuedCredential!; var j = f.Join.IssuedCredential!;
+        Assert.True(f.Manager.Approve(c.SessionId, c.ParticipantId, j.ParticipantId, c.Credential, true).Succeeded);
+        using var start = new ManualResetEventSlim(false);
+        var first = Task.Run(() => { start.Wait(); return f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential); });
+        var second = Task.Run(() => { start.Wait(); return f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential); });
+        start.Set();
+        var results = await Task.WhenAll(first, second);
+        Assert.All(results, result => Assert.True(result.Succeeded));
+        Assert.Single(results, result => result.StateChanged);
+        Assert.Single(results, result => !result.StateChanged);
+        Assert.All(results, result => Assert.Equal(SessionStatus.Connecting, result.Session!.Status));
+    }
     [Fact]
     public void Approval_timeout_releases_slot_but_code_deadline_is_unchanged()
     { var f = NewFixture(); f.Clock.Advance(TimeSpan.FromSeconds(60)); Assert.Equal(SessionError.InvalidState, f.Manager.Approve(f.Creator.Session!.SessionId, f.Creator.IssuedCredential!.ParticipantId, f.Join.IssuedCredential!.ParticipantId, f.Creator.IssuedCredential.Credential, true).Error); Assert.True(f.Manager.Join(f.Creator.PairingCode).Succeeded); Assert.Equal(Start.AddMinutes(5), f.Creator.Session.PairingCodeExpiresAt); }
@@ -32,9 +65,27 @@ public sealed class SessionLifecycleTests
     [Fact]
     public void Connection_timeout_at_boundary_invalidates_credentials()
     { var f = NewFixture(); var c = f.Creator.IssuedCredential!; var j = f.Join.IssuedCredential!; f.Manager.Approve(c.SessionId, c.ParticipantId, j.ParticipantId, c.Credential, true); f.Clock.Advance(TimeSpan.FromSeconds(30)); Assert.Equal(SessionError.NotFound, f.Manager.Connect(c.SessionId, j.ParticipantId, j.Credential).Error); Assert.Equal(SessionError.NotFound, f.Manager.Validate(c.SessionId, c.ParticipantId, c.Credential).Error); }
+
+    [Fact]
+    public void Operation_triggered_expiration_is_retained_once_until_cleanup_processing_and_bounds_capacity()
+    {
+        var clock = new Clock(Start);
+        var manager = new InMemorySessionManager(SessionOptions.Default with { MaximumSessions = 1 }, clock, new Code(), new CryptographicCredentialService());
+        var creator = manager.Create(); var issued = creator.IssuedCredential!;
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(SessionError.NotFound, manager.ReadStatus(issued.SessionId, issued.ParticipantId, issued.Credential).Error);
+        Assert.Equal(SessionError.CapacityReached, manager.Create().Error);
+
+        var transition = Assert.Single(manager.CleanupExpiredSessionsWithEvents());
+        Assert.Equal("session_expired", transition.Reason);
+        Assert.Equal(SessionStatus.Expired, transition.Session.Status);
+        Assert.Equal(1, transition.Session.Revision);
+        Assert.Empty(manager.CleanupExpiredSessionsWithEvents());
+        Assert.True(manager.Create().Succeeded);
+    }
     [Fact]
     public void Inactivity_expires_session_and_cleanup_releases_capacity()
-    { var clock = new Clock(Start); var manager = new InMemorySessionManager(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(15), 1, 3), clock, new Code(), new CryptographicCredentialService()); var creator = manager.Create(); clock.Advance(TimeSpan.FromMinutes(15)); Assert.Equal(1, manager.CleanupExpiredSessions()); Assert.True(manager.Create().Succeeded); Assert.Equal(SessionError.NotFound, manager.Validate(creator.Session!.SessionId, creator.IssuedCredential!.ParticipantId, creator.IssuedCredential.Credential).Error); }
+    { var clock = new Clock(Start); var manager = new InMemorySessionManager(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(15), 1, 3), clock, new Code(), new CryptographicCredentialService()); var creator = manager.Create(); clock.Advance(TimeSpan.FromMinutes(15)); Assert.Equal(1, manager.CleanupExpiredSessions()); Assert.Single(manager.CleanupExpiredSessionsWithEvents()); Assert.True(manager.Create().Succeeded); Assert.Equal(SessionError.NotFound, manager.Validate(creator.Session!.SessionId, creator.IssuedCredential!.ParticipantId, creator.IssuedCredential.Credential).Error); }
     [Fact]
     public void Read_only_checks_and_invalid_credentials_do_not_extend_inactivity()
     { var f = NewFixture(); var c = f.Creator.IssuedCredential!; var j = f.Join.IssuedCredential!; f.Manager.Approve(c.SessionId, c.ParticipantId, j.ParticipantId, c.Credential, true); f.Manager.Connect(c.SessionId, j.ParticipantId, j.Credential); f.Manager.Connect(c.SessionId, c.ParticipantId, c.Credential); f.Clock.Advance(TimeSpan.FromMinutes(14)); Assert.True(f.Manager.Validate(c.SessionId, c.ParticipantId, c.Credential).Succeeded); Assert.Equal(SessionError.Unauthorized, f.Manager.Close(c.SessionId, c.ParticipantId, "invalid").Error); f.Clock.Advance(TimeSpan.FromMinutes(1)); Assert.Equal(SessionError.NotFound, f.Manager.Validate(c.SessionId, c.ParticipantId, c.Credential).Error); }

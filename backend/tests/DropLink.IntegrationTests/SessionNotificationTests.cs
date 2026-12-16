@@ -119,6 +119,10 @@ public sealed class SessionNotificationTests
         using var creatorConnected = await Lifecycle(http, creator, "connected", null);
         using var creatorConnectState = await ReceiveEvent(creatorSocket, "SessionStateChanged");
         using var joinerConnectState = await ReceiveEvent(joinerSocket, "SessionStateChanged");
+        using var duplicateCreatorReport = await Lifecycle(http, creator, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, duplicateCreatorReport.StatusCode);
+        await AssertNoEvent(creatorSocket);
+        await AssertNoEvent(joinerSocket);
         using var joinerConnected = await Lifecycle(http, joiner, "connected", null);
         using var creatorFinalState = await ReceiveEvent(creatorSocket, "SessionStateChanged");
         using var joinerFinalState = await ReceiveEvent(joinerSocket, "SessionStateChanged");
@@ -299,7 +303,7 @@ public sealed class SessionNotificationTests
     }
 
     [Fact]
-    public async Task Operation_level_inactivity_expiration_is_reconciled_by_the_bounded_connection_sweep()
+    public async Task Operation_level_inactivity_expiration_retains_terminal_processing_and_revokes_ticket_and_socket()
     {
         var clock = new ControllableClock();
         var options = SessionOptions.Default with { InactivityLifetime = TimeSpan.FromSeconds(2) };
@@ -307,12 +311,22 @@ public sealed class SessionNotificationTests
         using var http = factory.CreateClient(ClientOptions);
         var creator = await Create(http);
         using var socket = await Connect(factory, creator);
+        var ticket = await IssueTicket(http, creator);
 
         clock.Advance(TimeSpan.FromSeconds(2));
-        var status = factory.Services.GetRequiredService<ISessionManager>()
-            .ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential);
+        var manager = factory.Services.GetRequiredService<ISessionManager>();
+        var status = manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential);
         Assert.Equal(SessionError.NotFound, status.Error);
-        await factory.Services.GetRequiredService<SessionNotificationPublisher>().RevokeStaleConnectionsAsync();
+        var transition = Assert.Single(manager.CleanupExpiredSessionsWithEvents());
+        Assert.Equal("inactivity_expired", transition.Reason);
+        Assert.Equal(SessionStatus.Expired, transition.Session.Status);
+        Assert.Equal(1, transition.Session.Revision);
+        var terminalTask = ReceiveRevocationEventIfDeliveredAsync(socket, "SessionTerminated");
+        await factory.Services.GetRequiredService<SessionNotificationPublisher>().CleanupTransitionAsync(transition);
+        Assert.Null(factory.Services.GetRequiredService<IConnectionTicketStore>().Consume(creator.SessionId, ticket));
+        using var terminal = await terminalTask;
+        if (terminal is not null)
+            Assert.Equal("Expired", terminal.RootElement.GetProperty("arguments")[0].GetProperty("state").GetString());
         await AssertSocketTerminatedAsync(socket);
     }
 

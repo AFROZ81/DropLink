@@ -9,6 +9,7 @@ public interface ISessionManager
     SessionOperationResult Withdraw(Guid sessionId, Guid participantId, string? credential);
     SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential);
     int CleanupExpiredSessions();
+    /// <summary>Expires current sessions and drains bounded transitions discovered by earlier operations.</summary>
     IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents();
     SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential);
     AuthenticatedParticipant? Authenticate(Guid sessionId, string? credential);

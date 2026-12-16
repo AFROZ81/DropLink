@@ -46,6 +46,18 @@ describe("sessionReducer", () => {
     expect(state).toBe(original);
   });
 
+  it("keeps local WebRTC state separate from backend lifecycle and ignores obsolete status callbacks", () => {
+    const connecting = accept(snapshot({ status: "Connecting", revision: 2 }));
+    const localReady = sessionReducer(connecting, { type: "webRtcStatusChanged", generation: 0, sessionId, participantId, status: "local_ready" });
+    expect(localReady.session?.status).toBe("Connecting");
+    expect(localReady.webRtc).toBe("local_ready");
+    const newer = accept(snapshot({ status: "Connected", revision: 3 }), localReady);
+    expect(newer.session?.status).toBe("Connected");
+    expect(newer.webRtc).toBe("local_ready");
+    expect(sessionReducer(newer, { type: "webRtcStatusChanged", generation: 0, sessionId: "44444444-4444-4444-8444-444444444444", participantId, status: "failed" })).toBe(newer);
+    expect(accept(snapshot({ status: "Closed", revision: 3 })).webRtc).toBe("terminated");
+  });
+
   it("ignores older revisions and makes identical equal-revision snapshots idempotent", () => {
     const current = accept(snapshot());
     expect(accept(snapshot({ revision: 0 }), current)).toBe(current);

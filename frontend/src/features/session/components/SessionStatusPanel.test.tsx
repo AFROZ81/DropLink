@@ -12,18 +12,19 @@ const baseSession = {
   revision: 2, pendingParticipantId: null, createdAt: "2030-01-01T00:00:00Z", pairingCode: null,
   pairingCodeExpiresAt: null, reconciliationRequired: false, terminalStatus: null,
 };
-const sessionState = (status: "Connecting" | "Connected" | "Closed" | "Expired" | "Failed"): SessionState => ({
-  ...createInitialSessionState(), session: { ...baseSession, status, terminalStatus: ["Closed", "Expired", "Failed"].includes(status) ? status as "Closed" | "Expired" | "Failed" : null },
+const sessionState = (status: "AwaitingApproval" | "Connecting" | "Connected" | "Closed" | "Expired" | "Failed", role: "Creator" | "Joiner" = "Creator"): SessionState => ({
+  ...createInitialSessionState(), session: { ...baseSession, role, status, terminalStatus: ["Closed", "Expired", "Failed"].includes(status) ? status as "Closed" | "Expired" | "Failed" : null },
 });
 
 describe("SessionStatusPanel", () => {
   const refreshStatus = vi.fn<() => Promise<boolean>>();
   const reconnectRealtime = vi.fn<() => Promise<boolean>>();
+  const closeSession = vi.fn<() => Promise<boolean>>();
   const reset = vi.fn();
   beforeEach(() => {
-    refreshStatus.mockReset().mockResolvedValue(true); reconnectRealtime.mockReset().mockResolvedValue(true); reset.mockReset();
+    refreshStatus.mockReset().mockResolvedValue(true); reconnectRealtime.mockReset().mockResolvedValue(true); closeSession.mockReset().mockResolvedValue(true); reset.mockReset();
     mockedUseSession.mockReturnValue({ state: createInitialSessionState(), create: vi.fn(), join: vi.fn(), refreshStatus,
-      approvePending: vi.fn(), rejectPending: vi.fn(), withdraw: vi.fn(), close: vi.fn(), reconnectRealtime, reset, dismissOutcome: vi.fn() });
+      approvePending: vi.fn(), rejectPending: vi.fn(), withdraw: vi.fn(), close: closeSession, reconnectRealtime, reset, dismissOutcome: vi.fn() });
   });
 
   it("offers explicit recovery for unreconciled session state", async () => {
@@ -34,11 +35,65 @@ describe("SessionStatusPanel", () => {
     await waitFor(() => expect(refreshStatus).toHaveBeenCalledOnce());
   });
 
-  it("distinguishes backend Connected from peer and transfer implementation", () => {
+  it("distinguishes authoritative backend Connected from local peer readiness", () => {
     render(<SessionStatusPanel state={sessionState("Connected")} />);
-    expect(screen.getByRole("heading", { name: "Session connected" })).toBeInTheDocument();
-    expect(screen.getByText(/peer connectivity and sharing are not implemented/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Session reported connected" })).toBeInTheDocument();
+    expect(screen.getByText(/Peer connection: Not started/)).toBeInTheDocument();
     expect(screen.queryByText(/progress/i)).not.toBeInTheDocument();
+  });
+
+  it("does not present a backend Connected session as locally healthy after peer failure", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "failed";
+    render(<SessionStatusPanel state={state} />);
+    expect(screen.getByRole("heading", { name: "Session reported connected" })).toBeInTheDocument();
+    expect(screen.getByText(/does not currently have a healthy peer connection/)).toBeInTheDocument();
+  });
+
+  it.each(["Creator", "Joiner"] as const)("allows the approved %s to end a healthy Connected session and refresh status", async (role) => {
+    const state = sessionState("Connected", role);
+    state.webRtc = "connected";
+    render(<SessionStatusPanel state={state} />);
+    expect(screen.getByRole("button", { name: "End session" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    await waitFor(() => expect(closeSession).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+    await waitFor(() => expect(refreshStatus).toHaveBeenCalledOnce());
+  });
+
+  it("disables End session while closure is pending and ignores repeated clicks", async () => {
+    const state = sessionState("Connected");
+    state.webRtc = "connected";
+    let completeClose!: (result: boolean) => void;
+    closeSession.mockImplementation(() => new Promise((resolve) => { completeClose = resolve; }));
+    render(<SessionStatusPanel state={state} />);
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    const pendingButton = screen.getByRole("button", { name: "Ending session…" });
+    expect(pendingButton).toBeDisabled();
+    fireEvent.click(pendingButton);
+    expect(closeSession).toHaveBeenCalledOnce();
+    completeClose(true);
+    await waitFor(() => expect(screen.getByRole("button", { name: "End session" })).toBeEnabled());
+  });
+
+  it("does not expose closure to a pending participant", () => {
+    const state = sessionState("AwaitingApproval", "Joiner");
+    state.session!.permission = "Pending";
+    state.webRtc = "failed";
+    render(<SessionStatusPanel state={state} />);
+    expect(screen.queryByRole("button", { name: "End session" })).not.toBeInTheDocument();
+  });
+
+  it("offers explicit session closure and a clearly local reset during temporary interruption", async () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    render(<SessionStatusPanel state={state} />);
+    expect(screen.getByText(/no automatic reconnection is attempted/i)).toBeInTheDocument();
+    expect(screen.getByText(/does not confirm that the server closed the session/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    await waitFor(() => expect(closeSession).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Reset this interface" }));
+    expect(reset).toHaveBeenCalledOnce();
   });
 
   it.each(["Closed", "Expired", "Failed"] as const)("allows return to start from terminal state %s", (status) => {
