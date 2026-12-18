@@ -6,7 +6,8 @@ export type SessionRealtimeEventName =
   | "PairingRejected"
   | "PairingWithdrawn"
   | "SessionStateChanged"
-  | "SessionTerminated";
+  | "SessionTerminated"
+  | "TransferRequested" | "TransferStateChanged" | "TransferProgress";
 
 export type SessionSignalingEventName = "OfferReceived" | "AnswerReceived" | "IceCandidateReceived";
 export type SessionRealtimeHubEventName = SessionRealtimeEventName | SessionSignalingEventName;
@@ -238,6 +239,58 @@ export type SessionRealtimeNotification =
   | (RealtimeEnvelope & { event: "SessionStateChanged"; state: SessionStatus })
   | (RealtimeEnvelope & { event: "SessionTerminated"; state: "Closed" | "Expired" | "Failed" });
 
+export type SessionTransferNotification =
+  | { event: "TransferRequested"; sessionId: string; transferId: string; sessionRevision: number; transferRevision: number; kind: "File" | "Text" | "Link"; declaredBytes: number; fileName?: string | null; mimeHint?: string | null; utf16CodeUnits?: number | null; utf8PayloadBytes?: number | null }
+  | { event: "TransferStateChanged"; sessionId: string; transferId: string; sessionRevision: number; transferRevision: number; state: string; reasonCode: string | null; receiverReportedSuccess: boolean; senderReportedSuccess: boolean; reconciliationRequired: boolean; coalescedTransitionCount: number }
+  | { event: "TransferProgress"; sessionId: string; transferId: string; sessionRevision: number; transferRevision: number; receivedBytes: number; declaredBytes: number };
+
+const transferStates: readonly string[] = ["Requested", "Accepted", "Transferring", "Verifying", "Completed", "Rejected", "Cancelled", "Failed"];
+// Closed allowlist of reasons emitted by the backend transfer lifecycle. Keep this
+// separate from REST errors, session termination reasons, and DataChannel errors.
+const transferReasonCodes: readonly string[] = [
+  "receiver_validation_failed", "byte_count_mismatch", "assembly_failed", "channel_interrupted",
+  "local_transfer_failed", "completion_acknowledgement_missing", "receiver_rejected", "participant_cancelled",
+  "consent_expired", "maximum_transfer_duration", "transfer_inactivity", "verification_timeout",
+  "acknowledgement_timeout", "outcome_reconciliation_timeout", "session_terminated",
+];
+
+export function parseSessionTransferNotification(event: SessionRealtimeEventName, value: unknown, expectedSessionId: string): SessionTransferNotification | null {
+  if (!isRecord(value) || value.sessionId !== expectedSessionId || !isGuid(value.transferId) ||
+      !isRevision(value.sessionRevision) || !isRevision(value.transferRevision)) return null;
+  if (event === "TransferRequested") {
+    if (!(value.kind === "File" || value.kind === "Text" || value.kind === "Link") || !isRevision(value.declaredBytes) || value.declaredBytes > 104_857_600) return null;
+    if (!(value.fileName === undefined || value.fileName === null || typeof value.fileName === "string") ||
+        !(value.mimeHint === undefined || value.mimeHint === null || typeof value.mimeHint === "string") ||
+        !(value.utf16CodeUnits === undefined || value.utf16CodeUnits === null || isRevision(value.utf16CodeUnits)) ||
+        !(value.utf8PayloadBytes === undefined || value.utf8PayloadBytes === null || isRevision(value.utf8PayloadBytes))) return null;
+    if (value.kind === "File" && (typeof value.fileName !== "string" || value.fileName.length < 1 || value.fileName.length > 255 ||
+        value.utf16CodeUnits != null || value.utf8PayloadBytes != null || value.declaredBytes > 104_857_600 ||
+        (typeof value.mimeHint === "string" && value.mimeHint.length > 127))) return null;
+    if (value.kind !== "File" && (value.fileName != null || value.mimeHint != null || !isRevision(value.utf16CodeUnits) ||
+        !isRevision(value.utf8PayloadBytes) || value.utf16CodeUnits > 10_000 || value.utf8PayloadBytes > 30_000 ||
+        value.declaredBytes !== value.utf8PayloadBytes || value.utf8PayloadBytes < value.utf16CodeUnits || value.utf8PayloadBytes > value.utf16CodeUnits * 3)) return null;
+    return { event, sessionId: expectedSessionId, transferId: value.transferId, sessionRevision: value.sessionRevision,
+      transferRevision: value.transferRevision, kind: value.kind, declaredBytes: value.declaredBytes,
+      ...(typeof value.fileName === "string" || value.fileName === null ? { fileName: value.fileName } : {}),
+      ...(typeof value.mimeHint === "string" || value.mimeHint === null ? { mimeHint: value.mimeHint } : {}),
+      ...(typeof value.utf16CodeUnits === "number" || value.utf16CodeUnits === null ? { utf16CodeUnits: value.utf16CodeUnits } : {}),
+      ...(typeof value.utf8PayloadBytes === "number" || value.utf8PayloadBytes === null ? { utf8PayloadBytes: value.utf8PayloadBytes } : {}) };
+  }
+  if (event === "TransferProgress") {
+    if (!isRevision(value.receivedBytes) || !isRevision(value.declaredBytes) || value.receivedBytes > value.declaredBytes) return null;
+    return { event, sessionId: expectedSessionId, transferId: value.transferId, sessionRevision: value.sessionRevision,
+      transferRevision: value.transferRevision, receivedBytes: value.receivedBytes, declaredBytes: value.declaredBytes };
+  }
+  if (event === "TransferStateChanged" && typeof value.state === "string" && transferStates.includes(value.state) &&
+      (value.reasonCode === null || (typeof value.reasonCode === "string" && transferReasonCodes.includes(value.reasonCode))) && typeof value.receiverReportedSuccess === "boolean" &&
+      typeof value.senderReportedSuccess === "boolean" && typeof value.reconciliationRequired === "boolean" && isRevision(value.coalescedTransitionCount))
+    return { event, sessionId: expectedSessionId, transferId: value.transferId, sessionRevision: value.sessionRevision,
+      transferRevision: value.transferRevision, state: value.state, reasonCode: value.reasonCode,
+      receiverReportedSuccess: value.receiverReportedSuccess, senderReportedSuccess: value.senderReportedSuccess,
+      reconciliationRequired: value.reconciliationRequired, coalescedTransitionCount: value.coalescedTransitionCount };
+  return null;
+}
+
 /** Returns a normalized safe payload, or null for malformed, unrelated, or cross-session events. */
 export function parseSessionRealtimeNotification(
   event: SessionRealtimeEventName,
@@ -269,6 +322,8 @@ export function parseSessionRealtimeNotification(
       return isStatus(value.state) ? { event, ...envelope, state: value.state } : null;
     case "SessionTerminated":
       return isTerminalStatus(value.state) ? { event, ...envelope, state: value.state } : null;
+    case "TransferRequested": case "TransferStateChanged": case "TransferProgress":
+      return null;
   }
 }
 

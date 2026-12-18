@@ -62,6 +62,7 @@ function notification(event: SessionRealtimeEventName, overrides: Record<string,
     case "PairingWithdrawn": return { ...base, participantId, state: "WaitingForPeer", ...overrides };
     case "SessionStateChanged": return { ...base, state: "Connected", ...overrides };
     case "SessionTerminated": return { ...base, state: "Closed", ...overrides };
+    default: return { ...base, state: "Connected", ...overrides };
   }
 }
 
@@ -115,7 +116,7 @@ describe("SessionRealtimeClient", () => {
     let handlersPresentAtStart = false;
     const client = new SessionRealtimeClient(factoryFor(connections, (connection) => {
       connection.startMock.mockImplementation(async () => {
-        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "OfferReceived", "AnswerReceived", "IceCandidateReceived"].every((name) => connection.handlers.has(name));
+        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "TransferRequested", "TransferStateChanged", "TransferProgress", "OfferReceived", "AnswerReceived", "IceCandidateReceived"].every((name) => connection.handlers.has(name));
         await connection.options.accessTokenFactory?.();
         connection.state = HubConnectionState.Connected;
       });
@@ -172,13 +173,80 @@ describe("SessionRealtimeClient", () => {
     const staleSignalingHandler = connection.handlers.get("OfferReceived")!;
     expect(await client.stop()).toBe(true);
     expect(connection.handlers.size).toBe(0);
-    expect(connection.offMock).toHaveBeenCalledTimes(9);
+    expect(connection.offMock).toHaveBeenCalledTimes(12);
     await client.start({ sessionId, getFreshTicket: async () => "fresh-ticket", onNotification: (event) => received.push(event), onClosed: () => undefined });
     staleHandler(notification("SessionStateChanged", { revision: 9 }));
     staleSignalingHandler({ sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" });
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
     expect(received).toHaveLength(1);
     expect(signalingReceived).toHaveLength(1);
+  });
+
+  it("routes validated transfer events to the transfer reconciliation callback", async () => {
+    const connections: FakeConnection[] = [];
+    const onNotification = vi.fn(); const onTransferNotification = vi.fn();
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "ticket", onNotification, onTransferNotification, onClosed: () => undefined });
+    const connection = connections[0]!;
+    connection.emit("TransferRequested", { sessionId, transferId: pendingId, sessionRevision: 4, transferRevision: 1, kind: "File", declaredBytes: 0, fileName: "empty.bin" });
+    connection.emit("TransferRequested", { sessionId, transferId: pendingId, sessionRevision: 4, transferRevision: 1, kind: 0, declaredBytes: 0, fileName: "empty.bin" });
+    expect(onTransferNotification).toHaveBeenCalledOnce();
+    expect(onTransferNotification.mock.calls[0]?.[0]).toMatchObject({ event: "TransferRequested", transferId: pendingId });
+    expect(onNotification).not.toHaveBeenCalled();
+    await client.stop();
+  });
+
+  it("forwards the complete backend transfer reason allowlist while rejecting unknown or malformed reasons", async () => {
+    const reasonCodes = [
+      "receiver_validation_failed", "byte_count_mismatch", "assembly_failed", "channel_interrupted",
+      "local_transfer_failed", "completion_acknowledgement_missing", "receiver_rejected", "participant_cancelled",
+      "consent_expired", "maximum_transfer_duration", "transfer_inactivity", "verification_timeout",
+      "acknowledgement_timeout", "outcome_reconciliation_timeout", "session_terminated",
+    ];
+    const connections: FakeConnection[] = [];
+    const onTransferNotification = vi.fn();
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "ticket", onNotification: vi.fn(), onTransferNotification, onClosed: () => undefined });
+    const connection = connections[0]!;
+    for (const reasonCode of reasonCodes) {
+      connection.emit("TransferStateChanged", {
+        sessionId, transferId: pendingId, sessionRevision: 12, transferRevision: 3,
+        state: reasonCode === "receiver_rejected" || reasonCode === "consent_expired" ? "Rejected" :
+          reasonCode === "participant_cancelled" ? "Cancelled" : "Failed",
+        reasonCode, receiverReportedSuccess: false, senderReportedSuccess: false,
+        reconciliationRequired: false, coalescedTransitionCount: 0,
+      });
+    }
+    connection.emit("TransferStateChanged", {
+      sessionId, transferId: pendingId, sessionRevision: 12, transferRevision: 3, state: "Cancelled",
+      reasonCode: "unrecognized_reason", receiverReportedSuccess: false, senderReportedSuccess: false,
+      reconciliationRequired: false, coalescedTransitionCount: 0,
+    });
+    connection.emit("TransferStateChanged", {
+      sessionId, transferId: pendingId, sessionRevision: -1, transferRevision: 3, state: "Cancelled",
+      reasonCode: "participant_cancelled", receiverReportedSuccess: false, senderReportedSuccess: false,
+      reconciliationRequired: false, coalescedTransitionCount: 0,
+    });
+    connection.emit("TransferStateChanged", {
+      sessionId, transferId: pendingId, sessionRevision: 12, transferRevision: 3, state: "Cancelled",
+      reasonCode: 42, receiverReportedSuccess: false, senderReportedSuccess: false,
+      reconciliationRequired: false, coalescedTransitionCount: 0,
+    });
+    connection.emit("TransferStateChanged", {
+      sessionId, transferId: "not-a-guid", sessionRevision: 12, transferRevision: 3, state: "Cancelled",
+      reasonCode: "participant_cancelled", receiverReportedSuccess: false, senderReportedSuccess: false,
+      reconciliationRequired: false, coalescedTransitionCount: 0,
+    });
+    connection.emit("TransferStateChanged", {
+      sessionId, transferId: pendingId, sessionRevision: 12, transferRevision: 3, state: "Cancelled",
+      reasonCode: null, receiverReportedSuccess: false, senderReportedSuccess: false,
+      reconciliationRequired: false, coalescedTransitionCount: 0,
+    });
+
+    expect(onTransferNotification).toHaveBeenCalledTimes(reasonCodes.length + 1);
+    expect(onTransferNotification.mock.calls.map(([event]) => event.event === "TransferStateChanged" ? event.reasonCode : "unexpected"))
+      .toEqual([...reasonCodes, null]);
+    await client.stop();
   });
 
   it("bounds startup, actively stops, and stops again if the obsolete start completes late", async () => {

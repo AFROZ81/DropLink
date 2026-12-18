@@ -8,9 +8,11 @@ import { SessionProvider } from "./features/session/state/SessionProvider";
 import { useSession } from "./features/session/state/useSession";
 import { SessionStatusPanel } from "./features/session/components/SessionStatusPanel";
 import { ApplicationErrorBoundary } from "./ApplicationErrorBoundary";
+import { TransferPanel } from "./features/transfer/components/TransferPanel";
+import { CompletedFilePanel } from "./features/transfer/components/CompletedFilePanel";
 
 function SessionExperience() {
-  const { state } = useSession();
+  const { state, completedFileOwner } = useSession();
   const session = state.session;
   const viewKey = session
     ? `${session.sessionId}:${session.status}:${session.pendingParticipantId ?? ""}:${session.reconciliationRequired}`
@@ -39,6 +41,8 @@ function SessionExperience() {
         expectedParticipantId={session.pendingParticipantId} isCurrentRequest={creatorApproval}
         signalR={state.signalR} operationPending={state.pendingOperations.length > 0} /> : null}
       {session !== null && !creatorWaiting && !joinerWaiting && !creatorApproval ? <SessionStatusPanel state={state} /> : null}
+      {session?.status === "Connected" && session.permission === "Approved" ? <TransferPanel /> : null}
+      {completedFileOwner ? <CompletedFilePanel owner={completedFileOwner} /> : null}
     </>
   );
 }

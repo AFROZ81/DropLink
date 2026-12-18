@@ -16,6 +16,9 @@ export const knownSessionErrorCodes = [
   "capacityreached", "codeunavailable", "invalidstate", "expired", "conflict",
   "rate_limit_exceeded", "request_too_large", "session_unavailable",
   "connection_unavailable", "internal_error",
+  "invalid_transfer_request", "transfer_forbidden", "transfer_unavailable", "transfer_capacity_unavailable",
+  "invalid_transfer_state", "transfer_conflict", "transfer_busy", "stale_transfer_revision", "stale_admission_sequence",
+  "transfer_operation_conflict", "transfer_expired", "transfer_result_expired",
 ] as const;
 
 export type SessionApiErrorCode = (typeof knownSessionErrorCodes)[number];

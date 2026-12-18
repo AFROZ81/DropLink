@@ -1,6 +1,8 @@
 import { createContext, useContext } from "react";
 import type { SessionState } from "../model/sessionState";
+import type { TransferState } from "../../transfer/model/transferState";
 import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionSignalingEvent, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
+import type { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
 
 export type SessionSignalingHandoffFailure =
   | "early_offer_expired"
@@ -19,6 +21,15 @@ export interface SessionSignalingConsumer {
 
 export interface SessionContextValue {
   state: SessionState;
+  transferState?: TransferState;
+  completedFileOwner?: CompletedFileOwner;
+  selectTransferFile?(file: File | null): boolean;
+  selectTransferText?(kind: "Text" | "Link", value: string): boolean;
+  requestTransfer?(): Promise<boolean>;
+  acceptTransfer?(): Promise<boolean>;
+  rejectTransfer?(): Promise<boolean>;
+  cancelTransfer?(): Promise<boolean>;
+  refreshTransfer?(): Promise<void>;
   create(): Promise<boolean>;
   join(pairingCode: string): Promise<boolean>;
   refreshStatus(): Promise<boolean>;

@@ -1,5 +1,6 @@
 using DropLink.Core.Sessions;
 using Microsoft.AspNetCore.SignalR;
+using SessionOptions = DropLink.Core.Sessions.SessionOptions;
 
 namespace DropLink.Api.RealTime;
 
@@ -9,9 +10,16 @@ public sealed class SessionNotificationPublisher(
     IConnectionTicketStore tickets,
     ISessionManager sessions,
     SessionSignalingRelay signaling,
-    ILogger<SessionNotificationPublisher> logger)
+    ILogger<SessionNotificationPublisher> logger,
+    SessionOptions? sessionOptions = null,
+    TimeProvider? timeProvider = null)
 {
     private static readonly TimeSpan TerminalDeliveryLimit = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ProgressNotificationInterval = TimeSpan.FromSeconds(4);
+    private readonly object _transferGate = new();
+    private readonly Dictionary<Guid, TransferDeliveryState> _transferStates = [];
+    private readonly int _maximumTrackedSessions = sessionOptions?.MaximumSessions ?? SessionOptions.Default.MaximumSessions;
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
 
     public Task PairingRequestedAsync(SessionSnapshot session, Guid pendingParticipantId) =>
         NotifyActiveAsync(session, session.Creator.ParticipantId, nameof(ISessionHubClient.PairingRequested),
@@ -53,6 +61,7 @@ public sealed class SessionNotificationPublisher(
 
     public async Task SessionTerminatedAsync(SessionSnapshot session)
     {
+        ClearTransferTracking(session.SessionId);
         signaling.RemoveSession(session.SessionId);
         tickets.RevokeSession(session.SessionId);
         var notification = new SessionTerminatedNotification(session.SessionId, session.Status.ToString(), session.Revision);
@@ -73,6 +82,113 @@ public sealed class SessionNotificationPublisher(
             await SessionTerminatedAsync(transition.Session);
         else
             await NotifyActiveAsync(transition.Session, transition.Session.Creator.ParticipantId, nameof(ISessionHubClient.SessionStateChanged), StateNotification(transition.Session));
+    }
+
+    public async Task TransferRequestedAsync(TransferSnapshot transfer)
+    {
+        if (!TryRecordTransfer(transfer, allowReplacement: true)) return;
+        var metadata = transfer.Metadata;
+        var notification = new TransferRequestedNotification(transfer.SessionId, transfer.TransferId,
+            transfer.SessionRevision, transfer.TransferRevision, metadata.Kind.ToString(), metadata.DeclaredBytes,
+            metadata.FileName, metadata.MimeHint, metadata.Utf16CodeUnits, metadata.Utf8PayloadBytes);
+        await NotifyTransferParticipantAsync(transfer, transfer.ReceiverParticipantId,
+            nameof(ISessionHubClient.TransferRequested), notification);
+    }
+
+    public async Task TransferStateChangedAsync(TransferSnapshot transfer, bool reconciliationRequired = false,
+        int coalescedTransitionCount = 0)
+    {
+        if (!TryRecordTransfer(transfer, allowReplacement: false)) return;
+        var notification = StateNotification(transfer, reconciliationRequired, coalescedTransitionCount);
+        foreach (var participantId in TransferParticipantIds(transfer))
+            await NotifyTransferParticipantAsync(transfer, participantId,
+                nameof(ISessionHubClient.TransferStateChanged), notification);
+    }
+
+    public async Task TransferCleanupAsync(TransferCleanupEvent transition)
+    {
+        var snapshot = transition.Transfer;
+        var creator = sessions.ResolveTicketParticipant(snapshot.SessionId, snapshot.SenderParticipantId);
+        var receiver = sessions.ResolveTicketParticipant(snapshot.SessionId, snapshot.ReceiverParticipantId);
+        if (creator is null && receiver is null)
+        {
+            ClearTransferTracking(snapshot.SessionId, snapshot.TransferId);
+            return;
+        }
+
+        await TransferStateChangedAsync(snapshot, transition.ReconciliationRequired,
+            transition.CoalescedTransitionCount);
+    }
+
+    public async Task TransferProgressAsync(TransferSnapshot transfer)
+    {
+        var now = _timeProvider.GetTimestamp();
+        TransferProgressNotification? immediate = null;
+        lock (_transferGate)
+        {
+            if (!_transferStates.TryGetValue(transfer.SessionId, out var state) ||
+                state.TransferId != transfer.TransferId || state.Status != TransferStatus.Transferring ||
+                transfer.Status != TransferStatus.Transferring || transfer.TransferRevision <= state.TransferRevision)
+                return;
+
+            state.TransferRevision = transfer.TransferRevision;
+            var notification = ProgressNotification(transfer);
+            if (state.LastProgressTimestamp is not { } last ||
+                _timeProvider.GetElapsedTime(last, now) >= ProgressNotificationInterval)
+            {
+                state.LastProgressTimestamp = now;
+                state.PendingProgress = null;
+                immediate = notification;
+            }
+            else
+            {
+                // One latest-value slot per session; newer reports replace the pending value.
+                state.PendingProgress = notification;
+            }
+        }
+
+        if (immediate is not null)
+            await SendProgressAsync(transfer, immediate);
+    }
+
+    public async Task FlushPendingTransferProgressAsync()
+    {
+        var now = _timeProvider.GetTimestamp();
+        List<(Guid SessionId, Guid TransferId, Guid SenderId, Guid ReceiverId, TransferProgressNotification Notification)> due = [];
+        lock (_transferGate)
+        {
+            foreach (var pair in _transferStates)
+            {
+                var state = pair.Value;
+                if (state.PendingProgress is not { } pending || state.Status != TransferStatus.Transferring ||
+                    state.LastProgressTimestamp is not { } last ||
+                    _timeProvider.GetElapsedTime(last, now) < ProgressNotificationInterval)
+                    continue;
+
+                state.PendingProgress = null;
+                state.LastProgressTimestamp = now;
+                due.Add((pair.Key, state.TransferId, state.SenderParticipantId, state.ReceiverParticipantId, pending));
+            }
+        }
+
+        foreach (var item in due)
+        {
+            if (!IsCurrentProgress(item.SessionId, item.TransferId, item.Notification.TransferRevision)) continue;
+            await NotifyTransferParticipantsAsync(item.Notification,
+                [item.SenderId, item.ReceiverId]);
+        }
+    }
+
+    public async Task PublishPendingTransferCleanupEventsAsync()
+    {
+        foreach (var transition in sessions.CleanupExpiredTransfersWithEvents())
+            await TransferCleanupAsync(transition);
+    }
+
+    public async Task PublishPendingSessionCleanupEventsAsync()
+    {
+        foreach (var transition in sessions.CleanupExpiredSessionsWithEvents())
+            await CleanupTransitionAsync(transition);
     }
 
     public Task RevokeStaleConnectionsAsync()
@@ -111,6 +227,146 @@ public sealed class SessionNotificationPublisher(
             return;
 
         await SendSafelyAsync(connection, eventName, payload);
+    }
+
+    private async Task NotifyTransferParticipantAsync(TransferSnapshot transfer, Guid participantId,
+        string eventName, object payload)
+    {
+        var membership = sessions.ResolveTicketParticipant(transfer.SessionId, participantId);
+        if (membership is not { Permission: ParticipantPermission.Approved } ||
+            membership.SessionId != transfer.SessionId || membership.ParticipantId != participantId ||
+            !ContainsParticipant(transfer, participantId) ||
+            !connections.TryGet(transfer.SessionId, participantId, out var connection) || connection is null)
+            return;
+
+        if (!IsCurrentTransferRevision(transfer.SessionId, transfer.TransferId, transfer.TransferRevision) ||
+            sessions.ResolveTicketParticipant(transfer.SessionId, participantId) != membership ||
+            !connections.TryGet(transfer.SessionId, participantId, out var currentConnection) ||
+            currentConnection?.ConnectionId != connection.ConnectionId)
+            return;
+
+        await SendSafelyAsync(connection, eventName, payload);
+    }
+
+    private async Task SendProgressAsync(TransferSnapshot transfer, TransferProgressNotification notification)
+    {
+        if (!IsCurrentProgress(transfer.SessionId, transfer.TransferId, notification.TransferRevision)) return;
+        await NotifyTransferParticipantsAsync(notification, TransferParticipantIds(transfer));
+    }
+
+    private async Task NotifyTransferParticipantsAsync(TransferProgressNotification notification,
+        IEnumerable<Guid> participantIds)
+    {
+        foreach (var participantId in participantIds)
+        {
+            var membership = sessions.ResolveTicketParticipant(notification.SessionId, participantId);
+            if (membership is not { Permission: ParticipantPermission.Approved } ||
+                membership.SessionId != notification.SessionId || membership.ParticipantId != participantId ||
+                !connections.TryGet(notification.SessionId, participantId, out var connection) || connection is null)
+                continue;
+
+            if (!IsCurrentProgress(notification.SessionId, notification.TransferId, notification.TransferRevision) ||
+                sessions.ResolveTicketParticipant(notification.SessionId, participantId) != membership ||
+                !connections.TryGet(notification.SessionId, participantId, out var currentConnection) ||
+                currentConnection?.ConnectionId != connection.ConnectionId)
+                continue;
+            await SendSafelyAsync(connection, nameof(ISessionHubClient.TransferProgress), notification);
+        }
+    }
+
+    private bool TryRecordTransfer(TransferSnapshot transfer, bool allowReplacement)
+    {
+        lock (_transferGate)
+        {
+            if (_transferStates.TryGetValue(transfer.SessionId, out var existing))
+            {
+                if (existing.TransferId == transfer.TransferId)
+                {
+                    if (transfer.TransferRevision <= existing.TransferRevision) return false;
+                }
+                else if (!allowReplacement || existing.Status is not (TransferStatus.Completed or TransferStatus.Rejected or TransferStatus.Cancelled or TransferStatus.Failed))
+                {
+                    return false;
+                }
+            }
+            else if (_transferStates.Count >= _maximumTrackedSessions)
+            {
+                var terminal = _transferStates.FirstOrDefault(entry => IsTerminal(entry.Value.Status));
+                if (terminal.Equals(default(KeyValuePair<Guid, TransferDeliveryState>)))
+                {
+                    logger.LogWarning("Transfer notification tracking capacity reached; REST reconciliation remains available.");
+                    return false;
+                }
+                _transferStates.Remove(terminal.Key);
+            }
+
+            _transferStates[transfer.SessionId] = new TransferDeliveryState(transfer.TransferId,
+                transfer.SenderParticipantId, transfer.ReceiverParticipantId,
+                transfer.TransferRevision, transfer.Status,
+                IsTerminal(transfer.Status) ? null : _transferStates.GetValueOrDefault(transfer.SessionId)?.LastProgressTimestamp,
+                null);
+            return true;
+        }
+    }
+
+    private bool IsCurrentTransferRevision(Guid sessionId, Guid transferId, long revision)
+    {
+        lock (_transferGate)
+            return _transferStates.TryGetValue(sessionId, out var state) && state.TransferId == transferId &&
+                state.TransferRevision == revision;
+    }
+
+    private bool IsCurrentProgress(Guid sessionId, Guid transferId, long revision)
+    {
+        lock (_transferGate)
+            return _transferStates.TryGetValue(sessionId, out var state) && state.TransferId == transferId &&
+                state.TransferRevision == revision && state.Status == TransferStatus.Transferring;
+    }
+
+    private void ClearTransferTracking(Guid sessionId, Guid? transferId = null)
+    {
+        lock (_transferGate)
+        {
+            if (_transferStates.TryGetValue(sessionId, out var state) &&
+                (transferId is null || state.TransferId == transferId.Value))
+                _transferStates.Remove(sessionId);
+        }
+    }
+
+    private static TransferStateChangedNotification StateNotification(TransferSnapshot transfer,
+        bool reconciliationRequired = false, int coalescedTransitionCount = 0) =>
+        new(transfer.SessionId, transfer.TransferId, transfer.SessionRevision, transfer.TransferRevision,
+            transfer.Status.ToString(), transfer.TerminalReason, transfer.ReceiverReportedSuccess,
+            transfer.SenderReportedSuccess, reconciliationRequired, coalescedTransitionCount);
+
+    private static TransferProgressNotification ProgressNotification(TransferSnapshot transfer) =>
+        new(transfer.SessionId, transfer.TransferId, transfer.SessionRevision, transfer.TransferRevision,
+            transfer.ReceivedBytes, transfer.Metadata.DeclaredBytes);
+
+    private static IEnumerable<Guid> TransferParticipantIds(TransferSnapshot transfer)
+    {
+        yield return transfer.SenderParticipantId;
+        if (transfer.ReceiverParticipantId != transfer.SenderParticipantId)
+            yield return transfer.ReceiverParticipantId;
+    }
+
+    private static bool ContainsParticipant(TransferSnapshot transfer, Guid participantId) =>
+        transfer.SenderParticipantId == participantId || transfer.ReceiverParticipantId == participantId;
+
+    private static bool IsTerminal(TransferStatus status) => status is TransferStatus.Completed or
+        TransferStatus.Rejected or TransferStatus.Cancelled or TransferStatus.Failed;
+
+    private sealed class TransferDeliveryState(Guid transferId, Guid senderParticipantId, Guid receiverParticipantId,
+        long transferRevision,
+        TransferStatus status, long? lastProgressTimestamp, TransferProgressNotification? pendingProgress)
+    {
+        public Guid TransferId { get; } = transferId;
+        public Guid SenderParticipantId { get; } = senderParticipantId;
+        public Guid ReceiverParticipantId { get; } = receiverParticipantId;
+        public long TransferRevision { get; set; } = transferRevision;
+        public TransferStatus Status { get; set; } = status;
+        public long? LastProgressTimestamp { get; set; } = lastProgressTimestamp;
+        public TransferProgressNotification? PendingProgress { get; set; } = pendingProgress;
     }
 
     private async Task RevokeAndNotifyParticipantAsync(Guid sessionId, Guid participantId, string eventName, object payload)

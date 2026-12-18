@@ -24,6 +24,11 @@ import {
   WEBRTC_CANDIDATE_DEDUP_MAX_IDENTITIES,
 } from "../model/webrtcContracts";
 import type { AnswerReceived, IceCandidateReceived, IceCandidateRequest, OfferReceived, SessionSignalingEvent } from "../../session/realtime/sessionRealtimeContracts";
+import { DataChannelTransport } from "../../transfer/transport/dataChannelTransport";
+import type { DataChannelTransportFailure, DataChannelTransportMessage, DataChannelTransportResult } from "../../transfer/transport/dataChannelTransport";
+import type { TransferControlMessage } from "../../transfer/protocol/transferControlMessages";
+import type { BinaryChunkFrame } from "../../transfer/protocol/binaryFrameCodec";
+import type { TransferAuthorizationCapability, TransferDataChannelPort } from "../../transfer/state/transferCoordinator";
 
 export type WebRtcControllerCreationFailure =
   | PeerConnectionCreationFailure
@@ -68,10 +73,12 @@ export class WebRtcSessionController {
   private readonly iceChanged: () => void;
   private readonly abort: () => void;
   private dataChannel: RTCDataChannel | null = null;
+  private dataChannelTransport: DataChannelTransport | null = null;
   private dataChannelHandler: ((event: RTCDataChannelEvent) => void) | null = null;
   private dataChannelStateHandler: (() => void) | null = null;
   private dataChannelErrorHandler: (() => void) | null = null;
   private dataChannelStatusValue: WebRtcDataChannelStatus = "not_created";
+  private transferAuthorization: TransferAuthorizationCapability | null = null;
   private localReady = false;
   private establishmentCompleted = false;
   private interruptionDeadline: number | null = null;
@@ -164,6 +171,51 @@ export class WebRtcSessionController {
   get budget(): WebRtcNegotiationBudget { return this.budgetValue; }
   get isDisposed(): boolean { return this.disposed; }
 
+  /** Non-render transfer boundary; callers must still enforce authoritative admission and consent. */
+  subscribeTransferMessages(listener: (message: DataChannelTransportMessage) => void): () => void {
+    return this.dataChannelTransport?.subscribe(listener) ?? (() => undefined);
+  }
+
+  subscribeTransferFailures(listener: (failure: DataChannelTransportFailure) => void): () => void {
+    return this.dataChannelTransport?.subscribeFailures(listener) ?? (() => undefined);
+  }
+
+  get transferDataChannelPort(): TransferDataChannelPort | null {
+    const transport = this.dataChannelTransport;
+    if (!transport) return null;
+    return {
+      get limit() { return transport.negotiatedLimit.kind === "finite" ? transport.negotiatedLimit.bytes : transport.negotiatedLimit.kind === "unlimited" ? Number.POSITIVE_INFINITY : null; },
+      subscribe: (listener) => transport.subscribe(listener),
+      sendControl: (message, signal) => transport.sendControl(message, signal),
+      sendFrame: (frame, signal) => transport.sendBinary(frame, signal),
+    };
+  }
+
+  /** Infrastructure only: no current application flow calls these before I.4 authorization. */
+  sendTransferControl(message: TransferControlMessage, signal?: AbortSignal): Promise<DataChannelTransportResult> {
+    return this.dataChannelTransport?.sendControl(message, signal) ?? Promise.resolve({ sent: false, failure: "not_ready" });
+  }
+
+  sendTransferFrame(frame: BinaryChunkFrame, signal?: AbortSignal): Promise<DataChannelTransportResult> {
+    return this.dataChannelTransport?.sendBinary(frame, signal) ?? Promise.resolve({ sent: false, failure: "not_ready" });
+  }
+
+  /** Internal provider handoff. The coordinator only supplies this after authoritative REST acceptance. */
+  setTransferAuthorization(value: TransferAuthorizationCapability | null): void {
+    if (!value) { this.transferAuthorization = null; return; }
+    if (value.sessionId !== this.identityValue.sessionId || value.participantId !== this.identityValue.participantId ||
+        value.generation !== this.identityValue.generation || (value.role !== "sender" && value.role !== "receiver") ||
+        !isGuid(value.transferId) || typeof value.isValid !== "function" || !value.isValid()) { this.transferAuthorization = null; return; }
+    this.transferAuthorization = { ...value };
+  }
+
+  private isTransferAuthorized(transferId: string): boolean {
+    const value = this.transferAuthorization;
+    return !!value && value.transferId === transferId && value.sessionId === this.identityValue.sessionId &&
+      value.participantId === this.identityValue.participantId && value.generation === this.identityValue.generation &&
+      this.localReady && !this.disposed && this.isCurrent() && value.isValid();
+  }
+
   /** Starts the one role-specific initial exchange after the provider has established ownership. */
   startInitialNegotiation(signaling: WebRtcSignalingBoundary): Promise<WebRtcNegotiationResult> {
     if (this.negotiationPromise) return this.negotiationPromise;
@@ -226,6 +278,7 @@ export class WebRtcSessionController {
     if (this.disposed) return;
     const wasLocallyReady = this.localReady;
     this.localReady = false;
+    this.transferAuthorization = null;
     this.disposed = true;
     this.initialized = false;
     retiredOwners.add(this.ownerKey);
@@ -383,7 +436,8 @@ export class WebRtcSessionController {
       closeChannel(channel);
       return;
     }
-    this.ownChannel(channel);
+    try { this.ownChannel(channel); }
+    catch { closeChannel(channel); this.failNegotiation("browser_operation_failed"); }
   }
 
   private handleSignalingEvent(event: SessionSignalingEvent, sendAnswer: NonNullable<WebRtcSignalingBoundary["sendSignalingAnswer"]>): void {
@@ -770,6 +824,8 @@ export class WebRtcSessionController {
   }
 
   private closeOwnedChannel(): void {
+    this.dataChannelTransport?.dispose();
+    this.dataChannelTransport = null;
     const channel = this.dataChannel;
     this.dataChannel = null;
     if (channel) closeChannel(channel);
@@ -777,6 +833,14 @@ export class WebRtcSessionController {
 
   private ownChannel(channel: RTCDataChannel): void {
     this.dataChannel = channel;
+    this.dataChannelTransport = new DataChannelTransport({
+      channel,
+      sessionId: this.identityValue.sessionId,
+      isCurrentGeneration: () => this.isCurrent() && this.dataChannel === channel && !this.disposed,
+      getNegotiatedMaxMessageSize: () => this.connection.sctp?.maxMessageSize,
+      authorizeTransfer: (transferId) => this.isTransferAuthorized(transferId),
+      authorizeMessage: (transferId, message) => this.transferAuthorization?.allows(message) === true && this.isTransferAuthorized(transferId),
+    });
     this.dataChannelStateHandler = () => this.observeDataChannelState(channel);
     this.dataChannelErrorHandler = () => {
       if (channel !== this.dataChannel || this.disposed) return;
@@ -837,6 +901,7 @@ export class WebRtcSessionController {
       this.dataChannel?.readyState === "open" && activeOwners.get(this.ownerKey) === this && !this.abortSignal?.aborted;
     if (ready === this.localReady) return;
     this.localReady = ready;
+    if (!ready) this.transferAuthorization = null;
     if (ready) {
       this.establishmentCompleted = true;
       if (this.deadlineTimer !== null) {

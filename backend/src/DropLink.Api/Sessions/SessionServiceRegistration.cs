@@ -22,7 +22,21 @@ public static class SessionServiceRegistration
         // A one-second floor avoids a configuration-driven busy cleanup loop; five minutes bounds stale-state delay.
         if (cleanup < TimeSpan.FromSeconds(1) || cleanup > TimeSpan.FromMinutes(5)) throw new InvalidOperationException("DropLink:Sessions:CleanupInterval must be between 1 second and 5 minutes.");
 
+        var transferSection = configuration.GetSection("DropLink:Transfers");
+        var transferDefaults = TransferOptions.Default;
+        var transferOptions = new TransferOptions(
+            ReadDuration(transferSection, "ConsentLifetime", transferDefaults.ConsentLifetime),
+            ReadDuration(transferSection, "InactivityLifetime", transferDefaults.InactivityLifetime),
+            ReadDuration(transferSection, "VerificationLifetime", transferDefaults.VerificationLifetime),
+            ReadDuration(transferSection, "AcknowledgementLifetime", transferDefaults.AcknowledgementLifetime),
+            ReadDuration(transferSection, "ReconciliationLifetime", transferDefaults.ReconciliationLifetime),
+            ReadDuration(transferSection, "MaximumTransferLifetime", transferDefaults.MaximumTransferLifetime),
+            ReadDuration(section, "AbsoluteLifetime", transferDefaults.AbsoluteSessionLifetime),
+            ReadDuration(transferSection, "TerminalRetention", transferDefaults.TerminalRetention));
+        transferOptions.Validate();
+
         services.AddSingleton(options);
+        services.AddSingleton(transferOptions);
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<IPairingCodeGenerator, CryptographicPairingCodeGenerator>();
         services.AddSingleton<ICredentialService, CryptographicCredentialService>();

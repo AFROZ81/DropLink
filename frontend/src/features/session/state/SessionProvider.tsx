@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   approveParticipant,
   closeSession,
@@ -15,11 +15,13 @@ import { SessionCredentialOwner } from "../credentials/sessionCredentialOwner";
 import { isMutationOperation, sessionReducer, type SessionAction } from "../model/sessionReducer";
 import { createInitialSessionState, isTerminalStatus, type SessionOperation, type SessionOutcome, type SessionState } from "../model/sessionState";
 import { SessionRealtimeClient, type SessionSignalingInvokeOptions } from "../realtime/sessionRealtimeClient";
-import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionRealtimeNotification, SessionSignalingEvent, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
+import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionRealtimeNotification, SessionSignalingEvent, SessionTransferNotification, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
 import type { SessionStatusResponse } from "../model/sessionContracts";
 import { SessionContext, type SessionContextValue, type SessionSignalingConsumer, type SessionSignalingHandoffFailure } from "./useSession";
 import { WebRtcSessionController } from "../../webrtc/connection/webrtcSessionController";
 import type { WebRtcSessionIdentity } from "../../webrtc/model/webrtcContracts";
+import { TransferCoordinator, type TransferAuthorizationCapability } from "../../transfer/state/transferCoordinator";
+import { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
 
 interface ActiveOperation { id: number; generation: number; kind: SessionOperation; controller: AbortController; }
 interface RealtimeWork { key: string; serial: number; controller: AbortController; promise: Promise<boolean>; }
@@ -79,6 +81,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const closeWebRtcRef = useRef<(key: string) => void>(() => undefined);
   const pendingWebRtcClose = useRef<string | null>(null);
   const suppressedWebRtcScopes = useRef(new WeakSet<object>());
+  const transferRevisionCallback = useRef<(revision: number) => void>(() => undefined);
+  const transferAuthorizationCallback = useRef<((authorization: TransferAuthorizationCapability | null) => void)>(() => undefined);
+  const [transferCoordinator] = useState(() => new TransferCoordinator());
+  const [completedFileOwner] = useState(() => new CompletedFileOwner());
+  const completedOwnerLifecycle = useRef(0);
+  const transferState = useSyncExternalStore(transferCoordinator.subscribe, transferCoordinator.getSnapshot, transferCoordinator.getSnapshot);
 
   const clearSignalingHandoff = useCallback(() => {
     if (earlySignalingHandoff.current) clearTimeout(earlySignalingHandoff.current.timer);
@@ -116,6 +124,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const invalidateOperations = useCallback((newGeneration: number) => {
+    transferCoordinator.reset();
     for (const operation of active.current.values()) operation.controller.abort();
     active.current.clear();
     mutationId.current = null;
@@ -131,9 +140,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     lastRealtimeRevision.current = 0;
     latestRealtimeNotification.current = null;
     reconciliationQueue.current = { revision: null, force: false, running: false };
-  }, [cancelRealtimeAttempt, clearSignalingHandoff]);
+  }, [cancelRealtimeAttempt, clearSignalingHandoff, transferCoordinator]);
 
   const clearSensitiveSession = useCallback((error: SessionApiError["kind"] | null, preserveTerminal = false, outcome?: SessionOutcome | null) => {
+    transferCoordinator.reset();
     cancelRealtimeAttempt();
     clearSignalingHandoff();
     webRtcScope.current = null;
@@ -150,7 +160,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     reconciliationQueue.current = { revision: null, force: false, running: false };
     if (preserveTerminal) dispatch({ type: "credentialsCleared", generation: generationRef.current, preserveTerminal: true, outcome });
     else dispatch({ type: "sessionInvalidated", generation: generationRef.current, error, outcome });
-  }, [cancelRealtimeAttempt, clearSignalingHandoff, dispatch]);
+  }, [cancelRealtimeAttempt, clearSignalingHandoff, dispatch, transferCoordinator]);
 
   useEffect(() => {
     mounted.current = true;
@@ -301,6 +311,33 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (revision !== null) queue.revision = Math.max(queue.revision ?? 0, revision);
     if (active.current.size === 0) void drainRealtimeReconciliation();
   }, [drainRealtimeReconciliation]);
+  useEffect(() => {
+    transferCoordinator.setOptions({
+      useCredential: (sessionId, participantId, action) => owner.current.use(sessionId, participantId, action),
+      getSession: () => {
+        const current = stateRef.current;
+        const session = current.session;
+        if (!session || !session.status || session.revision === null || !session.createdAt || session.reconciliationRequired) return null;
+        return { generation: current.generation, session: { sessionId: session.sessionId, participantId: session.participantId,
+          role: session.role, permission: session.permission, status: session.status, createdAt: session.createdAt,
+          revision: session.revision, pendingParticipantId: session.pendingParticipantId }, localTransportReady: current.webRtc === "connected" };
+      },
+      onSessionRevision: (revision) => transferRevisionCallback.current(revision),
+      onAuthorization: (authorization) => transferAuthorizationCallback.current(authorization),
+      getDataChannel: () => webRtcOwner.current?.controller.transferDataChannelPort ?? null,
+      completedFiles: completedFileOwner,
+    });
+    transferRevisionCallback.current = (revision) => queueRealtimeReconciliation(revision);
+    transferAuthorizationCallback.current = (authorization) => webRtcOwner.current?.controller.setTransferAuthorization(authorization);
+  }, [completedFileOwner, queueRealtimeReconciliation, transferCoordinator]);
+
+  useEffect(() => {
+    completedOwnerLifecycle.current += 1;
+    return () => {
+      const token = ++completedOwnerLifecycle.current;
+      queueMicrotask(() => { if (completedOwnerLifecycle.current === token) completedFileOwner.dispose(); });
+    };
+  }, [completedFileOwner]);
 
   const isRealtimeAttemptCurrent = useCallback((generation: number, sessionId: string, participantId: string, serial: number, key: string) => {
     const current = stateRef.current.session;
@@ -548,6 +585,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     queueRealtimeReconciliation(notification.revision);
   }, [clearSensitiveSession, isRealtimeAttemptCurrent, queueRealtimeReconciliation]);
 
+  const handleRealtimeTransferNotification = useCallback((notification: SessionTransferNotification, generation: number, participantId: string, serial: number, key: string) => {
+    if (!isRealtimeAttemptCurrent(generation, notification.sessionId, participantId, serial, key)) return;
+    transferCoordinator.onNotification(notification.sessionRevision, notification.transferId, notification.event !== "TransferProgress");
+  }, [isRealtimeAttemptCurrent, transferCoordinator]);
+
   const handleRealtimeClosed = useCallback((generation: number, sessionId: string, participantId: string, serial: number, key: string) => {
     if (!isRealtimeAttemptCurrent(generation, sessionId, participantId, serial, key)) return;
     dispatch({ type: "realtimeStatusChanged", generation, sessionId, participantId, status: "disconnected" });
@@ -597,6 +639,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           }
         },
         onNotification: (notification) => handleRealtimeNotification(notification, generation, current.participantId, serial, key),
+        onTransferNotification: (notification) => handleRealtimeTransferNotification(notification, generation, current.participantId, serial, key),
         onSignaling: (event) => handleRealtimeSignaling(event, generation, current.participantId, serial, key),
         onClosed: () => {
           closedDuringStart = true;
@@ -626,9 +669,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const work: RealtimeWork = { key, serial, controller, promise };
     realtimeWork.current = work;
     return promise;
-  }, [clearSensitiveSession, dispatch, handleRealtimeClosed, handleRealtimeNotification, handleRealtimeSignaling, isRealtimeAttemptCurrent, queueRealtimeReconciliation]);
+  }, [clearSensitiveSession, dispatch, handleRealtimeClosed, handleRealtimeNotification, handleRealtimeSignaling, handleRealtimeTransferNotification, isRealtimeAttemptCurrent, queueRealtimeReconciliation]);
 
   useEffect(() => { startRealtimeRef.current = startRealtime; }, [startRealtime]);
+
+  useEffect(() => {
+    if (state.session?.status === "Connected" && state.session.permission === "Approved" && !state.session.reconciliationRequired) {
+      transferCoordinator.bind();
+    } else {
+      transferCoordinator.reset();
+    }
+  }, [state.generation, state.session?.sessionId, state.session?.participantId, state.session?.status,
+    state.session?.permission, state.session?.reconciliationRequired, state.webRtc, state.signalR, transferCoordinator]);
 
   useEffect(() => {
     const handoff = earlySignalingHandoff.current;
@@ -1038,6 +1090,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const value: SessionContextValue = {
     state,
+    transferState,
+    completedFileOwner,
+    selectTransferFile: (file) => transferCoordinator.selectFile(file),
+    selectTransferText: (kind, value) => transferCoordinator.selectText(kind, value),
+    requestTransfer: () => transferCoordinator.requestTransfer(),
+    acceptTransfer: () => transferCoordinator.accept(),
+    rejectTransfer: () => transferCoordinator.reject(),
+    cancelTransfer: () => transferCoordinator.cancel(),
+    refreshTransfer: () => transferCoordinator.reconcileCurrent(false, true),
     create,
     join,
     refreshStatus,

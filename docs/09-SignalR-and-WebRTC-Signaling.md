@@ -2,7 +2,7 @@
 
 Version: 0.1 | Status: Implemented backend signaling contract; production deployment not approved
 
-This document is the frontend integration reference for the current backend real-time contract. It documents session coordination and bounded SDP/ICE signaling used by the active browser WebRTC integration. The browser now owns one initial `RTCPeerConnection`, one SDP offer/answer exchange, bounded trickle ICE, and the expected reliable ordered DataChannel used for local readiness. This contract does not implement application content messages, receiver consent, or file/text/link transfer. Live browser connectivity remains pending H.8 verification.
+This document is the frontend integration reference for the current backend real-time contract. It documents session coordination, transfer lifecycle notifications, and bounded SDP/ICE signaling used by the active browser WebRTC integration. The browser owns one initial `RTCPeerConnection`, one SDP offer/answer exchange, bounded trickle ICE, and the expected reliable ordered DataChannel used for local readiness. The user confirmed same-computer, two-context peer/ICE/DTLS connectivity, DataChannel readiness, and authoritative `Connected` during H.8/H.8.1. Physical-device and cross-network connectivity remain unverified. REST transfer admission, receiver consent, lifecycle, progress, outcome reporting, and cancellation are implemented; application content messages and file/text/link transfer are not.
 
 The related HTTP session contract is in [08-REST-API.md](08-REST-API.md). The backend source of truth is the typed hub client and request contracts in `backend/src/DropLink.Api/RealTime/`.
 
@@ -73,7 +73,23 @@ On participant removal or session termination, the server revokes tickets, remov
 
 Notifications can be missed or arrive out of order. Each state notification includes the authoritative session `revision`. Clients should ignore state updates older than the latest revision they have applied and use the authenticated REST status endpoint as the authoritative reconciliation read. Notification delivery is not acknowledged by the backend. A participant's HTTP connectivity report is a participant-reported state, not proof of browser-to-browser network connectivity.
 
-If the initial offer or answer is missed, or the browser cannot establish the same negotiation after reconnecting, there is no SDP replay, automatic renegotiation, ICE restart, or backend recovery store. Fail closed: close the session and create a new one. WebRTC itself must be implemented by the browser in a later phase; the backend cannot observe ICE connectivity or peer state.
+If the initial offer or answer is missed, or the browser cannot establish the same negotiation after reconnecting, there is no SDP replay, automatic renegotiation, ICE restart, or backend recovery store. Fail closed: close the session and create a new one. The browser integration owns the peer connection and expected DataChannel readiness; the backend cannot observe ICE connectivity or independently verify peer state.
+
+## 3.1 Transfer lifecycle notifications
+
+Transfer lifecycle mutations are made through the authenticated REST API in [08-REST-API.md](08-REST-API.md). SignalR events are advisory, best-effort updates; the transfer REST snapshot is authoritative after a missed event, reconnect, timeout, or ambiguous mutation response. The frontend must compare both `sessionRevision` and `transferRevision`, discard obsolete updates, and reconcile via the current or exact transfer GET operation. Reconciliation returns only the authenticated caller's next operation sequence; it does not expose the other participant's cursor or replay record.
+
+| Event | Target | Payload |
+|---|---|---|
+| `TransferRequested` | Only the designated approved receiver | `sessionId`, `transferId`, `sessionRevision`, `transferRevision`, `kind`, `declaredBytes`, and applicable sanitized metadata (`fileName`, `mimeHint`, or text lengths). |
+| `TransferStateChanged` | Current approved sender and receiver | Session/transfer IDs and revisions, `state`, nullable stable `reasonCode`, both participant-reported success flags, `reconciliationRequired`, and `coalescedTransitionCount` (false/zero unless cleanup transitions were coalesced). |
+| `TransferProgress` | Current approved sender and receiver | Session/transfer IDs and revisions, receiver-reported cumulative `receivedBytes`, and `declaredBytes`. |
+
+The server derives participants from the committed transfer snapshot, checks current approved membership and exact registered connection bindings immediately before delivery, and never broadcasts to arbitrary groups. Pending participants, unrelated sessions, credentials, tickets, codes, operation cursors, replay records, content bytes, raw text, and URLs are excluded. Idempotent/replayed mutations do not publish duplicates. A notification failure never rolls back the mutation.
+
+Progress reports remain subject to the existing maximum of 30 HTTP reports per participant per minute. For delivery, the publisher sends at most one progress event per transfer per four seconds and keeps one latest-value pending slot per session. A single hosted one-second tick flushes it after the interval. Terminal or replacement transitions clear pending progress. Lifecycle events bypass this throttle. A missed event is not an error signal by itself; reconcile against REST.
+
+Transfer deadline events discovered by transfer operations are drained after the operation and published outside the manager lock. The hosted cleanup service also drains bounded events periodically. At most two individual terminal transition records are retained per session; overflow replaces intermediates with the latest authoritative snapshot and explicit reconciliation metadata. Parent-session termination revokes session authority and closes exact connections first; transfer notifications never restore access. SignalR delivery remains best effort and does not prove that a browser received an event.
 
 ## 4. Notification contract
 
@@ -241,7 +257,7 @@ sequenceDiagram
     J->>H: POST connected (participant report)
     H-->>C: SessionStateChanged(Connected, revision)
     H-->>J: SessionStateChanged(Connected, revision)
-    Note over C,J: Client-side WebRTC behavior is outside this implemented backend flow
+    Note over C,J: Browser transport readiness is implemented; DataChannel content transfer is not
     C->>H: Close session through REST
     H-->>C: SessionTerminated (best effort), then connection abort
     H-->>J: SessionTerminated (best effort), then connection abort
@@ -257,4 +273,4 @@ Direct deployment requires a publicly trusted TLS certificate, WSS routing, expl
 
 ## 10. Frontend and backend test evidence
 
-Backend WebSocket integration tests exercise ticket authentication, notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. They simulate participant connectivity reports; they do not create browser peer connections. The frontend integration performs the initial browser SDP/ICE exchange, observes peer and DataChannel readiness, and reports through the authenticated REST API. H.8 live browser results are pending. No application DataChannel messages or content transfer are implemented.
+Backend WebSocket integration tests exercise ticket authentication, session and transfer notifications, offer/answer/candidate relay, lifecycle authorization, revision reconciliation, revocation, and physical socket termination using ASP.NET Core TestServer. Transfer tests verify receiver-only admission targeting, committed lifecycle notices to both approved participants, duplicate suppression, progress coalescing, operation-triggered expiry publication, and parent-session termination. They simulate peer reports; they do not create browser peer connections or transmit application content. The frontend integration performs initial browser SDP/ICE exchange, observes peer and DataChannel readiness, and reports through the authenticated REST API. The user separately confirmed the same-computer, two-context browser results described above; this does not establish physical-device or cross-network behavior. No application DataChannel messages or content transfer are implemented.

@@ -8,6 +8,7 @@ import {
 } from "@microsoft/signalr";
 import {
   parseSessionRealtimeNotification,
+  parseSessionTransferNotification,
   parseSessionSignalingEvent,
   parseSignalingInvocationResult,
   validateSessionSignalingRequest,
@@ -15,6 +16,7 @@ import {
   type SessionRealtimeEventName,
   type SessionRealtimeHubEventName,
   type SessionRealtimeNotification,
+  type SessionTransferNotification,
   type SessionSignalingEvent,
   type SessionSignalingEventName,
   type SdpAnswerRequest,
@@ -45,6 +47,7 @@ export interface SessionRealtimeStartOptions {
   sessionId: string;
   getFreshTicket(): Promise<string>;
   onNotification(notification: SessionRealtimeNotification): void;
+  onTransferNotification?(notification: SessionTransferNotification): void;
   onSignaling?(event: SessionSignalingEvent): void;
   onClosed(): void;
   signal?: AbortSignal;
@@ -75,6 +78,7 @@ type DeadlineResult<T> = { kind: "completed"; value: T } | { kind: "failed" } | 
 
 const lifecycleEventNames: readonly SessionRealtimeEventName[] = [
   "PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated",
+  "TransferRequested", "TransferStateChanged", "TransferProgress",
 ];
 const signalingEventNames: readonly SessionSignalingEventName[] = ["OfferReceived", "AnswerReceived", "IceCandidateReceived"];
 const eventNames: readonly SessionRealtimeHubEventName[] = [...lifecycleEventNames, ...signalingEventNames];
@@ -319,6 +323,13 @@ export class SessionRealtimeClient {
           const signalingEvent = parseSessionSignalingEvent(event as SessionSignalingEventName, args[0], attempt.options.sessionId);
           if (!signalingEvent || !attempt.options.onSignaling) return;
           try { attempt.options.onSignaling(signalingEvent); } catch { /* Consumer failures do not escape the transport handler. */ }
+          return;
+        }
+        if (event === "TransferRequested" || event === "TransferStateChanged" || event === "TransferProgress") {
+          const transferNotification = parseSessionTransferNotification(event, args[0], attempt.options.sessionId);
+          if (transferNotification && attempt.options.onTransferNotification) {
+            try { attempt.options.onTransferNotification(transferNotification); } catch { /* Notification callbacks cannot escape the transport handler. */ }
+          }
           return;
         }
         const notification = parseSessionRealtimeNotification(event as SessionRealtimeEventName, args[0], attempt.options.sessionId);

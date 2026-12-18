@@ -27,6 +27,7 @@ public static class HttpSecurityRegistration
 {
     private const int IpBucketCount = 1_024;
     private const int ParticipantBucketCount = 4_096;
+    private const int ProgressRequestsPerParticipantPerMinute = 30;
 
     public static IServiceCollection AddDropLinkHttpSecurity(this IServiceCollection services, IConfiguration configuration)
     {
@@ -41,6 +42,14 @@ public static class HttpSecurityRegistration
         limits.Validate();
         services.AddSingleton(limits);
         services.AddSingleton<PartitionedRateLimiter<HttpContext>>(_ => PartitionedRateLimiter.CreateChained(
+            // Progress traffic is capped before it can consume shared global/IP capacity.
+            // Accepted progress requests still pass through both existing shared limits.
+            PartitionedRateLimiter.Create<HttpContext, string>(context => IsTransferProgress(context)
+                ? RateLimitPartition.GetFixedWindowLimiter("transfer-progress-global", _ => FixedWindow(Math.Max(1, limits.GlobalRequestsPerMinute / 2)))
+                : RateLimitPartition.GetNoLimiter("not-transfer-progress-global")),
+            PartitionedRateLimiter.Create<HttpContext, int>(context => IsTransferProgress(context)
+                ? RateLimitPartition.GetFixedWindowLimiter(GetIpBucket(context), _ => FixedWindow(Math.Max(1, limits.RequestsPerIpPerMinute / 2)))
+                : RateLimitPartition.GetNoLimiter(-1)),
             PartitionedRateLimiter.Create<HttpContext, string>(_ => RateLimitPartition.GetFixedWindowLimiter("global", _ => FixedWindow(limits.GlobalRequestsPerMinute))),
             PartitionedRateLimiter.Create<HttpContext, int>(context => RateLimitPartition.GetFixedWindowLimiter(GetIpBucket(context), _ => FixedWindow(limits.RequestsPerIpPerMinute)))));
 
@@ -52,6 +61,7 @@ public static class HttpSecurityRegistration
             options.AddPolicy("session-create", context => RateLimitPartition.GetFixedWindowLimiter(GetIpBucket(context), _ => FixedWindow(limits.SessionCreationPerMinute)));
             options.AddPolicy("session-pair", context => RateLimitPartition.GetFixedWindowLimiter(GetIpBucket(context), _ => FixedWindow(limits.PairingAttemptsPerMinute)));
             options.AddPolicy("session-participant", context => RateLimitPartition.GetFixedWindowLimiter(GetParticipantBucket(context), _ => FixedWindow(limits.AuthenticatedOperationsPerMinute)));
+            options.AddPolicy("transfer-progress-participant", context => RateLimitPartition.GetFixedWindowLimiter(GetParticipantBucket(context), _ => FixedWindow(ProgressRequestsPerParticipantPerMinute)));
         });
         return services;
     }
@@ -95,6 +105,19 @@ public static class HttpSecurityRegistration
         return Guid.TryParse(value, out var participantId)
             ? StableBucket(participantId.ToByteArray(), ParticipantBucketCount)
             : ParticipantBucketCount;
+    }
+
+    private static bool IsTransferProgress(HttpContext context)
+    {
+        if (!HttpMethods.IsPost(context.Request.Method)) return false;
+        var segments = context.Request.Path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments is { Length: 6 } &&
+            segments[0].Equals("api", StringComparison.OrdinalIgnoreCase) &&
+            segments[1].Equals("sessions", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(segments[2], out _) &&
+            segments[3].Equals("transfers", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(segments[4], out _) &&
+            segments[5].Equals("progress", StringComparison.OrdinalIgnoreCase);
     }
 
     private static int StableBucket(byte[] value, int bucketCount)

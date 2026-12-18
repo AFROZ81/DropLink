@@ -87,6 +87,7 @@ public sealed class SessionHostingTests
         var manager = new CleanupSpy(); var clock = new ManualTimerProvider(); var service = new SessionCleanupService(manager, new(TimeSpan.FromSeconds(30)), clock);
         await service.StartAsync(TestContext.Current.CancellationToken);
         await manager.Invoked.Task.WaitAsync(TestContext.Current.CancellationToken);
+        clock.Advance(TimeSpan.FromSeconds(30));
         clock.Fire();
         await manager.InvokedTwice.Task.WaitAsync(TestContext.Current.CancellationToken);
         await service.StopAsync(TestContext.Current.CancellationToken);
@@ -115,6 +116,10 @@ public sealed class SessionHostingTests
     private sealed class ManualTimerProvider : TimeProvider
     {
         private ManualTimer? _timer;
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+        public void Advance(TimeSpan duration) => Interlocked.Add(ref _timestamp, duration.Ticks);
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => _timer = new(callback, state);
         public void Fire() => _timer!.Fire();
     }

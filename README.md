@@ -13,7 +13,7 @@ Browser-based cross-device file, text and link sharing.
 ![WebRTC — browser peer connection](https://img.shields.io/badge/WebRTC-peer%20connection%20active-333333?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**Active development** · Session coordination and browser peer-connection setup are implemented · Content sharing remains unimplemented
+**Active development** · Session, WebRTC, and file/text/link sharing are implemented · Phase 8 content transfer accepted, including I.8 production-build browser acceptance (13/13)
 
 </div>
 
@@ -23,11 +23,21 @@ DropLink is planned as a lightweight way to share files, text, and links between
 
 ## Current development status
 
-**Active development:** product planning and architecture are complete. The React and TypeScript frontend provides session creation and joining, creator approval and rejection, joiner withdrawal, live lifecycle updates, typed REST integration, in-memory credential handling, sanitized errors, and an application error boundary. After approval, it owns a generation-scoped browser peer connection, negotiates one SDP offer/answer, exchanges bounded ICE candidates, observes the expected reliable ordered DataChannel, and reports local readiness through the API. Backend Connected requires reports from both distinct authorized participants. The user has confirmed H.8 browser acceptance: both browser contexts connected at the peer, ICE, signaling, and DTLS layers; the expected DataChannels opened; and the backend reached authoritative Connected. H.8.1 adds an End session action for both approved participants. File, text, and link transfer, PWA functionality, and production deployment are not implemented.
+**Active development:** product planning and architecture are complete. The React and TypeScript frontend provides session creation and joining, creator approval and rejection, joiner withdrawal, live lifecycle updates, typed REST integration, in-memory credential handling, sanitized errors, and an application error boundary. After approval, it owns a generation-scoped browser peer connection, negotiates one SDP offer/answer, exchanges bounded ICE candidates, observes the expected reliable ordered DataChannel, and reports local readiness through the API. Backend Connected requires reports from both distinct authorized participants. The user confirmed H.8 browser acceptance for same-computer browser contexts, including peer/ICE/DTLS connection, stable signaling, open DataChannels, and authoritative backend Connected. File, text, and link transfer are implemented; the user confirmed I.5.4 file-transfer acceptance and all 21 I.6 text/link browser acceptance checks. PWA functionality and production deployment are not implemented.
+
+The developer-confirmed I.5.4 browser checks reported smooth progress in both contexts, accurate byte and percentage values, finalization before received content appeared, prior received files remaining available, successful zero-byte transfer, and consecutive 10 MiB and 100 MiB transfers. A 2–3 second finalization period was accepted. These are reported results for the tested same-computer setup, not physical-device, cross-network, broad compatibility, or performance guarantees.
+
+Text and links are limited to 10,000 UTF-16 code units and 30,000 UTF-8 bytes; malformed Unicode is rejected. Links accept absolute HTTP/HTTPS URLs under focused syntax checks, are never fetched or auto-opened, and are displayed as inert text. Text and links are retained in bounded tab memory and copied only after an explicit user action. The developer confirmed all 21 I.6 browser acceptance checks, including Unicode and whitespace preservation, inert rendering, bidirectional sharing, copy behavior, retention, reload cleanup and mixed consecutive transfers. See [12-Transfer-Architecture.md](docs/12-Transfer-Architecture.md) for details. Physical-device and cross-network transfer behavior remain unverified.
 
 H.8 and H.8.1 manual browser acceptance is user-confirmed for two browser contexts on the same computer. Both participants observed connected peer and ICE states, stable signaling, successful host candidate pairs, connected DTLS, and open `droplink-content-v1` DataChannels; the backend reached authoritative Connected. Reload returned to Create/Join without restoring the prior session. Creator and joiner each ended an established session successfully, with remote termination observed; a fresh session also connected. The user confirmed no participant credentials were present in localStorage or sessionStorage. These results are specific to the tested same-computer setup and do not establish physical-device or cross-network connectivity.
 
-Final closure verification passed: Debug and Release backend builds each reported 0 warnings and 0 errors; each solution test run passed 126 tests with 0 failures and 0 skips. Frontend typecheck, lint, 252 tests across 19 files, and production build passed. NuGet and npm audits reported no vulnerable packages. H.7's same-participant connectivity reports remain idempotent; only a distinct participant completes the backend transition. Operation-discovered expirations are retained for bounded cleanup after immediate credential/code invalidation. A temporary post-establishment interruption has a provisional fixed 10-second grace on the same peer; this is not automatic reconnection. Host-only ICE is best effort and cannot guarantee connectivity on other devices or networks. Backend Connected by itself is not proof of peer connectivity outside the user's observed browser session.
+The developer confirmed I.7 browser acceptance (15/15 checks), covering cancellation before acceptance, during transmission by either participant and near finalization, duplicate prevention, bilateral reconciliation, incomplete-content cleanup, retention of previous content, subsequent transfers, text/link cancellation, tab closure and reload, backend unavailability, simulated connectivity loss and fresh sessions after restoration.
+
+Historical Phase 7 closure verification passed with warning-free Debug and Release backend builds, 126 passing backend tests per configuration, 252 passing frontend tests across 19 files, successful typecheck, lint and production build, and clean dependency audits. I.6 recorded 383 passing frontend tests and 165 previously verified backend tests. I.7 recorded 390 passing frontend tests across 34 files, including a focused run of 41 coordinator and panel tests, with the historical backend count unchanged.
+
+**I.8 final automated verification:** Debug and Release backend builds each succeeded with zero warnings and errors. Both unit and integration test projects passed in each configuration, totaling 165 passed, zero failed and zero skipped per run. Frontend typecheck, lint, 390 tests across 34 files, and the production build passed. The combined unique test count is 555. NuGet and npm dependency audits both reported zero vulnerabilities after network-enabled retries. These automated checks are distinct from the developer-confirmed browser acceptance below.
+
+**I.8 production-build browser acceptance:** The developer confirmed all 13 acceptance checks passed: fresh anonymous session creation and pairing; explicit creator approval; actual WebRTC and DataChannel readiness; bidirectional file sharing and downloading; bidirectional text and link sharing with exact content preservation; explicit clipboard copying and inert link rendering; receiver rejection without content delivery; cancellation followed by a successful subsequent transfer; preservation of multiple retained items after session closure; fresh session establishment; keyboard navigation and visible focus; responsive layouts at 320px, 375px, 768px and 1440px; and no participant credentials persisted in `localStorage` or `sessionStorage`. Together with the previously confirmed I.6 (21/21) and I.7 (15/15) browser acceptance, Phase 8 — Content Transfer is accepted. This does not establish production-host, physical-device, or cross-network behavior.
 
 H.7 makes same-participant connectivity reports idempotent; only a distinct participant completes the backend transition. Operation-discovered expirations are retained for bounded cleanup after immediate credential/code invalidation. A temporary post-establishment interruption has a provisional fixed 10-second grace on the same peer; this is not automatic reconnection. Host-only ICE is best effort and cannot guarantee cross-network connectivity.
 
@@ -40,9 +50,9 @@ Moving a file or a short piece of text between devices can require accounts, set
 The MVP includes implemented session coordination and planned content-sharing capabilities:
 
 - Temporary sessions discovered with a pairing code, including creator approval, rejection, and joiner withdrawal (implemented and covered by user-confirmed manual browser acceptance).
-- Explicit receiver consent before content is sent (planned; no content sending is implemented).
-- Planned: file, text, and link sharing with transfer progress and cancellation.
-- Planned: peer-to-peer content transfer when browser and network connectivity permit.
+- Explicit receiver consent before content is sent (implemented).
+- File, text, and link sharing with transfer progress and cancellation (implemented; I.5 and I.6 same-computer browser acceptance is user-confirmed).
+- Peer-to-peer content transfer over the existing reliable ordered DataChannel (implemented; connectivity remains best effort).
 - Session expiration and backend resource cleanup (implemented); the developer confirmed the requested responsive viewport and keyboard checks.
 - A complete sharing experience without mandatory registration (planned beyond the implemented pairing interface).
 
@@ -54,15 +64,16 @@ Badges identify the current frontend/backend implementation or planned technolog
 
 - **Backend:** ASP.NET Core Web API on .NET 10, organized as a single-instance modular monolith.
 - **Frontend:** React, TypeScript, and Vite, with Tailwind CSS.
-- **Coordination:** The backend implements HTTP session operations, SignalR ticket authentication and lifecycle notifications, and bounded SDP/ICE signaling. The frontend has typed REST and authenticated SignalR clients plus an active browser peer-connection controller.
-- **Content transfer:** The expected reliable, ordered WebRTC DataChannel is created and monitored for readiness. Application messages, receiver consent, and file, text, or link transfer are not implemented.
+- **Coordination:** The backend implements authenticated session and transfer REST operations, SignalR ticket authentication, lifecycle and transfer notifications, bounded SDP/ICE signaling, transfer timeout cleanup, and caller-scoped REST reconciliation. Transfer notifications are best-effort; REST remains authoritative.
+- **Content transfer:** Backend admission and receiver consent are metadata-only. UTF-8 text and links and file bytes use the existing versioned binary DataChannel framing, readiness gate, receiver validation, progress reconciliation, and completion flow. I.6 adds bounded in-memory retention and explicit clipboard actions for text and links; all 21 I.6 browser acceptance checks were confirmed by the developer. No content is sent before consent and matching receiver readiness.
+- **Cancellation:** The client stops applicable local work immediately, attempts the existing DataChannel cancel control on a best-effort basis, and serializes the authorized REST cancellation with any in-flight mutation. REST snapshots remain authoritative. If completion or another terminal transition wins, the client preserves that result. Peer notification cannot recall bytes already sent or guarantee remote delivery. I.7 frontend verification passed typecheck, lint, 390 tests across 34 files, production build, and npm audit with zero vulnerabilities. The developer subsequently confirmed all 15 I.7 browser checks.
 - **Backend state:** Temporary, bounded in-memory state; no required database or permanent server-side content storage.
 
-The current browser configuration uses host-only ICE. Direct WebRTC connectivity is best effort and may fail behind NATs, firewalls, mDNS restrictions, or across networks. A paid TURN relay is not required by the design; no STUN or TURN provider is configured.
+The current browser configuration uses host-only ICE. Direct WebRTC connectivity is best effort and may fail behind NATs, firewalls, mDNS restrictions, or across networks. A paid TURN relay is not required by the design; no STUN or TURN provider is configured. Physical-device, cross-network and production-host behavior remain unverified. The interruption grace period remains provisional, and browser-memory limits are application estimates rather than guarantees.
 
 ## System architecture
 
-The system uses HTTP and SignalR as the **control plane** for authorized coordination and initial SDP/ICE signaling. After approval, browsers establish one WebRTC peer connection and an expected reliable, ordered DataChannel. The frontend reports local readiness; the backend reaches authoritative Connected only after distinct reports from both authorized participants. The backend does not inspect or carry peer content. No application-level DataChannel protocol or file, text, or link transfer is implemented.
+The system uses HTTP and SignalR as the **control plane** for authorized coordination, initial SDP/ICE signaling, and best-effort transfer lifecycle notifications. After approval, browsers establish one WebRTC peer connection and an expected reliable, ordered DataChannel. The frontend reports local readiness; the backend reaches authoritative Connected only after distinct reports from both authorized participants. REST transfer endpoints coordinate metadata-only admission, consent, progress, outcomes and cancellation, while REST snapshots remain authoritative after missed notices. File, text and link payloads travel peer-to-peer in binary frames; the backend does not inspect or carry content. See [Transfer Architecture](docs/12-Transfer-Architecture.md) for validation, retention and clipboard rules.
 
 ```mermaid
 flowchart LR
@@ -90,13 +101,13 @@ flowchart LR
 
 ## Security and privacy design
 
-Implemented security boundaries include session-bound backend authorization, one-use SignalR tickets, exact participant connection binding, authorized SDP/ICE signaling, browser peer-generation ownership, bounded candidate buffers and operation deadlines, and fail-closed lifecycle cleanup. Backend controls have automated tests; this is not a production security certification. Receiver consent, content validation/rendering, and transfer controls remain unimplemented because no content transfer exists. The backend does not coordinate transfers or receive content. Credential-bearing diagnostic ToString output is redacted; this does not guarantee safety under arbitrary structured serialization. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
+Implemented security boundaries include session-bound backend authorization, one-use SignalR tickets, exact participant connection binding, authorized SDP/ICE signaling, browser peer-generation ownership, bounded candidate buffers and operation deadlines, and fail-closed lifecycle cleanup. Backend transfer admission, receiver consent, lifecycle controls, bounded progress reporting, and cleanup are implemented. The frontend validates text and HTTP/HTTPS link content, transmits it as UTF-8 binary DataChannel payload, validates received content, renders it as inert plain text, and retains content in bounded tab memory. The developer confirmed all 21 I.6 text/link browser acceptance checks; this is not a production security certification. The backend does not receive content. No malware scanning, malware-free content, guaranteed connectivity, or endpoint-compromise protection is claimed.
 
 Remaining design intentions are not implemented or verified controls. DropLink does not claim malware scanning, malware-free content, guaranteed peer connectivity, or protection from compromised devices, browsers, or backend systems.
 
 ## Current repository structure
 
-This is the current repository layout. The frontend implements pairing, lifecycle coordination, and browser peer-connection setup; content sharing is not available.
+This is the current repository layout. The frontend implements pairing, lifecycle coordination, browser peer-connection setup, and file/text/link sharing. I.6 same-computer text/link browser acceptance is user-confirmed; physical-device and cross-network behavior remain unverified.
 
 Session implementation files are organized by layer: `backend/src/DropLink.Core/Sessions/` contains the domain and contracts; `backend/src/DropLink.Infrastructure/Sessions/` contains the in-memory manager and cryptographic implementations; `backend/src/DropLink.Api/Sessions/` contains HTTP controllers, DTOs, authentication, security and cleanup; and `backend/src/DropLink.Api/RealTime/` contains ticket authentication, the SignalR hub, connection registry, notifications, and signaling relay. Backend unit and integration tests cover the session lifecycle, HTTP, WebSocket, authorization, security, and hosting behavior.
 
@@ -172,6 +183,7 @@ frontend/
 - [SignalR and WebRTC Signaling](docs/09-SignalR-and-WebRTC-Signaling.md)
 - [Frontend Architecture](docs/10-Frontend-Architecture.md)
 - [WebRTC Architecture](docs/11-WebRTC-Architecture.md)
+- [Transfer Architecture](docs/12-Transfer-Architecture.md)
 
 ## Development roadmap
 
@@ -264,7 +276,7 @@ npm run build
 node --use-system-ca ./node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
-The preview server also proxies /health, /api, and /hubs/session to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The user confirmed H.8 and H.8.1 browser acceptance in two browser contexts on one computer, including peer/ICE/DTLS connectivity, stable signaling, open DataChannels, authoritative Connected state, reload cleanup, and successful creator- and joiner-initiated termination with remote observation. The H.8.1 End session action is covered by frontend regression tests for both approved roles. Physical-device connectivity, cross-network behavior, broader browser compatibility, assistive-technology behavior, and production deployment remain unverified. Host-only ICE remains configured; the interruption grace remains a provisional 10 seconds. File, text, and link transfer are unimplemented.
+The preview server also proxies /health, /api, and /hubs/session to the local HTTPS API. This local preview is not a production hosting solution. Production hosting must route same-origin API requests and WebSocket upgrades to the backend or use a separately approved cross-origin design. The user confirmed H.8 and H.8.1 browser acceptance in two browser contexts on one computer, including peer/ICE/DTLS connectivity, stable signaling, open DataChannels, authoritative Connected state, reload cleanup, and successful creator- and joiner-initiated termination with remote observation. I.5.4 file-transfer acceptance, all 21 I.6 text/link checks, all 15 I.7 resilience checks, and all 13 I.8 production-build browser checks are developer-confirmed. Phase 8 — Content Transfer is accepted. Physical-device connectivity, cross-network behavior, broader browser compatibility, assistive-technology behavior, and production deployment remain unverified. Host-only ICE remains configured. The interruption grace remains a provisional 10 seconds.
 
 ## Engineering methodology
 
@@ -280,9 +292,11 @@ AI may assist with analysis and implementation; engineering decisions and verifi
 - REST authentication, authorization, rate limiting, request limits, and HTTP security controls are implemented and covered by backend tests. They have not undergone an independent penetration test or production deployment review.
 - Session state and rate limits are in memory on one backend instance. Restart clears active sessions and rate-limit quotas; instances do not share state.
 - Hashed rate-limit bucket collisions may cause unrelated IPs or participants to share a quota. Forwarded headers are intentionally ignored; reverse-proxy IP configuration needs deployment-specific review.
-- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented, along with the frontend peer-connection controller and DataChannel readiness observation. User-supplied H.8 results verified these on two browser contexts on one computer; participant reports alone do not prove WebRTC connectivity in other environments. Content transfer is unimplemented.
+- Backend SignalR ticket authentication, lifecycle notifications, and bounded SDP/ICE signaling are implemented, along with frontend peer-connection and DataChannel readiness. File, text and link sharing have user-confirmed same-computer browser acceptance. Participant reports alone do not prove connectivity in other environments.
 - Host-only ICE is configured. Direct WebRTC connectivity depends on browser and network conditions; physical-device and cross-network connectivity remain unverified. No paid TURN relay is planned.
 - Broader browser compatibility, performance, assistive-technology behavior, and production deployment remain unverified.
+- Received content is bounded by application quotas and estimated memory use. Actual browser memory consumption has not been independently measured. The backend relies on authenticated participant reports and cannot independently inspect or verify peer-transmitted content. No application-level file hashing or malware scanning is implemented.
+- Peer cancellation is best effort. Automatic transfer resumption, mutation or transfer retries, reconnection, renegotiation and ICE restart remain outside the implemented scope.
 - Candidate timeout values and experimental transfer parameters remain subject to detailed design and testing.
 - Session state is in memory; a backend restart invalidates active sessions under the fail-closed approach.
 

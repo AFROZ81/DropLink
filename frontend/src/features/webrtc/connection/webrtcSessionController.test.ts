@@ -3,6 +3,8 @@ import { WEBRTC_CANDIDATE_QUEUE_MAX_BYTES, WEBRTC_CANDIDATE_QUEUE_MAX_COUNT, WEB
 import { WebRtcSessionController, type WebRtcPeerConnectionFactory } from "./webrtcSessionController";
 import type { AnswerReceived, IceCandidateRequest, OfferReceived, SdpAnswerRequest, SdpOfferRequest, SessionSignalingEvent, SignalingInvocationOutcome } from "../../session/realtime/sessionRealtimeContracts";
 import type { SessionSignalingConsumer } from "../../session/state/useSession";
+import type { TransferAuthorizationCapability } from "../../transfer/state/transferCoordinator";
+import type { TransferControlMessage } from "../../transfer/protocol/transferControlMessages";
 
 let identity: WebRtcSessionIdentity = { sessionId: "11111111-1111-4111-8111-111111111111", participantId: "22222222-2222-4222-8222-222222222222", role: "Creator", generation: 3, ownershipScope: {} };
 const auth = { status: "Connecting", permission: "Approved", signalRReady: true };
@@ -13,6 +15,7 @@ class FakePeerConnection {
   connectionState: RTCPeerConnectionState = "new";
   iceConnectionState: RTCIceConnectionState = "new";
   localDescription: RTCSessionDescription | null = null;
+  sctp: RTCSctpTransport | null = { maxMessageSize: 65_536 } as RTCSctpTransport;
   readonly steps: string[] = [];
   readonly handlers = new Map<string, Set<EventListener>>();
   readonly createdChannels: FakeDataChannel[] = [];
@@ -64,6 +67,11 @@ class FakeDataChannel {
   readonly maxPacketLifeTime: number | null;
   readonly negotiated: boolean;
   readyState: RTCDataChannelState = "connecting";
+  binaryType: BinaryType = "blob";
+  bufferedAmount = 0;
+  bufferedAmountLowThreshold = 0;
+  readonly sent: (string | ArrayBuffer)[] = [];
+  send = vi.fn((data: string | ArrayBuffer) => { this.sent.push(data); });
   readonly handlers = new Map<string, Set<EventListener>>();
   close = vi.fn(() => { this.readyState = "closed"; });
   addEventListener = vi.fn((name: string, callback: EventListener) => { const set = this.handlers.get(name) ?? new Set(); set.add(callback); this.handlers.set(name, set); });
@@ -177,6 +185,30 @@ describe("WebRtcSessionController", () => {
     expect(duplicate).toEqual({ created: false, failure: "already_owned" });
     expect(factory.create).toHaveBeenCalledTimes(1);
     if (first.created) first.controller.dispose();
+  });
+
+  it("enforces role/state authorization through the owned channel after negotiation readiness", async () => {
+    const peer = new FakePeerConnection(); const onReadiness = vi.fn();
+    const created = makeNegotiationController("Creator", peer, { callbacks: { onStatus: vi.fn(), onReadiness } });
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps); const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0]; if (!channel) throw new Error("Expected creator DataChannel");
+    peer.connectionState = "connected"; peer.emit("connectionstatechange"); channel.setState("open");
+    signaling.emit(answerEvent); await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    expect(created.controller.isLocallyReady).toBe(true);
+    let valid = true;
+    const capability: TransferAuthorizationCapability = { sessionId: identity.sessionId, transferId: "55555555-5555-4555-8555-555555555555",
+      generation: created.controller.identity.generation, participantId: identity.participantId, role: "receiver", isValid: () => valid,
+      allows: (message) => valid && message === "control:completion-ack" };
+    created.controller.setTransferAuthorization(capability);
+    const ack: TransferControlMessage = { v: 1, type: "completion-ack", sessionId: identity.sessionId, transferId: capability.transferId, chunkCount: 0, totalBytes: 0 };
+    expect(await created.controller.sendTransferControl(ack)).toEqual({ sent: true });
+    expect(await created.controller.sendTransferFrame({ sessionId: identity.sessionId, transferId: capability.transferId, sequence: 0, offset: 0n, payload: new Uint8Array([1]) }))
+      .toEqual({ sent: false, failure: "unauthorized" });
+    valid = false;
+    expect(await created.controller.sendTransferControl(ack)).toEqual({ sent: false, failure: "unauthorized" });
+    expect(channel.sent).toHaveLength(1); created.controller.dispose();
   });
 
   it("binds ownership to the session generation and ignores obsolete generation callbacks", () => {
@@ -495,6 +527,9 @@ describe("WebRtcSessionController", () => {
     if (!controller.created) throw new Error("Expected joiner controller creation");
     const run = controller.controller.startInitialNegotiation(signaling.signaling);
     await expect(run).resolves.toEqual({ succeeded: true, negotiationId });
+    expect(accepted.binaryType).toBe("arraybuffer");
+    expect(accepted.bufferedAmountLowThreshold).toBe(262_144);
+    expect(accepted.handlers.get("message")?.size).toBe(1);
     const duplicate = new FakeDataChannel("droplink-content-v1", { protocol: "droplink.v1" });
     const unexpected = new FakeDataChannel("other", { protocol: "droplink.v1" });
     const wrongProtocol = new FakeDataChannel("droplink-content-v1", { protocol: "wrong", ordered: true });
@@ -516,6 +551,7 @@ describe("WebRtcSessionController", () => {
     expect(negotiatedOutOfBand.close).toHaveBeenCalledOnce();
     controller.controller.dispose();
     expect(accepted.close).toHaveBeenCalledOnce();
+    expect(accepted.handlers.get("message")?.size).toBe(0);
   });
 
   it("buffers local candidates from setLocalDescription until the offer is accepted, then flushes in order", async () => {
