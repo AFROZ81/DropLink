@@ -45,11 +45,6 @@ export function TransferPanel() {
       {cancellationPending && transfer && !terminalStatus(transfer.status) ? <p role="status" className="mt-3 text-sm text-slate-700">Cancelling transfer...</p> : null}
       {transferState?.reconciling ? <p role="status" className="mt-3 text-sm text-slate-600">Checking transfer status…</p> : null}
       {transferState?.error ? <p role="alert" className="mt-3 text-sm text-red-700">{transferState.error}</p> : null}
-      {transferState?.diagnostic ? <p className="mt-1 text-xs text-slate-500">
-        Request {transferState.diagnostic.requestCategory}; {transferState.diagnostic.status === null ? "no HTTP status" : `HTTP ${transferState.diagnostic.status}`}
-        {transferState.diagnostic.code ? `; code ${transferState.diagnostic.code}` : ""}
-        {transferState.diagnostic.retryAfterMs !== null ? `; Retry-After about ${Math.max(1, Math.ceil(transferState.diagnostic.retryAfterMs / 1000))} seconds` : ""}.
-      </p> : null}
       {!transfer || terminal ? <div className="mt-4 space-y-3">
         {terminal ? <p role="status" className="text-sm text-slate-700">{terminalMessage(transfer)}</p> : null}
         <div aria-label="Content type" className="flex flex-wrap gap-2">{(["File", "Text", "Link"] as const).map((choice) =>
@@ -68,7 +63,7 @@ export function TransferPanel() {
             className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" /> :
             <input id="transfer-text" type="url" disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} maxLength={10_001}
               className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" />}
-          <p className="text-xs text-slate-600">{draft.length} / 10,000 UTF-16 code units · {new TextEncoder().encode(draft).byteLength} / 30,000 UTF-8 bytes</p>
+          <p className="text-xs text-slate-600">Text size: {draft.length} / 10,000 units · {new TextEncoder().encode(draft).byteLength} / 30,000 bytes</p>
           {validation?.valid === false ? <p role="alert" className="text-sm text-amber-800">{validation.reason === "too_long" ? "Content exceeds the allowed size." : validation.reason === "malformed_unicode" ? "Content contains invalid Unicode." : "Enter a valid absolute HTTP or HTTPS URL."}</p> : null}
         </>}
         {transferState?.localTransportReady ? null : <p className="text-sm text-amber-800">The peer connection is not ready for a new request.</p>}
@@ -121,7 +116,7 @@ function ActiveFileProgress({ transfer, transferState, role }: { transfer: Trans
     <p className="text-sm tabular-nums text-slate-700">{percentage}% · {formatExactBytes(bytes)} of {formatExactBytes(total)}</p>
     {role === "sender" ? <p className="text-xs text-slate-600">Locally sent: {formatExactBytes(bytes)}. Local send progress does not confirm delivery.</p> :
       <p className="text-xs text-slate-600">Validated on this device: {formatExactBytes(bytes)}.</p>}
-    <p className="text-xs text-slate-600">Backend snapshot: receiver-reported {formatExactBytes(transfer.receivedBytes)}.</p>
+    <p className="text-xs text-slate-600">The receiver has reported {formatExactBytes(transfer.receivedBytes)} received.</p>
     {role === "receiver" && (matching?.phase === "finalizing" || transfer.status === "Verifying") ?
       <p className="text-sm text-slate-700">{transfer.metadata.kind === "File" ? "The file is assembled. Waiting for successful transfer completion to be confirmed." : `The ${noun} is assembled and validated locally. Waiting for successful transfer completion to be confirmed.`}</p> : null}
   </div>;
@@ -130,9 +125,9 @@ function ActiveFileProgress({ transfer, transferState, role }: { transfer: Trans
 function IncomingConsent({ transfer, remaining, busy, capacityAvailable, onAccept, onReject }: { transfer: TransferSnapshot; remaining: number; busy: boolean; capacityAvailable: boolean; onAccept(): void; onReject(): void }) {
   return <div className="mt-4 space-y-3 rounded-lg border border-blue-200 bg-blue-50 p-4">
     <h3 className="font-semibold text-slate-950">Incoming {transfer.metadata.kind.toLowerCase()} request</h3>
-    <p className="break-words text-sm text-slate-700">{transfer.metadata.kind === "File" ? transfer.metadata.fileName ?? "File" : `${transfer.metadata.utf16CodeUnits ?? 0} UTF-16 code units`} · {formatBytes(transfer.metadata.declaredBytes)}</p>
+    <p className="break-words text-sm text-slate-700">{transfer.metadata.kind === "File" ? transfer.metadata.fileName ?? "File" : transfer.metadata.kind} · {formatBytes(transfer.metadata.declaredBytes)}</p>
     <p className="text-sm text-slate-700">{remaining > 0 ? `Respond within ${remaining} seconds.` : "This request may have expired. Checking with the session…"}</p>
-    {!capacityAvailable ? <p role="status" className="text-sm text-amber-800">There is not enough {transfer.metadata.kind === "File" ? "received-file capacity for this file" : "received-content capacity for this item"}. Remove retained content to make room.</p> : null}
+    {!capacityAvailable ? <p role="status" className="text-sm text-amber-800">This item exceeds the space currently available. Remove previously received items or ask the sender to try a smaller item. Removing items may not make every item fit.</p> : null}
     <div className="flex flex-wrap gap-3">
       <button type="button" onClick={onAccept} disabled={busy || remaining === 0 || !capacityAvailable} className="rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-50">Accept request</button>
       <button type="button" onClick={onReject} disabled={busy || remaining === 0} className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 hover:bg-white disabled:opacity-50">Reject request</button>

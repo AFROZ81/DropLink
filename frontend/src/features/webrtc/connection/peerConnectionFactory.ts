@@ -1,4 +1,5 @@
 import type { PeerConnectionFactoryResult } from "../model/webrtcContracts";
+import { getNativePeerConnectionConstructor } from "../model/browserCapabilities";
 
 export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = Object.freeze([]);
 
@@ -27,6 +28,5 @@ export function createPeerConnection(options: PeerConnectionFactoryOptions = {})
 }
 
 function getBrowserConstructor(): NativePeerConnectionConstructor | null {
-  if (typeof globalThis.RTCPeerConnection !== "function") return null;
-  return globalThis.RTCPeerConnection;
+  return getNativePeerConnectionConstructor();
 }

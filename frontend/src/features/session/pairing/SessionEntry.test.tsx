@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInitialSessionState } from "../model/sessionState";
 import { useSession } from "../state/useSession";
 import { SessionEntry } from "./SessionEntry";
@@ -13,12 +13,17 @@ describe("SessionEntry", () => {
   const dismissOutcome = vi.fn();
 
   beforeEach(() => {
+    vi.stubGlobal("RTCPeerConnection", class TestPeerConnection {});
     create.mockReset().mockResolvedValue(true);
     join.mockReset().mockResolvedValue(true);
     dismissOutcome.mockReset();
     mockedUseSession.mockReturnValue({ state: createInitialSessionState(), create, join,
       refreshStatus: vi.fn(), approvePending: vi.fn(), rejectPending: vi.fn(), withdraw: vi.fn(),
       close: vi.fn(), reconnectRealtime: vi.fn(), reset: vi.fn(), dismissOutcome });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("renders create and join actions and submits the exact six digit string including leading zeroes", async () => {
@@ -28,6 +33,23 @@ describe("SessionEntry", () => {
     fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "001204" } });
     fireEvent.click(screen.getByRole("button", { name: "Join session" }));
     await waitFor(() => expect(join).toHaveBeenCalledWith("001204"));
+  });
+
+  it("explains and blocks creation, joining, and direct form submission when WebRTC is unavailable", () => {
+    vi.stubGlobal("RTCPeerConnection", undefined);
+    render(<SessionEntry state={createInitialSessionState()} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/supports WebRTC/i);
+    expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Create session" })).toHaveAccessibleDescription(/supports WebRTC/i);
+    expect(screen.getByRole("button", { name: "Join session" })).toHaveAccessibleDescription(/supports WebRTC/i);
+
+    fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "001234" } });
+    fireEvent.submit(screen.getByLabelText("Pairing code").closest("form")!);
+
+    expect(create).not.toHaveBeenCalled();
+    expect(join).not.toHaveBeenCalled();
   });
 
   it.each(["12345", "1234567", "12a456", "１２３４５６"]) ("rejects invalid code %s accessibly", (value) => {

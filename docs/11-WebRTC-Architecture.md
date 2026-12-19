@@ -4,9 +4,9 @@ Version: 0.5 | Status: H.3–H.7 browser connection foundation implemented; H.8/
 
 ## 1. Purpose and implementation boundary
 
-This document describes the implemented browser peer connection for Phase 7. It uses the existing authenticated SignalR signaling contract and REST session lifecycle. H.3–H.7 provide a native peer-connection factory and activate one generation-owned controller after authoritative approved `Connecting` state and authenticated SignalR readiness. The controller conducts one initial SDP offer/answer exchange, bounded trickle ICE, observes the required reliable ordered DataChannel, and reports local readiness through REST. The user confirmed H.8/H.8.1 live browser acceptance in two browser contexts on one computer; physical-device and cross-network connectivity remain unverified. Content sharing is not implemented.
+This document describes the browser peer connection first implemented in Phase 7 and the content-transfer integration added in Phase 8. It uses the authenticated SignalR signaling contract and REST session lifecycle. H.3–H.7 provide a native peer-connection factory and generation-owned controller after authoritative approved `Connecting` state and authenticated SignalR readiness. The controller conducts one initial SDP offer/answer exchange, bounded trickle ICE, observes the reliable ordered DataChannel, and reports local readiness through REST. Phase 8 uses that channel for consent-gated file, text, and link transfer with progress, cancellation, completion reconciliation, bounded temporary retention, and explicit download/copy. The user confirmed H.8/H.8.1 same-computer connectivity and I.8 production-build transfer acceptance. Physical-device and cross-network connectivity remain unverified.
 
-This phase establishes one initial peer connection and one DataChannel after creator approval. It does not implement file, text, or link transfer, transfer admission, receiver content consent, progress, cancellation, automatic resume, renegotiation, or ICE restart. Content transfer remains a later approved phase.
+Phase 7 established one initial peer connection and DataChannel after creator approval. At that milestone, file, text, and link transfer, admission, receiver consent, progress, and cancellation were not yet implemented; Phase 8 subsequently implemented and accepted those features. Automatic resume, renegotiation, and ICE restart remain unimplemented.
 
 The backend remains authoritative for session membership, permissions, lifecycle and revision. A browser owns its peer connection, candidates, DataChannel and local observations. The backend relays signaling metadata but cannot independently observe peer connectivity or DataChannel readiness.
 
@@ -173,7 +173,7 @@ The active controller observes the in-band channel lifecycle. The creator calls 
 
 H.6 uses channel `open` only as one local readiness condition. No application messages, transfer, or receiver-consent protocol is implemented.
 
-Close unexpected, duplicate, negotiated-out-of-band, or partially reliable channels immediately. Treat `open`, `closing`, `closed`, and `error` as local transport events; do not translate them directly into backend lifecycle states. A closing or failed channel stops future content eligibility. Phase 7 sends no content, and an open channel is not receiver consent. Phase 8 must gate content on an explicit receiver decision and its own transfer protocol.
+Close unexpected, duplicate, negotiated-out-of-band, or partially reliable channels immediately. Treat `open`, `closing`, `closed`, and `error` as local transport events; do not translate them directly into backend lifecycle states. A closing or failed channel stops future content eligibility. At the Phase 7 milestone, the channel carried no content and `open` did not constitute receiver consent. Phase 8 added explicit receiver consent and its bounded transfer protocol; that consent remains required before payload transmission.
 
 ## 10. Genuine connectivity reporting
 
@@ -233,7 +233,7 @@ Local cleanup runs synchronously before attempting a network close. A failed or 
 - Use native browser DTLS protection. Do not implement custom cryptography. DTLS does not protect compromised endpoints or prove the identity of a peer beyond the authenticated signaling path.
 - Backend syntax checks are bounded input validation, not complete SDP parsing, ICE semantic verification, endpoint trust validation, or browser interoperability proof. The receiving browser must handle WebRTC API rejection safely.
 - Approved peers and compromised endpoints remain a risk. The backend cannot inspect DataChannel content or forcibly close a malicious peer’s local resources.
-- No content is transmitted in this phase. Receiver consent and content validation remain required before any future transfer implementation.
+- Historical Phase 7 boundary: no content was transmitted at that milestone. Phase 8 later implemented receiver-consented content transfer and validation; the consent and validation requirements remain in force.
 
 ## 14. Testing and acceptance criteria
 
@@ -270,7 +270,7 @@ Acceptance requires successful two-context session pairing, approval, creator of
 | H.7 | Implemented: failure policy, authorization-loss and terminal cleanup, provisional interruption grace, explicit local recovery/end actions, idempotent connectivity reports, operation-triggered expiration event preservation, and race regression tests. |
 | H.8 | Full verification, documentation closeout, two-context manual WebRTC acceptance, and separate-device checks where available. |
 
-Each task follows the repository’s Stage 1 analysis and Stage 2 approval workflow. No task in this sequence authorizes file, text, or link transfer without a separate approved scope.
+This table is the historical Phase 7 implementation sequence. File, text, and link transfer required and received a separate approved Phase 8 scope, which is now implemented and accepted as documented in [12-Transfer-Architecture.md](12-Transfer-Architecture.md).
 
 ## 16. Remaining decisions and limitations
 
@@ -286,7 +286,7 @@ Each task follows the repository’s Stage 1 analysis and Stage 2 approval workf
 
 The controller is active in the frontend after the approved authoritative lifecycle and SignalR gates. Automated regression coverage includes both peer/channel readiness event orders, already-open and terminal DataChannel events, establishment deadline and post-readiness late ICE, generation-scoped ownership, one authenticated report, REST/SignalR revision ordering, ambiguous outcome without mutation retry, abort on channel closure during reporting, synchronous signaling-handoff failure cleanup, and render-safe local status.
 
-The complete frontend verification passed: typecheck, lint, production build, and 241 Vitest tests across 19 files. `npm audit --audit-level=low` reported zero vulnerabilities. These checks use deterministic mocks; no live browser, real-device, or real-network WebRTC connectivity test was performed. No file, text, or link transfer is implemented.
+At the H.6 checkpoint, frontend typecheck, lint, production build, and 241 Vitest tests across 19 files passed; `npm audit --audit-level=low` reported zero vulnerabilities. These checks used deterministic mocks and did not establish live browser, real-device, or real-network connectivity. Content transfer was not implemented at that historical checkpoint; Phase 8 later implemented and accepted it.
 
 ## 18. H.7 implementation record
 
@@ -294,7 +294,7 @@ H.7 makes a repeated authorized connectivity report idempotent while the session
 
 After initial local establishment, the controller retains that milestone separately from instantaneous readiness. Late ICE remains accepted for the current negotiation subject to the existing 10-second operation cap. Temporary disconnection immediately withdraws readiness and starts a provisional fixed 10-second monotonic grace period. Repeated events do not extend it; passive recovery on the same connection is allowed only before expiry. Expiry disposes local resources before an authorized close attempt. Permanent peer or channel failure, authorization loss, and terminal backend state bypass the grace. Accessible explicit End session and local reset actions are available for applicable interrupted/failed states; local reset does not assert server closure. No automatic retry, reconnection, peer recreation, renegotiation, ICE restart, DataChannel application messaging, or content transfer was introduced.
 
-The 10-second grace period is an unvalidated engineering default. User-confirmed H.8 browser checks verified two contexts on the same computer; physical-device and cross-network connectivity remain unverified.
+The 10-second grace period is an unvalidated engineering default. User-confirmed H.8 browser checks verified two contexts on the same computer; physical-device and cross-network connectivity remain unverified. Content transfer was not part of the H.7 milestone and was added later in Phase 8.
 
 H.7 verification: backend Debug and Release builds succeeded with 0 warnings and 0 errors; Debug and Release solution tests each passed 126 tests with 0 failures and 0 skips. Frontend typecheck, lint, all 248 Vitest tests across 19 files, and production build passed. Frontend and backend dependency audits reported no vulnerabilities. These results do not include real-browser WebRTC connectivity verification.
 
@@ -314,8 +314,14 @@ The user confirmed the following results from two browser contexts on the same c
 
 The H.8.1 implementation exposes End session to both creator and approved joiner in the healthy Connected state, uses the existing close operation, disposes local WebRTC resources before attempting backend closure, and disables repeated interaction while closure is pending. Focused regression tests cover both roles, closure invocation, duplicate-click prevention, pending-participant restriction, refresh, and existing recovery controls.
 
-These are user-supplied real-browser results, not automated browser-test results. They verify the tested same-computer setup only. Physical-device and cross-network connectivity remain unverified. Host-only ICE remains configured and may fail on other network paths. The post-establishment interruption grace period remains provisional at 10 seconds. No file, text, or link transfer is implemented; the DataChannel is established for readiness observation and carries no application transfer protocol.
+These are user-supplied real-browser results, not automated browser-test results. They verify the tested same-computer setup only. Physical-device and cross-network connectivity remain unverified. Host-only ICE remains configured and may fail on other network paths. The post-establishment interruption grace period remains provisional at 10 seconds. At the H.8/H.8.1 checkpoint, the DataChannel was used for readiness observation and had no application transfer protocol; Phase 8 subsequently added and accepted file, text, and link transfer.
 
 ## 21. H.8.1 final verification
 
 The final closure run passed backend Debug and Release builds with 0 warnings and 0 errors. Debug and Release solution tests each passed 126 tests, with 0 failures and 0 skips. The NuGet vulnerability audit reported no vulnerable packages. Frontend typecheck, lint, 252 Vitest tests across 19 files, and production build passed; the npm audit reported 0 vulnerabilities. The H.8.1 focused status-panel suite passed 11 tests covering both approved roles, closure invocation, pending-operation duplicate suppression, pending-participant restriction, refresh, and existing recovery controls. These automated results supplement but do not replace the user-supplied browser results in Section 20.
+
+## 22. J.2 browser capability preflight
+
+The frontend now shares one side-effect-free `RTCPeerConnection` capability check between session-entry preflight and the native peer-connection factory. Entry preflight does not construct a peer connection; Create and Join are disabled before REST calls when that required API is unavailable. Runtime construction errors continue through the existing safe failure path. The developer confirmed all 8 J.2 browser acceptance checks, including blocked requests while capability was unavailable and restored operation after removing the temporary override. The accepted prior J.2 automated result was 397 frontend tests across 35 files; typecheck, lint, production build, and npm audit passed with zero reported vulnerabilities. The historical backend test result was 165 passing tests. This preflight verifies API presence only and does not guarantee peer connectivity; physical-device, cross-network, broad browser compatibility, and production-host behavior remain unverified.
+
+J.3 updated user-facing transfer feedback while preserving the Phase 8 consent, progress, cancellation, reconciliation, and retention behavior described in [12-Transfer-Architecture.md](12-Transfer-Architecture.md). The focused presentation tests passed 20 tests across two files; full frontend verification passed 400 tests across 35 files, typecheck, lint, and production build, and npm audit reported zero vulnerabilities. The historical 165 backend tests were not rerun. No additional browser acceptance is claimed for J.3.

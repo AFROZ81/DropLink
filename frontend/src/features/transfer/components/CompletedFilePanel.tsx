@@ -36,10 +36,13 @@ export function CompletedFilePanel({ owner }: { owner: CompletedFileOwner }) {
   };
   return <section aria-labelledby="completed-file-heading" className="mx-auto mt-6 max-w-xl rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm sm:p-6">
     <h2 id="completed-file-heading" className="text-lg font-semibold text-slate-950">Received content</h2>
-    <p className="mt-2 text-sm text-slate-700">{visibleFiles.length} available item{visibleFiles.length === 1 ? "" : "s"}. {retainedFileCount} files using capacity (of {RECEIVED_FILE_LIMITS.maxFiles}; {formatBytes(files.retainedBytes + files.reservedPayloadBytes)} of {formatBytes(RECEIVED_FILE_LIMITS.maxRetainedBytes)} payload; {files.reservedCount} incoming reservations). {files.textLinkItems + files.textLinkReservedItems} text/link items using capacity (of 50; {formatBytes(files.textLinkRetainedBytes + files.textLinkReservedBytes)} of 1 MiB payload; {files.textLinkReservedItems} incoming reservations). Estimated text/link memory use is {formatBytes(files.textLinkEstimatedBytes)}; actual browser memory can differ.</p>
-    {pendingFiles.length > 0 ? <p className="mt-1 text-sm text-slate-600">{pendingFiles.filter((item) => item.kind === "File").length === pendingFiles.length ?
-      `${pendingFiles.length} pending file${pendingFiles.length === 1 ? " is still finalizing and remains" : "s are still finalizing and remain"} retained in memory, using capacity.` :
-      `${pendingFiles.length} pending item${pendingFiles.length === 1 ? " is" : "s are"} still finalizing, hidden, retained in memory, and counted against capacity.`}</p> : null}
+    <div className="mt-2 space-y-1 text-sm text-slate-700">
+      <p>{visibleFiles.length} available item{visibleFiles.length === 1 ? "" : "s"}.</p>
+      <p>Files: {retainedFileCount} of {RECEIVED_FILE_LIMITS.maxFiles} slots · {formatBytes(files.retainedBytes + files.reservedPayloadBytes)} of {formatBytes(RECEIVED_FILE_LIMITS.maxRetainedBytes)} retained or reserved · up to {formatBytes(RECEIVED_FILE_LIMITS.maxFileBytes)} per file.</p>
+      <p>Text and links: {files.textLinkItems + files.textLinkReservedItems} of 50 items · {formatBytes(files.textLinkRetainedBytes + files.textLinkReservedBytes)} of 1 MiB retained or reserved · up to 30,000 bytes and 10,000 text units per item.</p>
+      <p className="text-xs text-slate-600">Pending items also use capacity. The file memory budget is an estimate of {formatBytes(RECEIVED_FILE_LIMITS.maxEstimatedBytes)} and incoming file assembly uses a 4× estimate. Estimated text and link memory use is {formatBytes(files.textLinkEstimatedBytes)}. Actual browser memory use is not measured.</p>
+    </div>
+    {pendingFiles.length > 0 ? <p className="mt-1 text-sm text-slate-600">{pendingFiles.length} pending item{pendingFiles.length === 1 ? " is" : "s are"} hidden until finalized and still counted against capacity.</p> : null}
     <ul className="mt-4 space-y-3">
       {visibleFiles.map((file) => <li key={file.id} className="rounded-lg border border-slate-200 p-4">
         <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{file.kind}</p>

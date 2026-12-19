@@ -29,6 +29,9 @@ describe("CompletedFilePanel", () => {
     expect(screen.getAllByText("safe.bin")).toHaveLength(2);
     expect(screen.getAllByRole("status")[0]).toHaveTextContent("Backend completion confirmed");
     expect(screen.getByText(/2 available items/)).toBeInTheDocument(); expect(create).not.toHaveBeenCalled();
+    expect(screen.getByText(/Files: 2 of 5 slots · 2 bytes of 150.0 MiB retained or reserved · up to 100.0 MiB per file/)).toBeInTheDocument();
+    expect(screen.getByText(/file memory budget is an estimate of 512.0 MiB and incoming file assembly uses a 4× estimate/)).toBeInTheDocument();
+    expect(screen.getByText(/Actual browser memory use is not measured/)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("button", { name: "Download" })[0]!);
     expect(create).toHaveBeenCalledTimes(1); expect(click).toHaveBeenCalledTimes(1);
     expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(2);
@@ -78,13 +81,28 @@ describe("CompletedFilePanel", () => {
     expect(screen.getAllByText("safe.bin")).toHaveLength(2);
     expect(screen.queryByText("finishing.bin")).toBeNull();
     expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(2);
-    expect(screen.getByText(/1 pending file is still finalizing and remains retained in memory, using capacity/)).toBeInTheDocument();
-    expect(screen.getByText(/3 files using capacity/)).toBeInTheDocument();
+    expect(screen.getByText((_content, element) => element?.textContent === "1 pending item is hidden until finalized and still counted against capacity.")).toBeInTheDocument();
+    expect(screen.getByText(/Files: 3 of 5 slots/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
     expect(owner.getSnapshot().items).toHaveLength(1);
     expect(owner.getSnapshot().items[0]).toMatchObject({ fileName: "finishing.bin", backendStatus: "Pending" });
     expect(owner.getSnapshot().retainedBytes).toBe(1);
     expect(screen.getByRole("heading", { name: "Received content" })).toBeInTheDocument();
+    owner.dispose();
+  });
+
+  it("summarizes combined text and link capacity without presenting estimates as measurements", () => {
+    const owner = new CompletedFileOwner();
+    retainText(owner, "text-one", "Text", "hello");
+    retainText(owner, "link-one", "Link", "https://example.test");
+    const pending = owner.reserveTextLink("session", "pending-text", "Text", 4, 4);
+    if (!pending) throw new Error("expected pending text reservation");
+    render(<CompletedFilePanel owner={owner} />);
+    expect(screen.getByText(/Text and links: 3 of 50 items · .* of 1 MiB retained or reserved · up to 30,000 bytes and 10,000 text units per item/)).toBeInTheDocument();
+    expect(screen.getByText(/Pending items also use capacity/)).toBeInTheDocument();
+    expect(screen.queryByText(/measured browser memory/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy text" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeInTheDocument();
     owner.dispose();
   });
 

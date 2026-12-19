@@ -50,13 +50,13 @@ describe("TransferPanel", () => {
     expect(requestTransfer).toHaveBeenCalledOnce();
   });
 
-  it("offers explicit text and link sharing with visible UTF-16 and UTF-8 counts", () => {
+  it("offers explicit text and link sharing with concise size guidance", () => {
     const selectTransferText = vi.fn(() => true); const requestTransfer = vi.fn(async () => true);
     renderPanel({ selectTransferText, requestTransfer });
     fireEvent.click(screen.getByRole("button", { name: "Text" }));
     const text = screen.getByLabelText("Text to share");
     fireEvent.change(text, { target: { value: "hello\n🌍" } });
-    expect(screen.getByText(/8 \/ 10,000 UTF-16 code units · 10 \/ 30,000 UTF-8 bytes/)).toBeInTheDocument();
+    expect(screen.getByText("Text size: 8 / 10,000 units · 10 / 30,000 bytes")).toBeInTheDocument();
     expect(requestTransfer).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Request transfer" }));
     expect(selectTransferText).toHaveBeenCalledWith("Text", "hello\n🌍"); expect(requestTransfer).toHaveBeenCalledOnce();
@@ -83,13 +83,46 @@ describe("TransferPanel", () => {
     expect(screen.getByText(/Respond within/)).toBeInTheDocument();
   });
 
-  it("shows only sanitized rate-limit guidance and request diagnostics", () => {
+  it("shows sanitized rate-limit guidance without technical request diagnostics", () => {
     const transferState = { ...createInitialTransferState(), error: "Too many transfer requests. Try again in about 2 seconds.",
       retryAfterMs: 1_250, diagnostic: { requestCategory: "progress", status: 429, code: "rate_limit_exceeded", retryAfterMs: 1_250 } };
     renderPanel({ transferState });
     expect(screen.getByRole("alert")).toHaveTextContent("Too many transfer requests. Try again in about 2 seconds.");
-    expect(screen.getByText(/Request progress; HTTP 429; code rate_limit_exceeded; Retry-After about 2 seconds/)).toBeInTheDocument();
+    expect(screen.queryByText(/Request progress|HTTP 429|rate_limit_exceeded|Retry-After/)).toBeNull();
     expect(screen.queryByText(/credential|pairing|ticket|raw response/i)).toBeNull();
+  });
+
+  it("keeps safe busy, stale, outage, network, ambiguous, authorization, and expiry messages distinct", () => {
+    const messages = [
+      "Another transfer is currently active.",
+      "Transfer information changed. Refreshing transfer status.",
+      "Transfer service is temporarily unavailable.",
+      "Transfer status could not be reached.",
+      "The transfer request timed out. Its outcome may need reconciliation.",
+      "Transfer authorization is no longer available.",
+      "This transfer request has expired.",
+    ];
+    for (const message of messages) {
+      const view = renderPanel({ transferState: { ...createInitialTransferState(), error: message,
+        diagnostic: { requestCategory: "transfer-mutation", status: 503, code: "internal_code", retryAfterMs: null } } });
+      expect(screen.getByRole("alert")).toHaveTextContent(message);
+      expect(screen.queryByText(/transfer-mutation|HTTP 503|internal_code/)).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it("keeps reported completion, rejection, cancellation, and failure outcomes distinct", () => {
+    const outcomes: Array<[TransferSnapshot["status"], string]> = [
+      ["Completed", "The transfer was reported complete."],
+      ["Rejected", "The request was declined."],
+      ["Cancelled", "The transfer was cancelled."],
+      ["Failed", "The transfer could not be completed."],
+    ];
+    for (const [status, message] of outcomes) {
+      const view = renderPanel({ transferState: activeTransferState("sender", 10, 10, "finalizing", status) });
+      expect(screen.getByRole("status")).toHaveTextContent(message);
+      view.unmount();
+    }
   });
 
   it("restores incoming consent after removing retained content and keeps outgoing admission independent", () => {
@@ -103,7 +136,7 @@ describe("TransferPanel", () => {
       terminalReason: null, receiverReportedSuccess: false, senderReportedSuccess: false } };
     const acceptTransfer = vi.fn(async () => true);
     const view = renderPanel({ completedFileOwner: owner, transferState: incoming, acceptTransfer });
-    expect(screen.getByText(/not enough received-file capacity/)).toBeInTheDocument();
+    expect(screen.getByText("This item exceeds the space currently available. Remove previously received items or ask the sender to try a smaller item. Removing items may not make every item fit.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept request" })).toBeDisabled();
     const first = owner.getSnapshot().items[0]; if (!first) throw new Error("expected retained file");
     act(() => { owner.remove(first.id); });
@@ -130,7 +163,7 @@ describe("TransferPanel", () => {
     expect(progress).toHaveAttribute("aria-valuenow", "70");
     expect(screen.getByText("70% · 7 bytes of 10 bytes")).toBeInTheDocument();
     expect(screen.getByText(/Locally sent: 7 bytes. Local send progress does not confirm delivery/)).toBeInTheDocument();
-    expect(screen.getByText(/Backend snapshot: receiver-reported 4 bytes/)).toBeInTheDocument();
+    expect(screen.getByText("The receiver has reported 4 bytes received.")).toBeInTheDocument();
     expect(screen.getByText(/Sending file…/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel transfer" }));
     expect(cancelTransfer).toHaveBeenCalledOnce();
@@ -163,7 +196,7 @@ describe("TransferPanel", () => {
     expect(screen.getByText(/Finalizing transfer…/)).toBeInTheDocument();
     expect(screen.getByText("The file is assembled. Waiting for successful transfer completion to be confirmed.")).toBeInTheDocument();
     expect(screen.queryByText(/Transfer completed/)).toBeNull();
-    expect(screen.getByText(/Backend snapshot: receiver-reported 4 bytes/)).toBeInTheDocument();
+    expect(screen.getByText("The receiver has reported 4 bytes received.")).toBeInTheDocument();
   });
 
   it("handles zero-byte completion and clamps malformed presentation values", () => {

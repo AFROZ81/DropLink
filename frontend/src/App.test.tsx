@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
 const realtimeMock = vi.hoisted(() => ({ start: vi.fn() }));
@@ -22,6 +22,7 @@ const created = { sessionId, participantId, credential: "A".repeat(43), pairingC
 let statusPayload: Record<string, unknown>;
 const statusResponse = () => new Response(JSON.stringify(statusPayload), { status: 200, headers: { "Content-Type": "application/json" } });
 
+beforeEach(() => { vi.stubGlobal("RTCPeerConnection", class TestPeerConnection {}); });
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe("App", () => {
@@ -40,6 +41,19 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Create session" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Join session" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Backend connectivity" })).toBeInTheDocument();
+  });
+
+  it("shows the capability limitation and blocks session API requests in an unsupported browser", () => {
+    vi.stubGlobal("RTCPeerConnection", undefined);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    render(<StrictMode><App /></StrictMode>);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/required by DropLink.*supports WebRTC/i);
+    expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
+    fireEvent.submit(screen.getByLabelText("Pairing code").closest("form")!);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("creates and reconciles a backend-shaped creator session without resetting health in StrictMode", async () => {
