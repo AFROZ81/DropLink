@@ -17,7 +17,7 @@ export function JoinerWaiting({ state }: { state: SessionState }) {
   }
 
   return (
-    <section aria-labelledby="joiner-waiting-title" className="mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+    <section aria-labelledby="joiner-waiting-title" className="dl-session-card mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
       <div className="flex items-start gap-3">
         <span aria-hidden="true" className="mt-1 inline-flex h-3 w-3 shrink-0 rounded-full bg-blue-700" />
         <div>

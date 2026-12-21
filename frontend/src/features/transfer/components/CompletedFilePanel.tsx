@@ -34,7 +34,7 @@ export function CompletedFilePanel({ owner }: { owner: CompletedFileOwner }) {
       setCopyResult({ id: item.id, success: true });
     } catch { setCopyResult({ id: item.id, success: false }); }
   };
-  return <section aria-labelledby="completed-file-heading" className="mx-auto mt-6 max-w-xl rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm sm:p-6">
+  return <section aria-labelledby="completed-file-heading" className="dl-transfer-card mx-auto mt-6 max-w-xl rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm sm:p-6">
     <h2 id="completed-file-heading" className="text-lg font-semibold text-slate-950">Received content</h2>
     <div className="mt-2 space-y-1 text-sm text-slate-700">
       <p>{visibleFiles.length} available item{visibleFiles.length === 1 ? "" : "s"}.</p>

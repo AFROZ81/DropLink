@@ -30,14 +30,16 @@ Do not add a database, permanent account or transfer records, Redis, microservic
 
 ## Required engineering workflow
 
-For each future engineering task:
+For routine, low-risk tasks, including frontend presentation, styling, branding, accessibility, documentation, and presentation tests, inspect the relevant implementation, clarify requirements as needed, and plan internally. When the developer explicitly authorizes the task, proceed directly with the approved scope, perform relevant authorized verification, and report actual changes, commands and results, decisions, and limitations. A separate Stage 1 report and Stage 2 approval are not required.
 
-1. Learn the relevant concepts, inspect the repository, and clarify requirements.
-2. **Stage 1 is read-only:** analyze the implementation and repository without creating, modifying, renaming, or deleting files.
-3. Present the design, affected files, dependencies, risks, acceptance criteria, and verification plan; wait for explicit developer approval.
-4. In Stage 2, implement only the approved scope. If more changes become necessary, explain why and obtain approval first.
-5. Perform relevant authorized verification; report actual commands and results, decisions, and limitations.
-6. Stop for developer review. Stage, commit, push, merge, or deploy only with separate explicit authorization.
+Use the mandatory two-stage workflow for architectural changes; backend business logic; authentication or authorization; security-sensitive functionality; session lifecycle or state management; SignalR or WebRTC protocols; transfer engine or data integrity; new dependencies; infrastructure or deployment configuration; and breaking API changes:
+
+1. Stage 1 is read-only: analyze the implementation and repository without creating, modifying, renaming, or deleting files.
+2. Present the design, affected files, dependencies, risks, acceptance criteria, and verification plan; wait for explicit developer approval.
+3. In Stage 2, implement only the approved scope. If more changes become necessary, explain why and obtain approval first.
+4. Perform relevant authorized verification and report actual commands and results, decisions, and limitations.
+
+For either workflow, do not expand a task or automatically start another phase. Stop for developer review. Stage, commit, push, merge, or deploy only with separate explicit authorization.
 
 Do not expand a task or automatically start another phase.
 

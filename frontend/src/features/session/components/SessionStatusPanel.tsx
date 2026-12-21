@@ -34,7 +34,7 @@ export function SessionStatusPanel({ state }: { state: SessionState }) {
   }
 
   return (
-    <section aria-labelledby="session-status-title" className="mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+    <section aria-labelledby="session-status-title" className="dl-session-card mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
       {session?.reconciliationRequired || session?.status === null ? <>
         <h2 id="session-status-title" tabIndex={-1} data-session-focus className="text-xl font-semibold text-slate-950">Checking session status</h2>
         <p role="status" className="mt-2 text-sm leading-6 text-slate-600">Session details are not confirmed yet. Refresh to reconcile with the server.</p>
@@ -45,7 +45,8 @@ export function SessionStatusPanel({ state }: { state: SessionState }) {
         <button type="button" onClick={reset} className="mt-5 min-h-11 rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">Return to start</button>
       </> : <>
         <h2 id="session-status-title" tabIndex={-1} data-session-focus className="text-xl font-semibold text-slate-950">{copy?.title ?? "Session status"}</h2>
-        <p role="status" className="mt-2 text-sm leading-6 text-slate-600">{copy?.detail ?? "The server is checking the current session state."}</p>
+        <div className="dl-connection-visual" aria-hidden="true"><svg viewBox="0 0 180 64"><rect x="8" y="12" width="42" height="40" rx="10"/><rect x="130" y="12" width="42" height="40" rx="10"/><path d="M58 32h64m-12-9 12 9-12 9"/><circle cx="90" cy="32" r="4"/></svg></div>
+        <p role="status" aria-live="polite" className="mt-2 text-sm leading-6 text-slate-600">{copy?.detail ?? "The server is checking the current session state."}</p>
         <p className="mt-3 text-sm text-slate-600">Session: {session?.status ?? "Status unavailable"}</p>
         <p className="mt-1 text-sm text-slate-600">Peer connection: {webRtcDescription(state.webRtc)}</p>
         <p className="mt-1 text-sm text-slate-600">Live updates: {signalRDescription(state.signalR)}</p>

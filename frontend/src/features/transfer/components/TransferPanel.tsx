@@ -40,7 +40,7 @@ export function TransferPanel() {
   };
   const terminal = transfer && ["Completed", "Rejected", "Cancelled", "Failed"].includes(transfer.status);
   return (
-    <section aria-labelledby="transfer-heading" className="mx-auto mt-6 max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+    <section aria-labelledby="transfer-heading" className="dl-transfer-card mx-auto mt-6 max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
       <h2 id="transfer-heading" className="text-xl font-semibold text-slate-950">Share content</h2>
       {cancellationPending && transfer && !terminalStatus(transfer.status) ? <p role="status" className="mt-3 text-sm text-slate-700">Cancelling transfer...</p> : null}
       {transferState?.reconciling ? <p role="status" className="mt-3 text-sm text-slate-600">Checking transfer status…</p> : null}

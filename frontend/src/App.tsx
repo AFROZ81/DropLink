@@ -10,6 +10,10 @@ import { SessionStatusPanel } from "./features/session/components/SessionStatusP
 import { ApplicationErrorBoundary } from "./ApplicationErrorBoundary";
 import { TransferPanel } from "./features/transfer/components/TransferPanel";
 import { CompletedFilePanel } from "./features/transfer/components/CompletedFilePanel";
+import { ThemeProvider } from "./features/theme/ThemeProvider";
+import { ThemeSelector } from "./features/theme/ThemeSelector";
+import { DropLinkBrand } from "./shared/branding/DropLinkBrand";
+import { NetworkHint } from "./shared/ui/NetworkHint";
 
 function SessionExperience() {
   const { state, completedFileOwner } = useSession();
@@ -50,22 +54,20 @@ function SessionExperience() {
 function App() {
   return (
     <ApplicationErrorBoundary>
+      <ThemeProvider>
       <SessionProvider>
-        <main className="min-h-screen px-4 py-8 sm:px-8 sm:py-12">
-          <div className="mx-auto w-full max-w-5xl">
-            <header className="mb-8 text-center sm:mb-10">
-              <p className="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700">Secure cross-device sharing</p>
-              <h1 className="mt-3 text-4xl font-bold tracking-tight text-slate-950 sm:text-5xl">DropLink</h1>
-              <p className="mt-2 text-lg font-medium text-slate-700 sm:text-xl">Connect. Share. Done.</p>
-            </header>
-            <SessionExperience />
-            <section aria-label="Service diagnostics" className="mx-auto mt-8 max-w-xl">
+        <div className="dl-shell">
+          <header className="dl-header"><DropLinkBrand /><ThemeSelector /></header>
+          <NetworkHint />
+          <main className="dl-main"><SessionExperience />
+            <section aria-label="Service diagnostics" className="dl-health">
               <BackendHealthStatus />
             </section>
-            <p className="mt-8 text-center text-xs text-slate-500">DropLink is under active development.</p>
-          </div>
-        </main>
+          </main>
+          <footer className="dl-footer">Connect. Share. Done.</footer>
+        </div>
       </SessionProvider>
+      </ThemeProvider>
     </ApplicationErrorBoundary>
   );
 }

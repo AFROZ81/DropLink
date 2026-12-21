@@ -39,7 +39,7 @@ export function PeerApproval({ expectedParticipantId, isCurrentRequest, signalR,
   if (!permitted) return null;
 
   return (
-    <section aria-labelledby="peer-approval-title" className="mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+    <section aria-labelledby="peer-approval-title" className="dl-session-card mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
       <p className="text-sm font-semibold uppercase tracking-wide text-blue-800">Pairing request</p>
       <h2 id="peer-approval-title" tabIndex={-1} data-session-focus className="mt-2 text-xl font-semibold text-slate-950">Someone entered your pairing code</h2>
       <p role="status" aria-live="polite" aria-atomic="true" className="mt-2 text-sm leading-6 text-slate-600">Approve this request only if you intend to connect another device. The participant has not been independently identified.</p>

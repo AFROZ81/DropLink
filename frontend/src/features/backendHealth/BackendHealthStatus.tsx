@@ -64,21 +64,14 @@ function BackendHealthStatus() {
   }
 
   return (
-    <section
-      aria-labelledby="backend-health-title"
-      className="mt-8 w-full rounded-2xl border border-slate-200 bg-white p-5 text-left sm:p-6"
-    >
-      <h2
-        id="backend-health-title"
-        className="text-lg font-semibold text-slate-950"
-      >
-        Backend connectivity
-      </h2>
+    <section aria-label="Service status" className="dl-service-status">
+      <span className={`dl-service-status__dot dl-service-status__dot--${state}`} aria-hidden="true" />
       <p
+        id="backend-health-title"
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="mt-2 text-sm leading-6 text-slate-700"
+        className="dl-service-status__text"
       >
         {statusText[state]}
       </p>
@@ -86,7 +79,7 @@ function BackendHealthStatus() {
         type="button"
         onClick={runCheck}
         disabled={state === "checking"}
-        className="mt-4 min-h-11 rounded-lg bg-blue-700 px-4 py-2 font-medium text-white hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-wait disabled:opacity-60"
+        className="dl-service-status__action"
       >
         {state === "checking"
           ? "Checking..."

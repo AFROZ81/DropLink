@@ -19,8 +19,8 @@ export class ApplicationErrorBoundary extends Component<ApplicationErrorBoundary
 
   render() {
     if (this.state.failed) {
-      return <main className="min-h-screen bg-slate-50 px-4 py-12 text-slate-950">
-        <section aria-labelledby="application-error-title" className="mx-auto max-w-xl rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+      return <main className="dl-error-page min-h-screen px-4 py-12">
+        <section aria-labelledby="application-error-title" className="dl-error-card mx-auto max-w-xl rounded-2xl p-8 text-center">
           <p className="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700">DropLink</p>
           <h1 id="application-error-title" className="mt-3 text-2xl font-bold">Something unexpected happened</h1>
           <p role="alert" className="mt-3 text-sm leading-6 text-slate-700">This interface cannot continue safely. Reload the page to start again.</p>

@@ -36,11 +36,13 @@ describe("App", () => {
       }),
     ).toBeInTheDocument();
 
-    expect(screen.getByText("Connect. Share. Done.")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Start sharing" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Connect. Share. Done." })).toBeInTheDocument();
+    expect(screen.getByText("Secure cross-device sharing")).toBeInTheDocument();
+    expect(screen.getByText("Share files, text and links between connected devices.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create session" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Join session" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Backend connectivity" })).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "How DropLink works" })).toBeInTheDocument();
+    expect(screen.getByText("Backend status has not been checked.")).toBeInTheDocument();
   });
 
   it("shows the capability limitation and blocks session API requests in an unsupported browser", () => {
