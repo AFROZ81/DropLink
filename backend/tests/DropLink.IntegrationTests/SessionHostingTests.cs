@@ -1,10 +1,14 @@
 using DropLink.Api.Sessions;
+using DropLink.Api.RealTime;
 using DropLink.Core.Sessions;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
+using System.Reflection;
 
 namespace DropLink.IntegrationTests;
 
@@ -92,6 +96,130 @@ public sealed class SessionHostingTests
         await manager.InvokedTwice.Task.WaitAsync(TestContext.Current.CancellationToken);
         await service.StopAsync(TestContext.Current.CancellationToken);
         Assert.Equal(2, manager.Count);
+    }
+
+    [Fact]
+    public async Task Continues_processing_expired_transfer_events_when_one_publication_fails()
+    {
+        var manager = new TransferCleanupFailureManager();
+        var registry = new ParticipantConnectionRegistry(4);
+        var hub = new NoOpHubContext();
+        var tickets = new NoOpTicketStore();
+        var options = SignalRConnectionOptions.FromConfiguration(new ConfigurationBuilder().Build(), 2);
+        var relay = new SessionSignalingRelay(hub, manager, registry, TimeProvider.System, options,
+            NullLogger<SessionSignalingRelay>.Instance);
+        var publisher = new SessionNotificationPublisher(hub, registry, tickets, manager, relay,
+            NullLogger<SessionNotificationPublisher>.Instance);
+        var service = new SessionCleanupService(manager, new(TimeSpan.FromHours(1)), TimeProvider.System,
+            tickets, publisher, relay, NullLogger<SessionCleanupService>.Instance);
+
+        await service.StartAsync(TestContext.Current.CancellationToken);
+        await manager.FirstPublicationAttempted.Task.WaitAsync(TestContext.Current.CancellationToken);
+        await service.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, manager.TransferEventDrainCount);
+        Assert.Equal(1, manager.FirstPublicationFailureCount);
+        Assert.Equal(2, manager.SecondEventParticipantLookups);
+        Assert.All(manager.DrainedEvents, item => Assert.Contains(item.Transfer.Status,
+            new[] { TransferStatus.Failed, TransferStatus.Rejected }));
+    }
+
+    private sealed class TransferCleanupFailureManager : ISessionManager
+    {
+        private readonly Guid _firstSessionId = Guid.NewGuid();
+        private readonly Guid _secondSessionId = Guid.NewGuid();
+        private int _firstFailurePending = 1;
+        private int _drainCount;
+        private int _firstFailureCount;
+        private int _secondLookupCount;
+        private readonly IReadOnlyList<TransferCleanupEvent> _events;
+
+        public TransferCleanupFailureManager()
+        {
+            var now = DateTimeOffset.UtcNow;
+            _events =
+            [
+                CreateEvent(_firstSessionId, TransferStatus.Failed, "transfer_inactivity", now),
+                CreateEvent(_secondSessionId, TransferStatus.Rejected, "consent_expired", now),
+            ];
+        }
+
+        public TaskCompletionSource FirstPublicationAttempted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int TransferEventDrainCount => Volatile.Read(ref _drainCount);
+        public int FirstPublicationFailureCount => Volatile.Read(ref _firstFailureCount);
+        public int SecondEventParticipantLookups => Volatile.Read(ref _secondLookupCount);
+        public IReadOnlyList<TransferCleanupEvent> DrainedEvents => _events;
+
+        public int CleanupExpiredSessions() => 0;
+        public IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents() => [];
+        public IReadOnlyList<TransferCleanupEvent> CleanupExpiredTransfersWithEvents() =>
+            Interlocked.Increment(ref _drainCount) == 1 ? _events : [];
+
+        public AuthenticatedParticipant? ResolveTicketParticipant(Guid sessionId, Guid participantId)
+        {
+            if (sessionId == _firstSessionId && Interlocked.Exchange(ref _firstFailurePending, 0) == 1)
+            {
+                Interlocked.Increment(ref _firstFailureCount);
+                FirstPublicationAttempted.TrySetResult();
+                throw new InvalidOperationException("synthetic publication preparation failure");
+            }
+            if (sessionId == _secondSessionId) Interlocked.Increment(ref _secondLookupCount);
+            return null;
+        }
+
+        public SessionOperationResult Create() => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Join(string? code) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Approve(Guid sessionId, Guid actorId, Guid pendingParticipantId, string? credential, bool approve) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Withdraw(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public AuthenticatedParticipant? Authenticate(Guid sessionId, string? credential) => null;
+        public SignalingParticipantContext? ResolveSignalingContext(Guid sessionId, Guid participantId) => null;
+        public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
+        public SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false) => SessionOperationResult.Fail(SessionError.InvalidState);
+
+        private static TransferCleanupEvent CreateEvent(Guid sessionId, TransferStatus status, string reason, DateTimeOffset now)
+        {
+            var transferId = Guid.NewGuid();
+            var senderId = Guid.NewGuid();
+            var receiverId = Guid.NewGuid();
+            var metadata = new TransferMetadata(TransferKind.File, 0, "expired.bin");
+            var transfer = new TransferSnapshot(sessionId, transferId, senderId, receiverId, metadata, status,
+                now, now, now, now, null, null, null, 0, 2, 2, reason, false, false);
+            return new(sessionId, transferId, transfer, reason);
+        }
+    }
+
+    private sealed class NoOpTicketStore : IConnectionTicketStore
+    {
+        public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant) => new(ConnectionTicketIssueError.Unauthorized);
+        public AuthenticatedParticipant? Consume(Guid sessionId, string? ticket) => null;
+        public int RevokeParticipant(Guid sessionId, Guid participantId) => 0;
+        public int RevokeSession(Guid sessionId) => 0;
+        public int CleanupExpired() => 0;
+    }
+
+    private sealed class NoOpHubContext : IHubContext<SessionHub>
+    {
+        public IHubClients Clients { get; } = DispatchProxy.Create<IHubClients, NoOpHubClientsProxy>();
+        public IGroupManager Groups { get; } = new TestGroupManager();
+    }
+
+    public class NoOpHubClientsProxy : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            DispatchProxy.Create<ISingleClientProxy, NoOpClientProxy>();
+    }
+
+    public class NoOpClientProxy : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => Task.CompletedTask;
+    }
+
+    private sealed class TestGroupManager : IGroupManager
+    {
+        public Task AddToGroupAsync(string connectionId, string groupName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task RemoveFromGroupAsync(string connectionId, string groupName, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
     private sealed class CleanupSpy : ISessionManager

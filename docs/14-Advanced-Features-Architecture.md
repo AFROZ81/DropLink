@@ -113,13 +113,13 @@ Deferred. Shared names would require a defined lifecycle and backend DTO/session
 
 ## L.5 integration and verification
 
-Integrate only after individual feature reviews. Preserve session authorization, creator approval, receiver consent, single-transfer backend admission, transfer IDs and sequence semantics, PWA cache boundaries, accessibility and reduced motion. Validate QR parsing and cleanup, explicit Join, expiry, drop rejection cases, queue lifecycle and all existing regression/security behavior. Physical-device QR scanning and multi-file tests require a reachable test origin and separate browser acceptance.
+L.5 integration is complete. The accepted local implementation combines L.1 QR pairing, L.2 native file selection/drop, L.3 sequential queue execution and duplicate feedback while preserving authorization, creator approval, receiver consent, single-transfer admission, transfer identity, PWA cache boundaries and reduced-motion behavior. The developer reported completion of the remaining L.3.4, L.3.5.3 and L.3.5.3.2 browser acceptance. This is local developer-confirmed evidence, not independent agent testing or production acceptance. Physical-device QR scanning and cross-network connectivity remain pending.
 
 ## L.1 verification record
 
 Implemented with the approved qrcode.react@4.2.0 dependency. Automated frontend verification passed typecheck, lint, 465 tests across 44 files, production build and `npm audit --audit-level=low` (zero vulnerabilities, as reported at the time). JavaScript output is 522.00 kB minified / 142.92 kB gzip versus the Phase 10 baseline 503.63 kB / 136.04 kB: +18.37 kB minified and +6.88 kB gzip. Vite's existing 500 kB chunk warning remains; no threshold or chunking changes were made.
 
-Manual acceptance remains: scan using a native camera only from an appropriately reachable HTTPS origin; verify explicit Join, leading-zero preservation, malformed-fragment cleanup and unrelated-fragment preservation, QR expiry, themes, loopback guidance and existing backend rejection/approval behavior. Local browser automation does not establish physical-device scanning. L.2 and L.3.1–L.3.3 are implemented; L.3.5.2 duplicate filtering is implemented with browser regression acceptance pending.
+Developer-reported local acceptance covered explicit Join, leading-zero preservation, malformed-fragment cleanup and unrelated-fragment preservation, QR expiry, themes, loopback guidance, existing backend rejection/approval behavior, file drop and duplicate-feedback behavior. Physical-device scanning still requires a reachable origin and remains pending. Local browser acceptance does not establish physical-device scanning.
 
 ## L.5.1 final integration and verification record
 

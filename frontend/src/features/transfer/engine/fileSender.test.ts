@@ -65,6 +65,23 @@ describe("FileSender", () => {
     expect(reads).toEqual([128, 122]); expect(test.frames.map((part) => part.length)).toEqual([128, 122]);
     expect(test.controls.at(-1)).toMatchObject({ type: "end", chunkCount: 2, totalBytes: 250 });
   });
+  it("does not send later chunks or end when Blob reading fails", async () => {
+    const test = setup(Array.from({ length: 250 }, (_, index) => index % 256));
+    const options: FileSenderOptions = { ...test.options, getLimit: () => ({ kind: "finite", bytes: 184 }) };
+    const slice = test.file.slice.bind(test.file);
+    let reads = 0;
+    vi.spyOn(test.file, "slice").mockImplementation((start?: number, end?: number) => {
+      reads += 1;
+      if (reads === 2) return { arrayBuffer: () => Promise.reject(new Error("synthetic read failure")) } as Blob;
+      return slice(start, end);
+    });
+    const result = await new FileSender(options).send();
+    expect(result).toMatchObject({ sent: false, failure: "file_read_failed" });
+    expect(reads).toBe(2);
+    expect(test.frames).toHaveLength(1);
+    expect(test.frames[0]).toHaveLength(128);
+    expect(test.controls.map((message) => message.type)).toEqual(["start"]);
+  });
   it("does not send a slice that resolves after cancellation", async () => {
     const test = setup([1]); let resolve!: (value: ArrayBuffer) => void;
     vi.spyOn(test.file, "slice").mockReturnValue({ arrayBuffer: () => new Promise<ArrayBuffer>((r) => { resolve = r; }) } as Blob);

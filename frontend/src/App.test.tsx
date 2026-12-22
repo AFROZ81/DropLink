@@ -26,6 +26,30 @@ beforeEach(() => { vi.stubGlobal("RTCPeerConnection", class TestPeerConnection {
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe("App", () => {
+  it("loads the real application import path and renders unsupported guidance when TextEncoder is absent", async () => {
+    const nativeTextEncoder = globalThis.TextEncoder;
+    vi.stubGlobal("TextEncoder", undefined);
+    vi.resetModules();
+    try {
+      const { default: AppWithoutTextEncoder } = await import("./App");
+      const signaling = await import("./features/session/realtime/sessionRealtimeContracts");
+      const binaryCodec = await import("./features/transfer/protocol/binaryFrameCodec");
+      render(<StrictMode><AppWithoutTextEncoder /></StrictMode>);
+      expect(screen.getByRole("alert")).toHaveTextContent(/UTF-8 text encoding/);
+      expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
+      expect(signaling.parseSessionSignalingEvent("OfferReceived", {
+        sessionId, negotiationId: "44444444-4444-4444-8444-444444444444", senderParticipantId: "55555555-5555-4555-8555-555555555555", sdp: "v=0\r\n",
+      }, sessionId)).toBeNull();
+      expect(binaryCodec.encodeBinaryChunkFrame({ sessionId, transferId: "66666666-6666-4666-8666-666666666666", sequence: 0, offset: 0n,
+        payload: new Uint8Array([1]) })).toBeNull();
+      expect(binaryCodec.decodeBinaryChunkFrame(new ArrayBuffer(56))).toEqual({ valid: false, failure: "invalid_frame" });
+    } finally {
+      vi.stubGlobal("TextEncoder", nativeTextEncoder);
+      vi.resetModules();
+    }
+  });
+
   it("renders the DropLink heading and tagline", () => {
     window.history.replaceState({ retained: true }, "", "/?source=test#join=001234");
     render(<StrictMode><App /></StrictMode>);
@@ -57,7 +81,7 @@ describe("App", () => {
     vi.stubGlobal("fetch", fetch);
     render(<StrictMode><App /></StrictMode>);
 
-    expect(screen.getByRole("alert")).toHaveTextContent(/required by DropLink.*supports WebRTC/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/DropLink needs .*WebRTC/);
     expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
     fireEvent.submit(screen.getByLabelText("Pairing code").closest("form")!);

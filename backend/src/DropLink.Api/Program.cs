@@ -1,8 +1,10 @@
 using DropLink.Api.Sessions;
 using DropLink.Api.RealTime;
 using DropLink.Core.Sessions;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Text.Json;
 using System.Threading.RateLimiting;
@@ -57,20 +59,36 @@ var app = builder.Build();
 
 if (!app.Environment.IsDevelopment())
 {
-    app.UseExceptionHandler(errorApp => errorApp.Run(async context =>
+    const int sanitizedUnhandledRequestEventId = 9101;
+    const string sanitizedUnhandledRequestEventName = "SanitizedUnhandledRequest";
+    var exceptionLogger = app.Services.GetRequiredService<ILoggerFactory>()
+        .CreateLogger("DropLink.Api.ProductionExceptionDiagnostics");
+
+    app.UseExceptionHandler(new ExceptionHandlerOptions
     {
-        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-        context.Response.ContentType = "application/problem+json";
-        var problem = new Microsoft.AspNetCore.Mvc.ProblemDetails
+        ExceptionHandler = async context =>
         {
-            Status = StatusCodes.Status500InternalServerError,
-            Title = "An unexpected error occurred.",
-            Detail = "The request could not be completed.",
-            Type = "about:blank"
-        };
-        problem.Extensions["code"] = "internal_error";
-        await JsonSerializer.SerializeAsync(context.Response.Body, problem, new JsonSerializerOptions(JsonSerializerDefaults.Web), context.RequestAborted);
-    }));
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            context.Response.ContentType = "application/problem+json";
+            var problem = new Microsoft.AspNetCore.Mvc.ProblemDetails
+            {
+                Status = StatusCodes.Status500InternalServerError,
+                Title = "An unexpected error occurred.",
+                Detail = "The request could not be completed.",
+                Type = "about:blank"
+            };
+            problem.Extensions["code"] = "internal_error";
+            await JsonSerializer.SerializeAsync(context.Response.Body, problem, new JsonSerializerOptions(JsonSerializerDefaults.Web), context.RequestAborted);
+        },
+        SuppressDiagnosticsCallback = context =>
+        {
+            exceptionLogger.LogError(new EventId(sanitizedUnhandledRequestEventId, sanitizedUnhandledRequestEventName),
+                "Unexpected request failure. ExceptionType={ExceptionType}; RequestId={RequestId}.",
+                context.Exception.GetType().FullName ?? context.Exception.GetType().Name,
+                context.HttpContext.TraceIdentifier);
+            return true;
+        }
+    });
     app.UseHsts();
 }
 

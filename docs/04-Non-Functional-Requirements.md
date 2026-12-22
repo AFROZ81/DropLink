@@ -31,11 +31,11 @@ Priorities retain the PRD's Must/Should/Could/Won't framing. NFR-001, NFR-002, N
 ### NFR-003 — Session creation response time
 - **Baseline requirement:** PRD proposes a session creation target of 2 seconds under test conditions to be defined.
 - **Rationale:** Keep session startup responsive while separating server cost from user-perceived latency.
-- **Priority/status:** Proposed Must target; not measured.
+- **Priority/status:** Proposed Must target; not formally validated. M.5.2 reported isolated session-manager measurements, but those do not measure the HTTP request path or establish this NFR.
 - **Targets:** Preserve the existing user-facing end-to-end target of ≤2 seconds under agreed conditions. Proposed separate target: P95 server-side session creation processing ≤500 ms. These are distinct metrics; the server target does not guarantee the end-to-end target.
 - **Conditions:** Test hardware, network, concurrency, warm/cold process state, browser, region, percentile sample size, and whether first-use connection setup is included are TBD. Report distributions, not a single favorable sample.
 - **Acceptance criteria:** A future benchmark specification defines conditions and instrumentation before results are judged; both metrics are reported independently.
-- **Verification:** Future TC-NFR-003-01 (benchmark plan); TC-NFR-003-02 (repeatable load/latency measurement). No benchmark has been run.
+- **Verification:** TC-NFR-003-01 and TC-NFR-003-02 remain pending acceptance of a repeatable application-level benchmark. Historical isolated manager measurements and their limitations are summarized in [Security and Testing](15-Security-and-Testing.md); production HTTP latency remains unmeasured.
 - **Traceability:** FR-002; BR-002–BR-005, BR-011–BR-012; UC-001; PRD AC-001.
 
 ### NFR-004 — Browser capability and compatibility
@@ -134,7 +134,7 @@ These refinements do not change existing NFR identifiers.
 
 ## 4. Benchmark and verification conditions
 
-The PRD's two-second session creation target and proposed P95 500 ms server-side processing target require a benchmark protocol before acceptance. Define test hardware, runtime/build configuration, network latency, browser, geographic placement, concurrency, warm/cold startup, measured boundaries, percentile method and sample size. End-to-end response time includes network and browser effects; server processing time measures only the server-side operation. Report real-device coverage separately from emulated coverage. No measurements have been performed.
+The PRD's two-second session creation target and proposed P95 500 ms server-side processing target require a benchmark protocol before acceptance. M.5.2 reported historical isolated session-manager and bounded-concurrency measurements using a temporary harness; these are summarized in [Security and Testing](15-Security-and-Testing.md), were not independently repeated during M.8.2, and do not establish production HTTP latency or either NFR target. Define test hardware, runtime/build configuration, network latency, browser, geographic placement, concurrency, warm/cold startup, measured boundaries, percentile method and sample size before judging the targets. End-to-end response time includes network and browser effects; server processing time measures only the server-side operation. Report real-device coverage separately from emulated coverage.
 
 Future `TC-NFR-*` IDs are planning placeholders only. They do not indicate implemented tests or passing results. Security release gates and threat verification are specified in [06-Security-and-Threat-Model.md](06-Security-and-Threat-Model.md).
 

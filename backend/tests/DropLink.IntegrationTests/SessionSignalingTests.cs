@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -401,14 +402,108 @@ public sealed class SessionSignalingTests
         Assert.Equal(0, setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().ActiveNegotiationCount);
     }
 
+    [Fact]
+    public async Task Oversized_signalr_transport_message_does_not_reach_hub_or_change_session_state()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        var relay = setup.Factory.Services.GetRequiredService<SessionSignalingRelay>();
+        var acceptedNegotiationId = Guid.NewGuid();
+
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, acceptedNegotiationId, ValidSdp)));
+        await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
+        Assert.Equal(1, relay.ActiveNegotiationCount);
+
+        var oversizedNegotiationId = Guid.NewGuid();
+        await setup.CreatorSocket.SendInvocationAsync("SendOffer", new
+        {
+            sessionId = setup.Creator.SessionId,
+            negotiationId = oversizedNegotiationId,
+            sdp = ValidSdp,
+            padding = new string('x', 33 * 1024)
+        });
+
+        await setup.CreatorSocket.AssertTerminatedAsync();
+        Assert.Equal(1, relay.ActiveNegotiationCount);
+        var status = setup.Factory.Services.GetRequiredService<ISessionManager>().ReadStatus(
+            setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential);
+        Assert.True(status.Succeeded);
+        Assert.Equal(SessionStatus.Connecting, status.Session!.Status);
+    }
+
+    [Fact]
+    public async Task Application_logs_omit_synthetic_credentials_codes_tickets_names_and_signaling_markers()
+    {
+        const string invalidCredential = "synthetic-authorization-credential-marker";
+        const string privateFileName = "synthetic-private-file-marker.txt";
+        const string sdpMarker = "synthetic-private-sdp-marker";
+        const string iceMarker = "synthetic-private-ice-marker";
+        using var capture = new CapturingLoggerProvider();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(loggerProvider: capture));
+        using var loggerScope = setup.Factory.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("M1.2.CaptureProbe").BeginScope("safe-positive-control-scope");
+        setup.Factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("M1.2.CaptureProbe")
+            .LogInformation("safe-positive-control-event {Marker}", "safe-positive-control-marker");
+
+        using (var badCredential = Authenticated(HttpMethod.Get, $"/api/sessions/{setup.Creator.SessionId:D}", invalidCredential))
+        using (var denied = await setup.Client.SendAsync(badCredential, TestContext.Current.CancellationToken))
+            Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+
+        using (var malformed = await setup.Client.PostAsync("/api/sessions/join",
+            new StringContent("{synthetic-malformed-request-marker", Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken))
+            Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+
+        using var statusResponse = await setup.Client.SendAsync(
+            Authenticated(HttpMethod.Get, $"/api/sessions/{setup.Creator.SessionId:D}", setup.Creator.Credential), TestContext.Current.CancellationToken);
+        using var statusJson = JsonDocument.Parse(await statusResponse.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var status = statusJson.RootElement;
+        var ticketRequest = Authenticated(HttpMethod.Post, $"/api/sessions/{setup.Creator.SessionId:D}/connection-ticket", setup.Creator.Credential);
+        using var ticketResponse = await setup.Client.SendAsync(ticketRequest, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, ticketResponse.StatusCode);
+        using var ticketJson = JsonDocument.Parse(await ticketResponse.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var ticket = ticketJson.RootElement.GetProperty("ticket").GetString()!;
+
+        var untrustedClient = setup.Factory.Server.CreateWebSocketClient();
+        untrustedClient.ConfigureRequest = request => request.Headers["Origin"] = "https://untrusted.example";
+        var rejectedConnection = await Assert.ThrowsAsync<InvalidOperationException>(() => untrustedClient.ConnectAsync(
+            new Uri($"ws://localhost/hubs/session?sessionId={setup.Creator.SessionId:D}&access_token={Uri.EscapeDataString(ticket)}"),
+            TestContext.Current.CancellationToken));
+        Assert.Contains("status code: 403", rejectedConnection.Message, StringComparison.OrdinalIgnoreCase);
+
+        using (var rejectedMetadata = await setup.Client.PostAsJsonAsync($"/api/sessions/{setup.Creator.SessionId:D}/transfers",
+            new { operationId = Guid.NewGuid(), admissionSequence = 1, expectedSessionRevision = status.GetProperty("revision").GetInt64(),
+                kind = "File", declaredBytes = 1, fileName = privateFileName }, TestContext.Current.CancellationToken))
+            Assert.Equal(HttpStatusCode.Unauthorized, rejectedMetadata.StatusCode);
+
+        var negotiationId = Guid.NewGuid();
+        var sdp = ValidSdp.Replace("s=-", $"s={sdpMarker}", StringComparison.Ordinal);
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, sdp)));
+        var receivedOffer = await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
+        Assert.Contains(sdpMarker, receivedOffer.GetProperty("sdp").GetString(), StringComparison.Ordinal);
+        var candidate = $"candidate:1 1 UDP 2122260223 synthetic-address-{iceMarker} 5000 typ host";
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, negotiationId, candidate, "0", 0)));
+        var receivedCandidate = await setup.JoinerSocket.WaitForEventAsync("IceCandidateReceived");
+        Assert.Contains(iceMarker, receivedCandidate.GetProperty("candidate").GetString(), StringComparison.Ordinal);
+
+        var captured = capture.Captured;
+        Assert.Contains("safe-positive-control-event", captured, StringComparison.Ordinal);
+        Assert.Contains("safe-positive-control-scope", captured, StringComparison.Ordinal);
+        foreach (var marker in new[] { invalidCredential, setup.Creator.Credential, setup.Creator.PairingCode, ticket, privateFileName, sdpMarker, iceMarker })
+            Assert.False(captured.Contains(marker, StringComparison.Ordinal), "A synthetic sensitive marker was captured in application logs.");
+    }
+
     private static WebApplicationFactory<Program> CreateFactory(
         bool failOfferDelivery = false,
         TestClock? clock = null,
         SessionOptions? sessionOptions = null,
         bool pauseConnectionRegistration = false,
-        ControlledDelivery? controlledDelivery = null) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        ControlledDelivery? controlledDelivery = null,
+        ILoggerProvider? loggerProvider = null) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
     {
-        builder.ConfigureLogging(logging => logging.ClearProviders());
+        builder.ConfigureLogging(logging =>
+        {
+            logging.ClearProviders();
+            if (loggerProvider is not null) logging.AddProvider(loggerProvider);
+        });
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<SignalRConnectionOptions>();
@@ -858,6 +953,35 @@ public sealed class SessionSignalingTests
             public bool Change(TimeSpan dueTime, TimeSpan period) => true;
             public void Dispose() { }
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    public sealed class CapturingLoggerProvider : ILoggerProvider, ISupportExternalScope
+    {
+        private readonly ConcurrentQueue<string> _entries = new();
+        private IExternalScopeProvider _scopes = new LoggerExternalScopeProvider();
+        public string Captured => string.Join(Environment.NewLine, _entries);
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(this, categoryName);
+        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+        public void Dispose() { }
+
+        private void Capture<TState>(string category, LogLevel level, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var parts = new List<string> { category, level.ToString(), eventId.Name ?? string.Empty, formatter(state, exception) };
+            if (state is IEnumerable<KeyValuePair<string, object?>> properties)
+                parts.AddRange(properties.Select(property => $"{property.Key}={property.Value}"));
+            _scopes.ForEachScope((scope, values) => values.Add($"scope={scope}"), parts);
+            if (exception is not null) parts.Add(exception.ToString());
+            _entries.Enqueue(string.Join(" | ", parts));
+        }
+
+        private sealed class CapturingLogger(CapturingLoggerProvider owner, string categoryName) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => owner._scopes.Push(state);
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => owner.Capture(categoryName, logLevel, eventId, state, exception, formatter);
         }
     }
 }

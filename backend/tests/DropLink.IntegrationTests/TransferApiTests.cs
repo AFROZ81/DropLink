@@ -183,6 +183,64 @@ public sealed class TransferApiTests
     }
 
     [Fact]
+    public async Task Creator_and_joiner_roles_are_enforced_for_both_transfer_directions_over_http()
+    {
+        using var factory = Create(); using var client = factory.CreateClient(ClientOptions);
+        var pair = await ConnectedPair(client);
+        using var admitted = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), admissionSequence = 1, expectedSessionRevision = pair.SessionRevision,
+                kind = "Text", declaredBytes = 3, utf16CodeUnits = 3, utf8PayloadBytes = 3 });
+        Assert.Equal(HttpStatusCode.Created, admitted.StatusCode);
+        using var admittedJson = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var transferId = admittedJson.RootElement.GetProperty("transfer").GetProperty("transferId").GetGuid();
+
+        using var senderDecision = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+        Assert.Equal(HttpStatusCode.Forbidden, senderDecision.StatusCode);
+        using var wrongSession = await SendJson(client, HttpMethod.Post, $"/api/sessions/{Guid.NewGuid()}/transfers/{transferId}/decision", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+        Assert.Equal(HttpStatusCode.Unauthorized, wrongSession.StatusCode);
+
+        using var receiverDecision = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+        Assert.Equal(HttpStatusCode.OK, receiverDecision.StatusCode);
+        using var receiverStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2 });
+        Assert.Equal(HttpStatusCode.Forbidden, receiverStart.StatusCode);
+
+        using var senderStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2 });
+        Assert.Equal(HttpStatusCode.OK, senderStart.StatusCode);
+        using var senderProgress = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/progress", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3 });
+        Assert.Equal(HttpStatusCode.Forbidden, senderProgress.StatusCode);
+
+        using var receiverProgress = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/progress", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3 });
+        Assert.Equal(HttpStatusCode.OK, receiverProgress.StatusCode);
+        using var verifying = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/verifying", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 3, expectedRevision = 3, receivedBytes = 3 });
+        Assert.Equal(HttpStatusCode.OK, verifying.StatusCode);
+        using var receiverOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 4, expectedRevision = 4, outcome = "Succeeded", acknowledgementConfirmed = true });
+        Assert.Equal(HttpStatusCode.OK, receiverOutcome.StatusCode);
+        using var verifyingSnapshot = await Send(client, HttpMethod.Get, $"/api/sessions/{pair.SessionId}/transfers/{transferId}", pair.JoinerCredential);
+        using var verifyingJson = JsonDocument.Parse(await verifyingSnapshot.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("Verifying", verifyingJson.RootElement.GetProperty("transfer").GetProperty("status").GetString());
+        Assert.True(verifyingJson.RootElement.GetProperty("transfer").GetProperty("receiverReportedSuccess").GetBoolean());
+        Assert.False(verifyingJson.RootElement.GetProperty("transfer").GetProperty("senderReportedSuccess").GetBoolean());
+
+        using var senderOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 5, outcome = "Succeeded", acknowledgementConfirmed = true });
+        Assert.Equal(HttpStatusCode.OK, senderOutcome.StatusCode);
+        using var final = await Send(client, HttpMethod.Get, $"/api/sessions/{pair.SessionId}/transfers/{transferId}", pair.CreatorCredential);
+        using var finalJson = JsonDocument.Parse(await final.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("Completed", finalJson.RootElement.GetProperty("transfer").GetProperty("status").GetString());
+        Assert.True(finalJson.RootElement.GetProperty("transfer").GetProperty("receiverReportedSuccess").GetBoolean());
+        Assert.True(finalJson.RootElement.GetProperty("transfer").GetProperty("senderReportedSuccess").GetBoolean());
+    }
+
+    [Fact]
     public async Task Progress_pre_limit_rejects_before_exhausting_shared_per_ip_capacity()
     {
         using var factory = Create(("RequestsPerIpPerMinute", "2")); using var client = factory.CreateClient(ClientOptions);

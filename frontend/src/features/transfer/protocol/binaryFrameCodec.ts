@@ -11,14 +11,16 @@ export interface BinaryChunkFrame {
 }
 export type BinaryFrameResult = { valid: true; frame: BinaryChunkFrame } | { valid: false; failure: "invalid_frame" | "identity_mismatch" | "unsafe_offset" };
 
-const magic = new TextEncoder().encode(TRANSFER_BINARY_MAGIC);
+let magic: Uint8Array | null | undefined;
 const maxOffset = BigInt(Number.MAX_SAFE_INTEGER);
 
 export function encodeBinaryChunkFrame(frame: BinaryChunkFrame): Uint8Array | null {
   if (!isCanonicalUuid(frame.sessionId) || !isCanonicalUuid(frame.transferId) || !Number.isInteger(frame.sequence) || frame.sequence < 0 || frame.sequence > 0xffff_ffff ||
       typeof frame.offset !== "bigint" || frame.offset < 0n || frame.offset > maxOffset || !(frame.payload instanceof Uint8Array) || frame.payload.byteLength < 1 || frame.payload.byteLength > TRANSFER_MAX_CHUNK_PAYLOAD_BYTES) return null;
+  const magicBytes = getMagicBytes();
+  if (!magicBytes) return null;
   const bytes = new Uint8Array(TRANSFER_BINARY_HEADER_BYTES + frame.payload.byteLength);
-  bytes.set(magic, 0);
+  bytes.set(magicBytes, 0);
   const view = new DataView(bytes.buffer);
   view.setUint8(4, TRANSFER_PROTOCOL_VERSION);
   view.setUint8(5, TRANSFER_BINARY_CHUNK_TYPE);
@@ -34,8 +36,10 @@ export function encodeBinaryChunkFrame(frame: BinaryChunkFrame): Uint8Array | nu
 export function decodeBinaryChunkFrame(bytes: ArrayBufferLike, expected?: { readonly sessionId: string; readonly transferId?: string }): BinaryFrameResult {
   if (bytes.byteLength < TRANSFER_BINARY_HEADER_BYTES || bytes.byteLength > TRANSFER_BINARY_HEADER_BYTES + TRANSFER_MAX_CHUNK_PAYLOAD_BYTES) return { valid: false, failure: "invalid_frame" };
   try {
+    const magicBytes = getMagicBytes();
+    if (!magicBytes) return { valid: false, failure: "invalid_frame" };
     const data = new Uint8Array(bytes);
-    if (!magic.every((value, index) => data[index] === value)) return { valid: false, failure: "invalid_frame" };
+    if (!magicBytes.every((value, index) => data[index] === value)) return { valid: false, failure: "invalid_frame" };
     const view = new DataView(bytes);
     if (view.getUint8(4) !== TRANSFER_PROTOCOL_VERSION || view.getUint8(5) !== TRANSFER_BINARY_CHUNK_TYPE || view.getUint16(6, false) !== 0) return { valid: false, failure: "invalid_frame" };
     const payloadLength = view.getUint32(52, false);
@@ -50,6 +54,17 @@ export function decodeBinaryChunkFrame(bytes: ArrayBufferLike, expected?: { read
     if (expected && (frame.sessionId.toLowerCase() !== expected.sessionId.toLowerCase() || (expected.transferId !== undefined && frame.transferId.toLowerCase() !== expected.transferId.toLowerCase()))) return { valid: false, failure: "identity_mismatch" };
     return { valid: true, frame };
   } catch { return { valid: false, failure: "invalid_frame" }; }
+}
+
+function getMagicBytes(): Uint8Array | null {
+  if (magic !== undefined) return magic;
+  try {
+    const Encoder = globalThis.TextEncoder;
+    magic = typeof Encoder === "function" ? new Encoder().encode(TRANSFER_BINARY_MAGIC) : null;
+  } catch {
+    magic = null;
+  }
+  return magic;
 }
 
 function writeUuid(target: Uint8Array, offset: number, value: string): boolean {

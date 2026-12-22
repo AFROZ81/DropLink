@@ -4,7 +4,7 @@ Version: 0.1 | Status: Draft | Release: MVP 1.0
 
 ## 1. Purpose, scope and status
 
-This is a planning threat model for DropLink MVP, not evidence of implementation or security testing. The PRD is the product baseline; approved FR/BR/UC documents refine its behavior. Proposed mitigations remain planned until implemented and verified. No threat score is a measured probability.
+This document records the original planning threat model for DropLink MVP. Its threat descriptions, trust boundaries, requirements and residual risk estimates remain authoritative; the original `Planned` mitigation and future verification labels below are historical planning status, not the current implementation record. Current source evidence, automated/manual verification status and open production gates are maintained in [Security and Testing](15-Security-and-Testing.md). The PRD is the product baseline; approved FR/BR/UC documents refine its behavior. No threat score is a measured probability.
 
 ## 2. Security objectives and system overview
 
@@ -143,7 +143,7 @@ Risk score = likelihood × impact. Both scales run from 1 (lowest) to 5 (highest
 
 ## 13. STRIDE threat register
 
-Verification IDs below are future placeholders. Residual scores assume proposed mitigations work as intended; reassess after design and testing. `Planned` means not implemented or verified.
+At document creation, verification IDs were future placeholders and mitigation status was `Planned`. Preserve those historical estimates and assumptions; consult [Security and Testing](15-Security-and-Testing.md) for current evidence and do not infer that every threat is fully verified. Residual scores are estimates, not measured probabilities.
 
 | ID | STRIDE | Asset / entry / scenario and preconditions | Impact | L×I inherent | Planned mitigations | Related requirements | Future verification | Residual estimate/status |
 |---|---|---|---|---:|---|---|---|---|
@@ -298,7 +298,7 @@ flowchart LR
 
 ## 15. Security release gates and verification plan
 
-The following are proposed release-blocking checks; no testing has been performed. Placeholder IDs are not evidence of tests or results.
+The following are the original proposed release-blocking checks. Their identifiers and required evidence are unchanged. Current local, pending and production status is recorded in [Security and Testing](15-Security-and-Testing.md); this planning table by itself is not evidence of completion.
 
 | Gate | Required future evidence | Placeholder |
 |---|---|---|

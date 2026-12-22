@@ -62,11 +62,33 @@ public sealed class SessionCreationAndJoiningTests
     }
 
     [Fact]
-    public async Task Concurrent_join_attempts_admit_exactly_one()
+    public async Task Concurrent_join_attempts_reserve_exactly_one_pending_participant()
     {
-        var manager = Manager(new("123456")); manager.Create();
-        var results = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(() => manager.Join("123456"))));
-        Assert.Single(results, r => r.Succeeded);
+        var manager = Manager(new("123456"));
+        var creator = manager.Create();
+        using var start = new ManualResetEventSlim();
+        using var ready = new CountdownEvent(2);
+        var attempts = Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+        {
+            ready.Signal();
+            start.Wait(TestContext.Current.CancellationToken);
+            return manager.Join("123456");
+        }, TestContext.Current.CancellationToken)).ToArray();
+
+        Assert.True(ready.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        start.Set();
+        var results = await Task.WhenAll(attempts);
+
+        var winner = Assert.Single(results, result => result.Succeeded);
+        var unavailable = Assert.Single(results, result => !result.Succeeded);
+        Assert.Equal(SessionError.Conflict, unavailable.Error);
+        Assert.Null(unavailable.IssuedCredential);
+        Assert.NotEqual(creator.IssuedCredential!.ParticipantId, winner.IssuedCredential!.ParticipantId);
+        var final = manager.ReadStatus(creator.Session!.SessionId, creator.IssuedCredential.ParticipantId, creator.IssuedCredential.Credential);
+        Assert.True(final.Succeeded);
+        Assert.Equal(SessionStatus.AwaitingApproval, final.Session!.Status);
+        Assert.Equal(winner.IssuedCredential.ParticipantId, final.Session.Joiner!.ParticipantId);
+        Assert.Equal(ParticipantPermission.Pending, final.Session.Joiner.Permission);
     }
 
     [Fact]
@@ -140,6 +162,23 @@ public sealed class SessionCreationAndJoiningTests
         Assert.True(manager.Withdraw(join.Session.SessionId, join.IssuedCredential.ParticipantId, join.IssuedCredential.Credential).Succeeded);
         Assert.Equal(SessionError.Unauthorized, manager.Validate(join.Session.SessionId, join.IssuedCredential.ParticipantId, join.IssuedCredential.Credential).Error);
         Assert.True(manager.Join("123456").Succeeded);
+    }
+
+    [Fact]
+    public void Approved_joiner_cannot_withdraw_after_creator_approval_and_state_is_unchanged()
+    {
+        var manager = Manager(new("123456")); var creator = manager.Create(); var join = manager.Join("123456");
+        Assert.True(manager.Approve(creator.Session!.SessionId, creator.IssuedCredential!.ParticipantId,
+            join.IssuedCredential!.ParticipantId, creator.IssuedCredential.Credential, true).Succeeded);
+
+        var rejected = manager.Withdraw(join.Session!.SessionId, join.IssuedCredential!.ParticipantId, join.IssuedCredential.Credential);
+        var final = manager.ReadStatus(creator.Session.SessionId, creator.IssuedCredential.ParticipantId, creator.IssuedCredential.Credential);
+
+        Assert.Equal(SessionError.Unauthorized, rejected.Error);
+        Assert.True(final.Succeeded);
+        Assert.Equal(SessionStatus.Connecting, final.Session!.Status);
+        Assert.Equal(ParticipantPermission.Approved, final.Session.Joiner!.Permission);
+        Assert.Equal(join.IssuedCredential.ParticipantId, final.Session.Joiner.ParticipantId);
     }
 
     [Fact]

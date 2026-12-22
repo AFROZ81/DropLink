@@ -85,7 +85,7 @@ export type SignalingInvocationOutcome =
 
 const guidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const zeroGuid = "00000000-0000-0000-0000-000000000000";
-const encoder = new TextEncoder();
+let encoder: TextEncoder | null = null;
 
 export function parseSessionSignalingEvent(
   event: SessionSignalingEventName,
@@ -200,7 +200,14 @@ function strictUtf8Length(value: string): number | null {
       index += 1;
     } else if (code >= 0xdc00 && code <= 0xdfff) return null;
   }
-  return encoder.encode(value).byteLength;
+  try {
+    const Encoder = globalThis.TextEncoder;
+    if (typeof Encoder !== "function") return null;
+    encoder ??= new Encoder();
+    return encoder.encode(value).byteLength;
+  } catch {
+    return null;
+  }
 }
 
 function isWithinSignalRFrameLimit(target: string, request: Record<string, unknown>): boolean {

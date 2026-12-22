@@ -95,6 +95,22 @@ describe("session realtime notification contracts", () => {
 });
 
 describe("SessionRealtimeClient", () => {
+  it("returns a typed startup failure without exposing marker-bearing exception details", async () => {
+    const connections: FakeConnection[] = [];
+    const marker = `${credential}:synthetic-ticket-marker:synthetic-sdp-marker`;
+    const rawError = new Error(marker);
+    expect(rawError.message).toContain(credential);
+    const client = new SessionRealtimeClient(factoryFor(connections, (connection) => {
+      connection.startMock.mockRejectedValue(rawError);
+    }));
+    const result = await client.start({ sessionId, getFreshTicket: async () => "T".repeat(43), onNotification: vi.fn(), onClosed: vi.fn() });
+    expect(result).toEqual({ connected: false, failure: "connection_failed" });
+    expect(JSON.stringify(result)).not.toContain(credential);
+    expect(JSON.stringify(result)).not.toContain("synthetic-ticket-marker");
+    expect(JSON.stringify(result)).not.toContain("synthetic-sdp-marker");
+    expect(connections[0]?.stopMock).toHaveBeenCalledOnce();
+  });
+
   it("configures the official builder with silent logging and no reconnect configuration", () => {
     const connection = {} as HubConnection;
     const withUrl = vi.spyOn(HubConnectionBuilder.prototype, "withUrl").mockReturnThis();

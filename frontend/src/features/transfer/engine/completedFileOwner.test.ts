@@ -64,6 +64,21 @@ describe("CompletedFileOwner", () => {
     expect(owner.getSnapshot().items).toHaveLength(1); owner.dispose();
   });
 
+  it("restores reserved capacity when a terminal caller releases a failed or cancelled receive", () => {
+    const owner = new CompletedFileOwner();
+    const failed = owner.reserve("session", "failed-transfer", 10);
+    const cancelled = owner.reserve("session", "cancelled-transfer", 20);
+    expect(owner.getSnapshot()).toMatchObject({ reservedCount: 2, reservedPayloadBytes: 30 });
+    expect(failed).not.toBeNull(); expect(cancelled).not.toBeNull();
+    expect(owner.releaseReservation(failed!)).toBe(true);
+    expect(owner.getSnapshot()).toMatchObject({ reservedCount: 1, reservedPayloadBytes: 20 });
+    expect(owner.releaseReservation(cancelled!)).toBe(true);
+    expect(owner.releaseReservation(cancelled!)).toBe(false);
+    expect(owner.getSnapshot()).toMatchObject({ reservedCount: 0, reservedPayloadBytes: 0, estimatedAssemblyBytes: 0 });
+    expect(owner.canReserve("session", "replacement", 30)).toBe(true);
+    owner.dispose();
+  });
+
   it("rejects Blob and declared-size mismatches without consuming the reservation", () => {
     const owner = new CompletedFileOwner(); const token = owner.reserve("s", "t", 3);
     if (!token) throw new Error("expected reservation");

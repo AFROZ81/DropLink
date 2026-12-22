@@ -1,9 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import type { TransferSnapshot } from "../model/transferContracts";
 import { validateLinkContent, validateTextContent } from "../model/contentValidation";
 import type { TransferState } from "../model/transferState";
 import { useSession } from "../../session/state/useSession";
 import { FileQueuePanel } from "./FileQueuePanel";
+import { inspectBrowserCapabilities } from "../../webrtc/model/browserCapabilities";
 
 export function TransferPanel() {
   const { state, transferState, completedFileOwner, fileQueue, addFilesToQueue, removeQueuedFile, startFileQueue, continueFileQueue,
@@ -13,6 +14,8 @@ export function TransferPanel() {
   const [now, setNow] = useState(() => Date.now());
   const [mode, setMode] = useState<"File" | "Text" | "Link">("File");
   const [draft, setDraft] = useState("");
+  const contentFieldId = useId();
+  const fileSelectionSupported = inspectBrowserCapabilities().fileSelectionSupported;
   const session = state.session;
   const transfer = transferState?.snapshot ?? null;
   const isSender = !!session && transfer?.senderParticipantId === session.participantId;
@@ -53,13 +56,17 @@ export function TransferPanel() {
             className={`rounded-lg border px-3 py-2 text-sm font-semibold ${mode === choice ? "border-blue-700 bg-blue-50 text-blue-800" : "border-slate-300 text-slate-700"}`}>{choice}</button>)}</div>
         {queueOwned ? <p className="text-sm text-[var(--muted)]">Clear the file batch before starting a separate text or link request. Incoming requests and active-transfer controls remain available.</p> : null}
         {mode !== "File" ? <>
-          <label className="block text-sm font-medium text-slate-700" htmlFor="transfer-text">{mode === "Text" ? "Text to share" : "HTTP or HTTPS link"}</label>
-          {mode === "Text" ? <textarea id="transfer-text" disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} rows={6} maxLength={10_001}
+          <label className="block text-sm font-medium text-slate-700" htmlFor={contentFieldId}>{mode === "Text" ? "Text to share" : "HTTP or HTTPS link"}</label>
+          {mode === "Text" ? <textarea id={contentFieldId} aria-invalid={validation?.valid === false}
+            aria-describedby={validation?.valid === false ? `${contentFieldId}-help ${contentFieldId}-error` : `${contentFieldId}-help`}
+            disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} rows={6} maxLength={10_001}
             className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" /> :
-            <input id="transfer-text" type="url" disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} maxLength={10_001}
+            <input id={contentFieldId} type="url" aria-invalid={validation?.valid === false}
+              aria-describedby={validation?.valid === false ? `${contentFieldId}-help ${contentFieldId}-error` : `${contentFieldId}-help`}
+              disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} maxLength={10_001}
               className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" />}
-          <p className="text-xs text-slate-600">Text size: {draft.length} / 10,000 units · {new TextEncoder().encode(draft).byteLength} / 30,000 bytes</p>
-          {validation?.valid === false ? <p role="alert" className="text-sm text-amber-800">{validation.reason === "too_long" ? "Content exceeds the allowed size." : validation.reason === "malformed_unicode" ? "Content contains invalid Unicode." : "Enter a valid absolute HTTP or HTTPS URL."}</p> : null}
+          <p id={`${contentFieldId}-help`} className="text-xs text-slate-600">Text size: {draft.length} / 10,000 units · {new TextEncoder().encode(draft).byteLength} / 30,000 bytes</p>
+          {validation?.valid === false ? <p id={`${contentFieldId}-error`} role="alert" className="text-sm text-amber-800">{validation.reason === "too_long" ? "Content exceeds the allowed size." : validation.reason === "malformed_unicode" ? "Content contains invalid Unicode." : "Enter a valid absolute HTTP or HTTPS URL."}</p> : null}
         </> : null}
         {mode !== "File" ? <>
         {transferState?.localTransportReady ? null : <p className="text-sm text-amber-800">The peer connection is not ready for a new request.</p>}
@@ -81,7 +88,8 @@ export function TransferPanel() {
           <p className="text-sm text-slate-700">Transfer status: {transfer.status}.</p>}
         <button type="button" onClick={() => void cancelTransfer?.()} disabled={cancellationPending} className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50">{cancellationPending ? "Cancelling transfer..." : "Cancel transfer"}</button>
       </div> : null}
-      {showFileQueue && queueSnapshot ? <FileQueuePanel snapshot={queueSnapshot} addFiles={addFilesToQueue ?? (() => ({ kind: "rejected", reason: "stale_binding" }))}
+      {mode === "File" && !fileSelectionSupported ? <p role="status" className="mt-4 text-sm text-amber-800">File selection is unavailable in this browser. Text and link sharing remain available.</p> : null}
+      {showFileQueue && queueSnapshot && fileSelectionSupported ? <FileQueuePanel snapshot={queueSnapshot} addFiles={addFilesToQueue ?? (() => ({ kind: "rejected", reason: "stale_binding" }))}
         remove={removeQueuedFile ?? (() => false)} start={startFileQueue ?? (async () => false)} continueQueue={continueFileQueue ?? (async () => false)}
         cancelRemaining={cancelRemainingFiles ?? (() => false)} discard={discardFileQueue ?? (() => false)} clear={clearFileQueue ?? (() => false)}
         reconcile={reconcileFileQueue ?? (async () => false)} disabled={busy} activeTransferStatus={transfer?.status ?? null} /> : null}

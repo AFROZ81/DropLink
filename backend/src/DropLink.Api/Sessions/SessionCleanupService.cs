@@ -71,8 +71,13 @@ public sealed class SessionCleanupService(
             try
             {
                 foreach (var transition in sessions.CleanupExpiredTransfersWithEvents())
-                    await notifications.TransferCleanupAsync(transition);
+                {
+                    try { await notifications.TransferCleanupAsync(transition); }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                    catch (Exception exception) { LogFailure("transfer expiration notification", exception); }
+                }
             }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
             catch (Exception exception) { LogFailure("transfer expiration scan or notification", exception); }
 
             try { await notifications.RevokeStaleConnectionsAsync(); }

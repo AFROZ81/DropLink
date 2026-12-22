@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { SessionContext, type SessionContextValue } from "../../session/state/useSession";
 import { createInitialSessionState } from "../../session/model/sessionState";
@@ -11,6 +11,8 @@ import type { FileQueueSnapshot } from "../model/fileQueueState";
 
 const emptyQueue: FileQueueSnapshot = { status: "Empty", items: [], itemCount: 0, totalDeclaredBytes: 0, completedCount: 0,
   unsuccessfulCount: 0, queuedCount: 0, activeItemId: null, pendingAdmissionItemId: null, uncertainItemId: null, stopAdvancement: false, pauseReason: null };
+
+afterEach(() => vi.unstubAllGlobals());
 
 function renderPanel(overrides: Partial<SessionContextValue> = {}) {
   const state = createInitialSessionState();
@@ -124,6 +126,46 @@ describe("TransferPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Link" }));
     fireEvent.change(screen.getByLabelText("HTTP or HTTPS link"), { target: { value: "javascript:alert(1)" } });
     expect(screen.getByRole("button", { name: "Request transfer" })).toBeDisabled();
+  });
+
+  it("associates invalid text and link fields with their helper and error messages", () => {
+    renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    const text = screen.getByLabelText("Text to share");
+    fireEvent.change(text, { target: { value: "x".repeat(10_001) } });
+    expect(text).toHaveAttribute("aria-invalid", "true");
+    const textDescriptions = text.getAttribute("aria-describedby")!.split(" ");
+    expect(textDescriptions).toHaveLength(2);
+    expect(textDescriptions.map((id) => document.getElementById(id)?.textContent).join(" ")).toMatch(/Text size.*exceeds the allowed size/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Link" }));
+    const link = screen.getByLabelText("HTTP or HTTPS link");
+    fireEvent.change(link, { target: { value: "javascript:alert(1)" } });
+    expect(link).toHaveAttribute("aria-invalid", "true");
+    const linkDescriptions = link.getAttribute("aria-describedby")!.split(" ");
+    expect(linkDescriptions).toHaveLength(2);
+    expect(linkDescriptions.map((id) => document.getElementById(id)?.textContent).join(" ")).toMatch(/Text size.*valid absolute HTTP or HTTPS URL/);
+  });
+
+  it("removes stale field errors when the active content mode changes", () => {
+    renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    const text = screen.getByLabelText("Text to share");
+    fireEvent.change(text, { target: { value: "x".repeat(10_001) } });
+    expect(text).toHaveAttribute("aria-invalid", "true");
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(document.getElementById(text.id)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Choose files")).toBeInTheDocument();
+  });
+
+  it("keeps text and link sharing available when file selection is unsupported", () => {
+    vi.stubGlobal("File", undefined);
+    renderPanel();
+    expect(screen.getByRole("status")).toHaveTextContent("File selection is unavailable in this browser");
+    expect(screen.queryByLabelText("Choose files")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    expect(screen.getByLabelText("Text to share")).toBeInTheDocument();
   });
 
   it("shows consent actions only for the receiver in the authoritative request snapshot", () => {

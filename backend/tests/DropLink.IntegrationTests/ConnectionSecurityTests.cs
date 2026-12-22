@@ -57,7 +57,7 @@ public sealed class ConnectionSecurityTests
     }
 
     [Fact]
-    public async Task Ticket_is_consumed_only_by_a_trusted_websocket_without_changing_session_lifecycle()
+    public async Task Untrusted_websocket_origin_is_rejected_without_consuming_ticket()
     {
         const string trustedOrigin = "https://client.example";
         using var factory = CreateFactory(trustedOrigin);
@@ -67,6 +67,8 @@ public sealed class ConnectionSecurityTests
 
         var untrusted = await Assert.ThrowsAsync<InvalidOperationException>(() => Connect(factory, "https://attacker.example", participant.SessionId, ticket.Ticket));
         Assert.Contains("status code: 403", untrusted.Message, StringComparison.OrdinalIgnoreCase);
+        var registry = factory.Services.GetRequiredService<ParticipantConnectionRegistry>();
+        Assert.False(registry.TryGet(participant.SessionId, participant.ParticipantId, out _));
 
         using var socket = await Connect(factory, trustedOrigin, participant.SessionId, ticket.Ticket);
         Assert.Equal(WebSocketState.Open, socket.State);
@@ -75,6 +77,30 @@ public sealed class ConnectionSecurityTests
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "test complete", TestContext.Current.CancellationToken);
         var replay = await Assert.ThrowsAsync<InvalidOperationException>(() => Connect(factory, trustedOrigin, participant.SessionId, ticket.Ticket));
         Assert.Contains("status code: 401", replay.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Ticket_expiry_at_deadline_is_rejected_and_ticket_cannot_be_reused()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var first = CreateParticipant(manager);
+        var second = CreateParticipant(manager);
+        var tickets = new InMemoryConnectionTicketStore(1, clock, manager);
+
+        var justBeforeExpiry = tickets.Issue(manager.Authenticate(first.SessionId, first.Credential)!).Ticket!;
+        clock.Advance(TimeSpan.FromSeconds(29));
+        Assert.Equal(first.ParticipantId, tickets.Consume(first.SessionId, justBeforeExpiry.Value)?.ParticipantId);
+        Assert.Null(tickets.Consume(first.SessionId, justBeforeExpiry.Value));
+
+        var atDeadline = tickets.Issue(manager.Authenticate(first.SessionId, first.Credential)!).Ticket!;
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Null(tickets.Consume(first.SessionId, atDeadline.Value));
+        Assert.Null(tickets.Consume(first.SessionId, atDeadline.Value));
+        Assert.Equal(0, tickets.ActiveCount);
+
+        var afterCapacityRelease = tickets.Issue(manager.Authenticate(second.SessionId, second.Credential)!);
+        Assert.True(afterCapacityRelease.Succeeded);
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { decodeBinaryChunkFrame, encodeBinaryChunkFrame } from "./binaryFrameCodec";
 import { TRANSFER_BINARY_HEADER_BYTES, TRANSFER_MAX_CHUNK_PAYLOAD_BYTES } from "./transferProtocolConstants";
 
@@ -6,6 +6,20 @@ const sessionId = "00112233-4455-4677-8899-aabbccddeeff";
 const transferId = "ffeeddcc-bbaa-4988-8776-554433221100";
 
 describe("binary transfer frame codec", () => {
+  it("loads without TextEncoder and rejects direct operations when it is unavailable", async () => {
+    const nativeTextEncoder = globalThis.TextEncoder;
+    vi.stubGlobal("TextEncoder", undefined);
+    vi.resetModules();
+    try {
+      const codec = await import("./binaryFrameCodec");
+      expect(codec.encodeBinaryChunkFrame({ sessionId, transferId, sequence: 0, offset: 0n, payload: new Uint8Array([1]) })).toBeNull();
+      expect(codec.decodeBinaryChunkFrame(new ArrayBuffer(56))).toEqual({ valid: false, failure: "invalid_frame" });
+    } finally {
+      vi.stubGlobal("TextEncoder", nativeTextEncoder);
+      vi.resetModules();
+    }
+  });
+
   it("encodes the exact header in network order and canonical UUID byte order", () => {
     const encoded = encodeBinaryChunkFrame({ sessionId, transferId, sequence: 0x01020304, offset: 0x0001020304050607n, payload: new Uint8Array([0xaa, 0xbb]) });
     expect(encoded).not.toBeNull();
@@ -28,6 +42,24 @@ describe("binary transfer frame codec", () => {
       expect(decoded.frame.payload.buffer).toBe(encoded.buffer);
     }
     expect(decodeBinaryChunkFrame(encoded.buffer, { sessionId: transferId }).valid).toBe(false);
+  });
+
+  it("rejects invalid sequence boundary values while supporting the uint32 wire boundaries", () => {
+    for (const sequence of [-1, 1.5, 0x1_0000_0000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(encodeBinaryChunkFrame({ sessionId, transferId, sequence, offset: 0n, payload: new Uint8Array([1]) }), String(sequence)).toBeNull();
+    }
+
+    for (const sequence of [0, 0xffff_ffff]) {
+      const encoded = encodeBinaryChunkFrame({ sessionId, transferId, sequence, offset: 0n, payload: new Uint8Array([1]) });
+      expect(encoded).not.toBeNull();
+      if (encoded) {
+        const decoded = decodeBinaryChunkFrame(encoded.buffer);
+        expect(decoded.valid).toBe(true);
+        if (decoded.valid) expect(decoded.frame.sequence).toBe(sequence);
+      }
+    }
+    // Transfer-level chunk-count limits are enforced by sizing and receiver logic,
+    // independently of the frame's uint32 sequence representation.
   });
 
   it("rejects malformed header fields, lengths, identifiers, unsafe offsets and payload limits", () => {

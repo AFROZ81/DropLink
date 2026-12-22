@@ -685,6 +685,210 @@ describe("TransferCoordinator", () => {
     completed.dispose();
   });
 
+  it("rejects invalid completion acknowledgements and prevents duplicate completion outcomes", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const requested = { ...snapshot, transferId: queuedTransferId,
+      metadata: { ...snapshot.metadata, declaredBytes: 3, fileName: "ack.bin" }, status: "Requested", sessionRevision: 9 };
+    type MutableTransfer = Omit<typeof requested, "acceptedAt" | "status"> & { acceptedAt: string | null; status: string };
+    let live: MutableTransfer | null = null;
+    let operation = 1;
+    const listener: { current: ((message: DataChannelTransportMessage) => void) | null } = { current: null };
+    const sentControls: TransferControlMessage[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") return response({ transfer: live, nextAdmissionSequence: live ? 2 : 1,
+        nextOperationSequence: live?.status === "Accepted" ? 2 : live?.status === "Verifying" ? 3 : operation,
+        sessionRevision: live?.sessionRevision ?? 8 });
+      if (init?.method === "POST" && path.endsWith("/transfers")) {
+        live = requested;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201);
+      }
+      if (init?.method === "POST" && path.endsWith("/start")) {
+        live = { ...live!, status: "Transferring", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 3, sessionRevision: 11 };
+        operation = 3;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operation, sessionRevision: 11, replayed: false });
+      }
+      if (init?.method === "POST" && path.endsWith("/outcome")) {
+        const body = JSON.parse(String(init.body)) as { outcome: string; acknowledgementConfirmed: boolean };
+        expect(body).toMatchObject({ outcome: "Succeeded", acknowledgementConfirmed: true });
+        live = { ...live!, status: "Completed", senderReportedSuccess: true, receiverReportedSuccess: true,
+          transferRevision: live!.transferRevision + 1, sessionRevision: live!.sessionRevision + 1 };
+        operation += 1;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operation, sessionRevision: live.sessionRevision, replayed: false });
+      }
+      throw new Error(`unexpected endpoint: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (next) => { listener.current = next; return () => { if (listener.current === next) listener.current = null; }; },
+        sendControl: async (message) => { sentControls.push(message); return { sent: true }; },
+        sendFrame: async () => ({ sent: true }) }) });
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const admitted = await coordinator.requestFileTransferWithIdentity(new File([new Uint8Array([1, 2, 3])], "ack.bin"),
+      { sessionId, participantId, generation: 1 });
+    expect(admitted).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    const deliverAck = (id: string, chunkCount: number, totalBytes: number) => listener.current?.({ kind: "control", message: {
+      v: 1, type: "completion-ack", sessionId, transferId: id, chunkCount, totalBytes,
+    } });
+    deliverAck(queuedTransferId, 1, 3);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(0);
+    live = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(sentControls.some((message) => message.type === "start")).toBe(true));
+    listener.current?.({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } });
+    await vi.waitFor(() => expect(sentControls.some((message) => message.type === "end")).toBe(true));
+    deliverAck(queuedTransferId, 1, 2);
+    deliverAck(queuedTransferId, 2, 3);
+    deliverAck("66666666-6666-4666-8666-666666666666", 1, 3);
+    await Promise.resolve();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(0);
+    live = { ...live!, status: "Verifying", transferRevision: 4, sessionRevision: 12 };
+    await coordinator.reconcileCurrent();
+    deliverAck(queuedTransferId, 1, 3);
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed"));
+    deliverAck(queuedTransferId, 1, 3);
+    await Promise.resolve();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(1);
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed");
+    coordinator.dispose();
+  });
+
+  it("reconciles committed completion after outcome response loss while cancellation races", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const requested = { ...snapshot, transferId: queuedTransferId,
+      metadata: { ...snapshot.metadata, declaredBytes: 3, fileName: "ack.bin" }, status: "Requested", sessionRevision: 9 };
+    type MutableTransfer = Omit<typeof requested, "acceptedAt" | "status"> & { acceptedAt: string | null; status: string };
+    let live: MutableTransfer | null = null;
+    let operation = 1;
+    let outcomeStartedResolve!: () => void;
+    let loseOutcomeResponse!: () => void;
+    const outcomeStarted = new Promise<void>((resolve) => { outcomeStartedResolve = resolve; });
+    const listener: { current: ((message: DataChannelTransportMessage) => void) | null } = { current: null };
+    const sentControls: TransferControlMessage[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") return response({ transfer: live, nextAdmissionSequence: live ? 2 : 1,
+        nextOperationSequence: live?.status === "Accepted" ? 2 : live?.status === "Verifying" ? 3 : operation,
+        sessionRevision: live?.sessionRevision ?? 8 });
+      if (init?.method === "POST" && path.endsWith("/transfers")) {
+        live = requested;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201);
+      }
+      if (init?.method === "POST" && path.endsWith("/start")) {
+        live = { ...live!, status: "Transferring", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 3, sessionRevision: 11 };
+        operation = 3;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operation, sessionRevision: 11, replayed: false });
+      }
+      if (init?.method === "POST" && path.endsWith("/outcome")) {
+        const body = JSON.parse(String(init.body)) as { outcome: string; acknowledgementConfirmed: boolean };
+        expect(body).toMatchObject({ outcome: "Succeeded", acknowledgementConfirmed: true });
+        live = { ...live!, status: "Completed", senderReportedSuccess: true, receiverReportedSuccess: true,
+          transferRevision: live!.transferRevision + 1, sessionRevision: live!.sessionRevision + 1 };
+        operation += 1;
+        outcomeStartedResolve();
+        return new Promise<Response>((_resolve, reject) => { loseOutcomeResponse = () => reject(new TypeError("simulated response loss")); });
+      }
+      throw new Error(`unexpected endpoint: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (next) => { listener.current = next; return () => { if (listener.current === next) listener.current = null; }; },
+        sendControl: async (message) => { sentControls.push(message); return { sent: true }; },
+        sendFrame: async () => ({ sent: true }) }) });
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const admitted = await coordinator.requestFileTransferWithIdentity(new File([new Uint8Array([1, 2, 3])], "ack.bin"),
+      { sessionId, participantId, generation: 1 });
+    expect(admitted).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    const deliverAck = (id: string, chunkCount: number, totalBytes: number) => listener.current?.({ kind: "control", message: {
+      v: 1, type: "completion-ack", sessionId, transferId: id, chunkCount, totalBytes,
+    } });
+
+    // A matching acknowledgement before transfer readiness has no completion authority.
+    deliverAck(queuedTransferId, 1, 3);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(0);
+    live = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(sentControls.some((message) => message.type === "start"), JSON.stringify(coordinator.getSnapshot())).toBe(true));
+    listener.current?.({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } });
+    await vi.waitFor(() => expect(sentControls.some((message) => message.type === "end")).toBe(true));
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Transferring");
+
+    deliverAck(queuedTransferId, 1, 2);
+    deliverAck(queuedTransferId, 2, 3);
+    deliverAck("66666666-6666-4666-8666-666666666666", 1, 3);
+    await Promise.resolve();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(0);
+
+    live = { ...live!, status: "Verifying", transferRevision: 4, sessionRevision: 12 };
+    await coordinator.reconcileCurrent();
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Verifying");
+    deliverAck(queuedTransferId, 1, 3);
+    await outcomeStarted;
+    const cancellation = coordinator.cancel();
+    loseOutcomeResponse();
+    expect(await cancellation).toBe(false);
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed"));
+    deliverAck(queuedTransferId, 1, 3);
+    await Promise.resolve();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/cancel"))).toHaveLength(0);
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed");
+    coordinator.dispose();
+  });
+
+  it("prevents late messages from affecting terminal or replacement transfers", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const oldTransferId = "55555555-5555-4555-8555-555555555555";
+    const newTransferId = "66666666-6666-4666-8666-666666666666";
+    let generation = 1;
+    let listenerIndex = 0;
+    const listeners: Array<(message: DataChannelTransportMessage) => void> = [];
+    const terminal = { ...snapshot, transferId: oldTransferId, status: "Cancelled", terminalReason: "participant_cancelled", transferRevision: 2 };
+    const replacement = { ...snapshot, transferId: newTransferId, status: "Requested", transferRevision: 1 };
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      if (String(input).endsWith("/current")) return Promise.resolve(response(reconciliation(generation === 1 ? terminal : replacement)));
+      throw new Error(`unexpected endpoint: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({
+      useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (next) => { const index = listenerIndex++; listeners[index] = next; return () => undefined; },
+        sendControl: async () => ({ sent: true }), sendFrame: async () => ({ sent: true }) }),
+    });
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Cancelled"));
+    const oldListener = listeners[0];
+    const oldFrame: DataChannelTransportMessage = { kind: "binary", frame: {
+      sessionId, transferId: oldTransferId, sequence: 0, offset: 0n, payload: new Uint8Array([1]),
+    } };
+    oldListener?.(oldFrame);
+    oldListener?.({ kind: "control", message: { v: 1, type: "completion-ack", sessionId, transferId: oldTransferId, chunkCount: 1, totalBytes: 1 } });
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Cancelled");
+
+    generation = 2;
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot()).toMatchObject({ generation: 2, snapshot: { transferId: newTransferId, status: "Requested" } }));
+    // Invoke the captured obsolete callback directly to model a queued browser event
+    // arriving after listener removal and generation replacement.
+    oldListener?.(oldFrame);
+    oldListener?.({ kind: "control", message: { v: 1, type: "completion-ack", sessionId, transferId: oldTransferId, chunkCount: 1, totalBytes: 1 } });
+    expect(coordinator.getSnapshot()).toMatchObject({ generation: 2, snapshot: { transferId: newTransferId, status: "Requested" } });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    coordinator.dispose();
+  });
+
   it("settles a verified file as Unconfirmed after bounded completion reconciliation fails", async () => {
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId: otherId, credential: "private" });
     const completed = new CompletedFileOwner();
@@ -725,6 +929,63 @@ describe("TransferCoordinator", () => {
     expect(coordinator.getSnapshot().snapshot?.status).toBe("Verifying");
     expect(completed.getSnapshot().items[0]).toMatchObject({ fileName: "empty.bin", size: 0, backendStatus: "Unconfirmed" });
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") === "GET").length).toBeGreaterThanOrEqual(2);
+    coordinator.dispose(); completed.dispose();
+  });
+
+  it("retains verified content as Unconfirmed when completion acknowledgement send fails", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId: otherId, credential: "private" });
+    const completed = new CompletedFileOwner();
+    const initial = { ...snapshot, senderParticipantId: participantId, receiverParticipantId: otherId,
+      metadata: { ...snapshot.metadata, declaredBytes: 3, fileName: "verified.bin" }, status: "Requested", sessionRevision: 9 };
+    type MutableTransfer = Omit<typeof initial, "acceptedAt" | "status"> & { acceptedAt: string | null; status: string };
+    let live: MutableTransfer = initial; let operationSequence = 1; const receiver = { current: null as ((message: DataChannelTransportMessage) => void) | null };
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: live.sessionRevision });
+      if (path.endsWith("/decision")) {
+        live = { ...live, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+        operationSequence = 2;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: 10, replayed: false });
+      }
+      if (path.endsWith("/progress")) {
+        live = { ...live, status: "Transferring", receivedBytes: 3, transferRevision: live.transferRevision + 1, sessionRevision: live.sessionRevision + 1 };
+        operationSequence = 3;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: live.sessionRevision, replayed: false });
+      }
+      if (path.endsWith("/verifying")) {
+        live = { ...live, status: "Verifying", transferRevision: 4, sessionRevision: live.sessionRevision + 1 };
+        operationSequence = 4;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: live.sessionRevision, replayed: false });
+      }
+      if (path.endsWith("/outcome")) throw new Error("outcome must not be submitted without a sent acknowledgement");
+      throw new Error("unexpected endpoint");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const sent: TransferControlMessage[] = [];
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 17, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      onSessionRevision: vi.fn(), completedFiles: completed, getDataChannel: () => ({ limit: 16_440,
+        subscribe: (listener) => { receiver.current = listener; return () => { receiver.current = null; }; },
+        sendControl: async (message) => { sent.push(message); return message.type === "completion-ack"
+          ? { sent: false, failure: "channel_error" } : { sent: true }; }, sendFrame: async () => ({ sent: true }) }) });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
+    expect(await coordinator.accept()).toBe(true);
+    live = { ...live, status: "Transferring", acceptedAt: live.acceptedAt, transferRevision: 3, sessionRevision: 11 };
+    receiver.current?.({ kind: "control", message: { v: 1, type: "start", sessionId, transferId, kind: "file", expectedBytes: 3, chunkPayloadSize: 3 } });
+    await vi.waitFor(() => expect(sent.some((message) => message.type === "receiver-ready")).toBe(true));
+    const { encodeBinaryChunkFrame } = await import("../protocol/binaryFrameCodec");
+    const frame = encodeBinaryChunkFrame({ sessionId, transferId, sequence: 0, offset: 0n, payload: new Uint8Array([4, 5, 6]) });
+    if (!frame) throw new Error("synthetic receiver frame could not be encoded");
+    const decoded = decodeDataChannelMessage(copyBuffer(frame), { sessionId }, 16_440);
+    if (!decoded.valid) throw new Error("synthetic receiver frame was rejected");
+    receiver.current?.(decoded.message);
+    receiver.current?.({ kind: "control", message: { v: 1, type: "end", sessionId, transferId, chunkCount: 1, totalBytes: 3 } });
+    await vi.waitFor(() => expect(completed.getSnapshot().items[0]?.backendStatus).toBe("Unconfirmed"));
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Verifying");
+    expect(completed.getSnapshot().items[0]).toMatchObject({ fileName: "verified.bin", size: 3, backendStatus: "Unconfirmed" });
+    expect(sent.filter((message) => message.type === "completion-ack")).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(0);
     expect(fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") === "GET").length).toBeGreaterThanOrEqual(2);
     coordinator.dispose(); completed.dispose();
   });

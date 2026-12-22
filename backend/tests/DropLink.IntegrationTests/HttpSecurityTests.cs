@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -13,6 +15,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace DropLink.IntegrationTests;
@@ -190,6 +193,117 @@ public sealed class HttpSecurityTests
     }
 
     [Fact]
+    public async Task Production_exception_response_is_generic_and_does_not_echo_synthetic_exception_data()
+    {
+        const string exceptionMarker = "synthetic-exception-message-marker";
+        const string innerExceptionMarker = "synthetic-inner-exception-marker";
+        const string dataMarker = "synthetic-exception-data-marker";
+        const string clientCorrelationMarker = "synthetic-client-correlation-marker";
+        using var capture = new CapturingLoggerProvider();
+        using var positiveControlCapture = new CapturingLoggerProvider();
+        using var diagnostics = new HandledExceptionDiagnosticCapture();
+        var positiveControlException = CreateThrownSyntheticException(exceptionMarker, innerExceptionMarker, dataMarker);
+        positiveControlCapture.CreateLogger("M1.4.PositiveControl").LogError(
+            new EventId(9100, "PositiveControl"), positiveControlException, "Positive control {DataMarker}", dataMarker);
+        var positiveText = positiveControlCapture.AllCapturedText;
+        Assert.Contains(exceptionMarker, positiveText, StringComparison.Ordinal);
+        Assert.Contains(innerExceptionMarker, positiveText, StringComparison.Ordinal);
+        Assert.Contains(dataMarker, positiveText, StringComparison.Ordinal);
+        Assert.Contains(nameof(ThrowWithSyntheticStackMarker), positiveText, StringComparison.Ordinal);
+
+        var manager = new ThrowingCreateSessionManager(new InMemorySessionManager(SessionOptions.Default, TimeProvider.System,
+            new SequentialCodeGenerator(), new CryptographicCredentialService()), exceptionMarker, innerExceptionMarker, dataMarker);
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.ConfigureLogging(logging =>
+            {
+                logging.ClearProviders();
+                logging.AddProvider(capture);
+            });
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<ISessionManager>();
+                services.AddSingleton<ISessionManager>(manager);
+            });
+        });
+        using var client = factory.CreateClient(ClientOptions);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/sessions");
+        request.Headers.TryAddWithoutValidation("X-Request-ID", clientCorrelationMarker);
+        request.Headers.TryAddWithoutValidation("X-Correlation-ID", clientCorrelationMarker);
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Contains("application/problem+json", response.Content.Headers.ContentType?.MediaType, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("An unexpected error occurred.", body, StringComparison.Ordinal);
+        Assert.Contains("The request could not be completed.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(exceptionMarker, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("StackTrace", body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(" at ", body, StringComparison.Ordinal);
+
+        Assert.DoesNotContain(exceptionMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(innerExceptionMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(dataMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(ThrowWithSyntheticStackMarker), capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(clientCorrelationMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("Microsoft.AspNetCore.Diagnostics.ExceptionHandlerMiddleware", capture.AllCapturedText, StringComparison.Ordinal);
+
+        var sanitizedEvent = Assert.Single(capture.Entries, entry => entry.Category == "DropLink.Api.ProductionExceptionDiagnostics");
+        Assert.Equal("DropLink.Api.ProductionExceptionDiagnostics", sanitizedEvent.Category);
+        Assert.Equal(LogLevel.Error, sanitizedEvent.Level);
+        Assert.Equal(9101, sanitizedEvent.EventId.Id);
+        Assert.Equal("SanitizedUnhandledRequest", sanitizedEvent.EventId.Name);
+        Assert.Null(sanitizedEvent.Exception);
+        Assert.Equal("System.InvalidOperationException", sanitizedEvent.Properties["ExceptionType"]);
+        var requestId = Assert.IsType<string>(sanitizedEvent.Properties["RequestId"]);
+        Assert.NotEmpty(requestId);
+        Assert.InRange(requestId.Length, 1, 128);
+        Assert.All(requestId, character => Assert.True(char.IsAsciiLetterOrDigit(character) || character is ':' or '-' or '_'));
+        Assert.Equal($"Unexpected request failure. ExceptionType=System.InvalidOperationException; RequestId={requestId}.", sanitizedEvent.Message);
+
+        Assert.Empty(diagnostics.HandledExceptionEvents);
+    }
+
+    [Fact]
+    public async Task Development_exception_diagnostics_are_unchanged()
+    {
+        const string exceptionMarker = "synthetic-development-exception-marker";
+        const string innerExceptionMarker = "synthetic-development-inner-marker";
+        const string dataMarker = "synthetic-development-data-marker";
+        using var capture = new CapturingLoggerProvider();
+        var manager = new ThrowingCreateSessionManager(new InMemorySessionManager(SessionOptions.Default, TimeProvider.System,
+            new SequentialCodeGenerator(), new CryptographicCredentialService()), exceptionMarker, innerExceptionMarker, dataMarker);
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Development");
+            builder.ConfigureLogging(logging =>
+            {
+                logging.ClearProviders();
+                logging.AddProvider(capture);
+            });
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<ISessionManager>();
+                services.AddSingleton<ISessionManager>(manager);
+            });
+        });
+        using var client = factory.CreateClient(ClientOptions);
+
+        using var response = await client.PostAsync("/api/sessions", null, TestContext.Current.CancellationToken);
+        var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Contains(exceptionMarker, body, StringComparison.Ordinal);
+        Assert.Contains(exceptionMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.Contains(innerExceptionMarker, capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.Contains(nameof(ThrowWithSyntheticStackMarker), capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("SanitizedUnhandledRequest", capture.AllCapturedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("An unexpected error occurred.", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void API_response_diagnostic_strings_do_not_include_credentials_or_pairing_codes()
     {
         const string credential = "synthetic-credential-do-not-log";
@@ -304,6 +418,122 @@ public sealed class HttpSecurityTests
         {
             Interlocked.Increment(ref _verifyCount);
             return _inner.Verify(presented, stored);
+        }
+    }
+
+    private sealed class ThrowingCreateSessionManager(ISessionManager inner, string exceptionMarker, string innerExceptionMarker,
+        string dataMarker) : ISessionManager
+    {
+        public SessionOperationResult Create() => ThrowWithSyntheticStackMarker(CreateSyntheticException(exceptionMarker, innerExceptionMarker, dataMarker));
+        public SessionOperationResult Join(string? pairingCode) => inner.Join(pairingCode);
+        public SessionOperationResult Approve(Guid sessionId, Guid actorId, Guid pendingParticipantId, string? credential, bool approve) =>
+            inner.Approve(sessionId, actorId, pendingParticipantId, credential, approve);
+        public SessionOperationResult Withdraw(Guid sessionId, Guid participantId, string? credential) => inner.Withdraw(sessionId, participantId, credential);
+        public SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential) => inner.Connect(sessionId, participantId, credential);
+        public int CleanupExpiredSessions() => inner.CleanupExpiredSessions();
+        public IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents() => inner.CleanupExpiredSessionsWithEvents();
+        public SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential) => inner.Validate(sessionId, participantId, credential);
+        public AuthenticatedParticipant? Authenticate(Guid sessionId, string? credential) => inner.Authenticate(sessionId, credential);
+        public AuthenticatedParticipant? ResolveTicketParticipant(Guid sessionId, Guid participantId) => inner.ResolveTicketParticipant(sessionId, participantId);
+        public SignalingParticipantContext? ResolveSignalingContext(Guid sessionId, Guid participantId) => inner.ResolveSignalingContext(sessionId, participantId);
+        public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential) => inner.ReadStatus(sessionId, participantId, credential);
+        public SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false) => inner.Close(sessionId, participantId, credential, failed);
+    }
+
+    private sealed class SequentialCodeGenerator : IPairingCodeGenerator
+    {
+        private int _value;
+        public string Generate() => Interlocked.Increment(ref _value).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static InvalidOperationException CreateSyntheticException(string exceptionMarker, string innerExceptionMarker, string dataMarker)
+    {
+        var exception = new InvalidOperationException(exceptionMarker, new InvalidOperationException(innerExceptionMarker));
+        exception.Data["SyntheticMarker"] = dataMarker;
+        return exception;
+    }
+
+    private static SessionOperationResult ThrowWithSyntheticStackMarker(Exception exception) => throw exception;
+
+    private static Exception CreateThrownSyntheticException(string exceptionMarker, string innerExceptionMarker, string dataMarker)
+    {
+        try
+        {
+            ThrowWithSyntheticStackMarker(CreateSyntheticException(exceptionMarker, innerExceptionMarker, dataMarker));
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+        throw new InvalidOperationException("The synthetic exception was not thrown.");
+    }
+
+    private sealed record CapturedLogEntry(string Category, LogLevel Level, EventId EventId, string Message,
+        IReadOnlyDictionary<string, object?> Properties, IReadOnlyList<object?> Scopes, Exception? Exception);
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider, ISupportExternalScope
+    {
+        private readonly ConcurrentQueue<CapturedLogEntry> _entries = new();
+        private IExternalScopeProvider _scopes = new LoggerExternalScopeProvider();
+
+        public IReadOnlyList<CapturedLogEntry> Entries => _entries.ToArray();
+        public string AllCapturedText => string.Join(Environment.NewLine, _entries.Select(entry =>
+            string.Join(" | ", entry.Category, entry.Level, entry.EventId.Id, entry.EventId.Name, entry.Message,
+                string.Join(";", entry.Properties.Select(property => $"{property.Key}={property.Value}")),
+                string.Join(";", entry.Scopes), entry.Exception?.ToString())));
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(this, categoryName);
+        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+        public void Dispose() { }
+
+        private void Capture<TState>(string category, LogLevel level, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var properties = state is IEnumerable<KeyValuePair<string, object?>> values
+                ? values.ToDictionary(property => property.Key, property => property.Value, StringComparer.Ordinal)
+                : new Dictionary<string, object?>(StringComparer.Ordinal);
+            var scopes = new List<object?>();
+            _scopes.ForEachScope((scope, list) => list.Add(scope), scopes);
+            _entries.Enqueue(new(category, level, eventId, formatter(state, exception), properties, scopes, exception));
+        }
+
+        private sealed class CapturingLogger(CapturingLoggerProvider owner, string categoryName) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => owner._scopes.Push(state);
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => owner.Capture(categoryName, logLevel, eventId, state, exception, formatter);
+        }
+    }
+
+    private sealed class HandledExceptionDiagnosticCapture : IObserver<DiagnosticListener>,
+        IObserver<KeyValuePair<string, object?>>, IDisposable
+    {
+        private readonly ConcurrentBag<IDisposable> _subscriptions = new();
+        private readonly ConcurrentQueue<object?> _events = new();
+        private readonly IDisposable _allListenersSubscription;
+
+        public HandledExceptionDiagnosticCapture() => _allListenersSubscription = DiagnosticListener.AllListeners.Subscribe(this);
+        public IReadOnlyList<object?> HandledExceptionEvents => _events.ToArray();
+
+        public void OnNext(DiagnosticListener listener)
+        {
+            if (listener.Name == "Microsoft.AspNetCore")
+                _subscriptions.Add(listener.Subscribe(this, eventName => eventName == "Microsoft.AspNetCore.Diagnostics.HandledException"));
+        }
+
+        public void OnNext(KeyValuePair<string, object?> value)
+        {
+            if (value.Key == "Microsoft.AspNetCore.Diagnostics.HandledException") _events.Enqueue(value.Value);
+        }
+
+        public void OnCompleted() { }
+        public void OnError(Exception error) { }
+
+        public void Dispose()
+        {
+            _allListenersSubscription.Dispose();
+            while (_subscriptions.TryTake(out var subscription)) subscription.Dispose();
         }
     }
 }

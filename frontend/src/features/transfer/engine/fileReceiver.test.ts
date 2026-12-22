@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FileReceiver } from "./fileReceiver";
 import type { TransferControlMessage } from "../protocol/transferControlMessages";
+import { parseTransferControl } from "../protocol/transferControlMessages";
 import type { BinaryChunkFrame } from "../protocol/binaryFrameCodec";
 
 const sessionId = "11111111-1111-4111-8111-111111111111"; const transferId = "22222222-2222-4222-8222-222222222222";
@@ -32,6 +33,43 @@ describe("FileReceiver", () => {
     expect(tooLargeForNegotiation.acceptControl(start(1, 2)).ok).toBe(false);
     const excessive = new FileReceiver({ sessionId, transferId, generation: 1, expectedBytes: 104_857_600, fileName: "x.bin", maximumPayloadBytes: 1, isAuthorized: () => true });
     expect(excessive.acceptControl(start(104_857_600, 1)).ok).toBe(false);
+  });
+  it("accepts the inclusive maximum file size and rejects one byte over without allocating content", () => {
+    const maximumBytes = 104_857_600;
+    const maximumReceiver = receiver(maximumBytes);
+    const maximumControl = start(maximumBytes, 16_384);
+    const maximumWire = new TextEncoder().encode(JSON.stringify(maximumControl));
+    expect(parseTransferControl(maximumWire, { sessionId, transferId })).toMatchObject({ valid: true });
+    expect(maximumReceiver.acceptControl(maximumControl)).toEqual({ ok: true });
+    expect(maximumReceiver.receivedBytes).toBe(0);
+    expect(maximumReceiver.chunkCount).toBe(0);
+    expect(maximumReceiver.isComplete).toBe(false);
+
+    const oversizedControl = { ...start(maximumBytes + 1, 16_384), expectedBytes: maximumBytes + 1 };
+    const oversizedWire = new TextEncoder().encode(JSON.stringify(oversizedControl));
+    expect(parseTransferControl(oversizedWire, { sessionId, transferId })).toMatchObject({ valid: false, failure: "invalid_control" });
+    const oversizedReceiver = receiver(maximumBytes + 1);
+    expect(oversizedReceiver.acceptControl(oversizedControl)).toMatchObject({ ok: false, failure: "invalid_metadata" });
+    expect(oversizedReceiver.receivedBytes).toBe(0);
+    expect(oversizedReceiver.chunkCount).toBe(0);
+    expect(oversizedReceiver.isComplete).toBe(false);
+  });
+  it("fails closed and clears partial assembly when authorization is revoked mid-transfer", () => {
+    let authorized = true;
+    const target = new FileReceiver({ sessionId, transferId, generation: 1, expectedBytes: 4, fileName: "x.bin", isAuthorized: () => authorized });
+    expect(target.acceptControl(start(4)).ok).toBe(true);
+    expect(target.acceptFrame(frame(0, 0, [1, 2])).ok).toBe(true);
+    expect(target.receivedBytes).toBe(2);
+    expect(target.chunkCount).toBe(1);
+
+    authorized = false;
+    expect(target.acceptFrame(frame(1, 2, [3, 4]))).toMatchObject({ ok: false, failure: "unauthorized" });
+    expect(target.receivedBytes).toBe(0);
+    expect(target.chunkCount).toBe(0);
+    expect(target.isComplete).toBe(false);
+    expect(target.acceptControl({ v: 1, type: "end", sessionId, transferId, chunkCount: 0, totalBytes: 4 })).toMatchObject({ ok: false });
+    expect(target.acceptFrame(frame(0, 0, [1, 2])).ok).toBe(false);
+    expect(target.isComplete).toBe(false);
   });
   it("rejects end before exact bytes and never returns a partial Blob", () => {
     const target = receiver(2); target.acceptControl(start(2));

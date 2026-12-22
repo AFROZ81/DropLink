@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompletedFileOwner } from "../engine/completedFileOwner";
+import { isValidFileName } from "../model/transferContracts";
+import { validateLinkContent } from "../model/contentValidation";
 import { CompletedFilePanel } from "./CompletedFilePanel";
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -150,6 +152,60 @@ describe("CompletedFilePanel", () => {
     expect(await screen.findByText(/Select the displayed text and copy it manually/)).toBeInTheDocument();
     expect(writeText).toHaveBeenCalledWith("");
     if (prior) Object.defineProperty(navigator, "clipboard", prior); else Reflect.deleteProperty(navigator, "clipboard");
+    owner.dispose();
+  });
+
+  it("renders hostile-looking accepted text literally and keeps valid links inert", async () => {
+    const owner = new CompletedFileOwner();
+    const markup = '<script>synthetic()</script><img src="/never-fetch" onerror="synthetic()"><div onclick="synthetic()">text</div>';
+    const http = "http://example.test/path";
+    const https = "https://example.test/path?query=1#fragment";
+    retainText(owner, "markup", "Text", markup);
+    retainText(owner, "http", "Link", http);
+    retainText(owner, "https", "Link", https);
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response());
+    const prior = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    render(<CompletedFilePanel owner={owner} />);
+    expect(screen.getByText(markup).textContent).toBe(markup);
+    expect(document.querySelectorAll("script, img, div[onclick]")).toHaveLength(0);
+    expect(screen.getByText(http).closest("a")).toBeNull();
+    expect(screen.getByText(https).closest("a")).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Copy text" }));
+    expect(await screen.findByText("Copied.")).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(markup);
+
+    expect(validateLinkContent("javascript:alert(1)").valid).toBe(false);
+    expect(validateLinkContent("data:text/html,<script>synthetic()</script>").valid).toBe(false);
+    expect(validateLinkContent("https://user:pass@example.test/").valid).toBe(false);
+    if (prior) Object.defineProperty(navigator, "clipboard", prior); else Reflect.deleteProperty(navigator, "clipboard");
+    owner.dispose();
+  });
+
+  it("downloads only after an explicit action with neutral MIME and inert accepted filename text", () => {
+    const owner = new CompletedFileOwner();
+    const acceptedMarkupName = "note<svg onload=synthetic()>.txt";
+    expect(isValidFileName(acceptedMarkupName)).toBe(true);
+    for (const forbidden of ["../outside.txt", "folder\\outside.txt", "CON.txt", "bad\u0000name.txt"]) expect(isValidFileName(forbidden)).toBe(false);
+    const token = owner.reserve("session", "named-file", 1, acceptedMarkupName);
+    if (!token) throw new Error("expected reservation");
+    owner.retainReserved(token, { blob: new Blob(["x"]), fileName: acceptedMarkupName, size: 1, chunkCount: 1 }, "Completed");
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:synthetic");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    render(<CompletedFilePanel owner={owner} />);
+    expect(screen.getByText(acceptedMarkupName).textContent).toBe(acceptedMarkupName);
+    expect(document.querySelector("svg[onload]")).toBeNull();
+    expect(create).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expect(create).toHaveBeenCalledOnce();
+    const downloadedBlob = create.mock.calls[0]?.[0] as Blob;
+    expect(downloadedBlob.type).toBe("application/octet-stream");
+    expect(click).toHaveBeenCalledOnce();
     owner.dispose();
   });
 });

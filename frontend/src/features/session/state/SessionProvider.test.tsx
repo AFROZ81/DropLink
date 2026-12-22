@@ -343,13 +343,39 @@ describe("SessionProvider", () => {
 
   it("never writes credentials or other session secrets to browser storage", async () => {
     const localWrite = vi.spyOn(Storage.prototype, "setItem");
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/sessions" ? json(created, 201) : json(status()));
+    const storageRead = vi.spyOn(Storage.prototype, "getItem");
+    const storageKey = vi.spyOn(Storage.prototype, "key");
+    const indexedDbOpen = typeof indexedDB === "undefined" ? null : vi.spyOn(indexedDB, "open");
+    const ticketMarker = "T".repeat(43);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: ticketMarker, expiresAt: "2030-01-01T00:00:30Z" });
+      return json(status());
+    });
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      await (rawOptions as RealtimeOptionsForTest).getFreshTicket();
+      return { connected: false, failure: "connection_failed" };
+    });
     vi.stubGlobal("fetch", fetchMock);
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { await result.current.create(); });
     expect(localWrite).not.toHaveBeenCalled();
+    expect(storageRead).not.toHaveBeenCalled();
+    expect(storageKey).not.toHaveBeenCalled();
+    if (indexedDbOpen) expect(indexedDbOpen).not.toHaveBeenCalled();
     expect(result.current.state).not.toHaveProperty("credential");
     expect(result.current.state).not.toHaveProperty("ticket");
+    const serializedState = JSON.stringify(result.current.state);
+    const credentialMarker = credential;
+    const containsSecret = (value: unknown) => JSON.stringify(value).includes(credentialMarker) || JSON.stringify(value).includes(ticketMarker);
+    expect(containsSecret({ credential: credentialMarker })).toBe(true);
+    expect(containsSecret({ ticket: ticketMarker })).toBe(true);
+    expect(serializedState).not.toContain(credentialMarker);
+    expect(serializedState).not.toContain(ticketMarker);
+    expect(serializedState).not.toContain("sessionStorage");
+    expect(serializedState).not.toContain("localStorage");
+    expect(result.current.state.session).toMatchObject({ pairingCode: "001234" });
   });
 
   it("retains successful bootstrap privately after status failure and supports explicit recovery", async () => {

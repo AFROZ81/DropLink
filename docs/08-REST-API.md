@@ -4,7 +4,7 @@ Version: 0.1 | Status: Implemented local-development API; production deployment 
 
 ## 1. Scope and overview
 
-This document describes the current ASP.NET Core implementation. It covers temporary session creation and joining, participant authentication, status, lifecycle operations, short-lived SignalR connection authentication, best-effort notifications, bounded SDP/ICE signaling metadata, and the in-memory REST transfer coordination API. The frontend owns the peer connection and DataChannel; the backend does not carry or inspect content bytes. Application-level file, text, and link content transfer remains unimplemented.
+This document describes the current ASP.NET Core implementation. It covers temporary session creation and joining, participant authentication, status, lifecycle operations, short-lived SignalR connection authentication, best-effort notifications, bounded SDP/ICE signaling metadata, and the in-memory REST transfer coordination API. The frontend implements file, text and link transfer over the peer WebRTC DataChannel after the existing authorization and receiver-consent flow. The backend coordinates transfer lifecycle and outcomes but does not carry, inspect or permanently store shared content bytes.
 
 Local HTTPS base URL: `https://localhost:5001`. The local HTTP endpoint on port 5000 redirects to HTTPS. Vite development and preview servers proxy same-origin `/api` requests and the WebSocket-only `/hubs/session` endpoint to the HTTPS API; the proxy retains certificate verification and the browser's original `Origin` header. See [Getting started](../README.md#getting-started).
 
@@ -212,7 +212,7 @@ Every protected call is checked against the credential, session membership, part
 
 ## 5. Session lifecycle and deadlines
 
-The implemented session states are `WaitingForPeer`, `AwaitingApproval`, `Connecting`, `Connected`, `Closed`, `Expired`, and `Failed`. An unused code expires five minutes after creation. Approval is limited to 60 seconds and does not extend the code deadline. Connection setup is limited to 30 seconds. Ordinary session inactivity is 15 minutes; read-only status calls do not reset it. Closing, expiry, or failure is terminal. Operation-level deadline checks run even when periodic cleanup has not yet executed. REST transfer admission and lifecycle coordination are implemented; the active-transfer inactivity exemption is therefore exercised by the transfer manager. Peer content transfer remains unimplemented.
+The implemented session states are `WaitingForPeer`, `AwaitingApproval`, `Connecting`, `Connected`, `Closed`, `Expired`, and `Failed`. An unused code expires five minutes after creation. Approval is limited to 60 seconds and does not extend the code deadline. Connection setup is limited to 30 seconds. Ordinary session inactivity is 15 minutes; read-only status calls do not reset it. Closing, expiry, or failure is terminal. Operation-level deadline checks run even when periodic cleanup has not yet executed. REST transfer admission and lifecycle coordination are implemented; the active-transfer inactivity exemption is therefore exercised by the transfer manager. The frontend carries peer content over the WebRTC DataChannel; the backend does not implement or carry peer content.
 
 These defaults preserve the planning baseline; the configurable safety bounds are listed in §8. There is no API route to report `Failed`; failure/expiry is enforced by the session engine. Session state is held in a single backend process. Restart invalidates all sessions and requires new pairing.
 

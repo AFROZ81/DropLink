@@ -33,15 +33,27 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET") return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin || url.search || url.hash || request.credentials === "include" || request.headers.has("authorization") || request.headers.has("cookie")) return;
+  const isApplicationNavigation = request.mode === "navigate" && APP_ROUTES.has(url.pathname);
+  if (url.origin !== self.location.origin || url.search || url.hash ||
+      (request.credentials === "include" && !isApplicationNavigation) ||
+      request.headers.has("authorization") || request.headers.has("cookie")) return;
   if (request.mode === "navigate") {
     if (!APP_ROUTES.has(url.pathname)) return;
     event.respondWith((async () => {
       try { return await fetch(request); }
-      catch { return (await caches.open(CACHE_NAME)).match(OFFLINE_PATH) || Response.error(); }
+      catch {
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          return (await cache.match(OFFLINE_PATH)) ?? Response.error();
+        } catch { return Response.error(); }
+      }
     })());
     return;
   }
   if (!ASSETS.includes(url.pathname)) return;
-  event.respondWith((async () => (await caches.open(CACHE_NAME)).match(new Request(url.href, { method: "GET", credentials: "omit" })) || fetch(request))());
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const cachedResponse = await cache.match(new Request(url.href, { method: "GET", credentials: "omit" }));
+    return cachedResponse ?? fetch(request);
+  })());
 });

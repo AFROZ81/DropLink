@@ -46,17 +46,33 @@ describe("SessionEntry", () => {
     vi.stubGlobal("RTCPeerConnection", undefined);
     render(<SessionEntry state={createInitialSessionState()} />);
 
-    expect(screen.getByRole("alert")).toHaveTextContent(/supports WebRTC/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/WebRTC/);
     expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Create session" })).toHaveAccessibleDescription(/supports WebRTC/i);
-    expect(screen.getByRole("button", { name: "Join session" })).toHaveAccessibleDescription(/supports WebRTC/i);
+    expect(screen.getByRole("button", { name: "Create session" })).toHaveAccessibleDescription(/WebRTC/);
+    expect(screen.getByRole("button", { name: "Join session" })).toHaveAccessibleDescription(/WebRTC/);
 
     fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "001234" } });
     fireEvent.submit(screen.getByLabelText("Pairing code").closest("form")!);
 
     expect(create).not.toHaveBeenCalled();
     expect(join).not.toHaveBeenCalled();
+  });
+
+  it("blocks session entry when Fetch is unavailable", () => {
+    vi.stubGlobal("fetch", undefined);
+    render(<SessionEntry state={createInitialSessionState()} />);
+    expect(screen.getByRole("alert")).toHaveTextContent(/Fetch requests/);
+    expect(screen.getByRole("button", { name: "Create session" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Join session" })).toBeDisabled();
+  });
+
+  it("does not block session entry when only the optional File constructor is unavailable", () => {
+    vi.stubGlobal("File", undefined);
+    render(<SessionEntry state={createInitialSessionState()} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create session" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Join session" })).toBeEnabled();
   });
 
   it.each(["12345", "1234567", "12a456", "１２３４５６"]) ("rejects invalid code %s accessibly", (value) => {
