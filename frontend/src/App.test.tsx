@@ -27,7 +27,8 @@ afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe("App", () => {
   it("renders the DropLink heading and tagline", () => {
-    render(<App />);
+    window.history.replaceState({ retained: true }, "", "/?source=test#join=001234");
+    render(<StrictMode><App /></StrictMode>);
 
     expect(
       screen.getByRole("heading", {
@@ -41,6 +42,11 @@ describe("App", () => {
     expect(screen.getByText("Share files, text and links between connected devices.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create session" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Join session" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Pairing code")).toHaveValue("001234");
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe("/?source=test");
+    expect(window.history.state).toEqual({ retained: true });
+    expect(realtimeMock.start).not.toHaveBeenCalled();
+    window.history.replaceState(null, "", "/");
     expect(screen.getByRole("list", { name: "How DropLink works" })).toBeInTheDocument();
     expect(screen.getByText("Backend status has not been checked.")).toBeInTheDocument();
   });

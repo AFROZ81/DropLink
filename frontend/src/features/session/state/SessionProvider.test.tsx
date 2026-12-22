@@ -95,6 +95,13 @@ interface RealtimeOptionsForTest {
 }
 
 describe("SessionProvider", () => {
+  it("exposes a render-safe queue contract and rejects queue files before an approved connected generation", () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+    expect(result.current.fileQueue).toMatchObject({ status: "Empty", itemCount: 0 });
+    expect(result.current.addFilesToQueue?.([new File([], "queued.bin")])).toEqual({ kind: "rejected", reason: "stale_binding" });
+    expect(JSON.stringify(result.current.fileQueue)).not.toContain("File");
+  });
+
   it("reconciles create before publishing authoritative state and never exposes the primary credential", async () => {
     const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -153,6 +160,13 @@ describe("SessionProvider", () => {
     pendingReport.resolve(json(status({ status: "Connecting", revision: 3 })));
     await waitFor(() => expect(result.current.state.session?.status).toBe("Connected"));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    let addResult: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
+    act(() => { addResult = result.current.addFilesToQueue?.([new File(["x"], "queued.bin")]); });
+    expect(addResult?.kind).toBe("added");
+    expect(result.current.selectTransferFile?.(new File(["y"], "other.bin"))).toBe(false);
+    await act(async () => { expect(await result.current.requestTransfer?.()).toBe(false); });
+    expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "POST" && String(url).includes("/transfers"))).toHaveLength(0);
   });
 
   it("reconciles an ambiguous readiness report once and closes instead of retrying", async () => {

@@ -4,7 +4,7 @@ import { sessionErrorMessage } from "../components/sessionErrorMessage";
 import { useSession } from "../state/useSession";
 import { hasRequiredWebRtcCapabilities } from "../../webrtc/model/browserCapabilities";
 
-interface SessionEntryProps { state: SessionState; }
+interface SessionEntryProps { state: SessionState; initialPairingCode?: string | null; }
 
 const outcomeMessages = {
   pairing_rejected: "The creator declined this pairing request.",
@@ -17,10 +17,10 @@ const outcomeMessages = {
   session_unavailable: "The session is no longer available. Start a new session to continue.",
 } as const;
 
-export function SessionEntry({ state }: SessionEntryProps) {
+export function SessionEntry({ state, initialPairingCode = null }: SessionEntryProps) {
   const { create, join, dismissOutcome } = useSession();
   const webRtcCapabilitiesAvailable = hasRequiredWebRtcCapabilities();
-  const [code, setCode] = useState("");
+  const [code, setCode] = useState(() => initialPairingCode ?? "");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [activeAction, setActiveAction] = useState<"create" | "join" | null>(null);
   const busy = activeAction !== null || state.pendingOperations.length > 0;

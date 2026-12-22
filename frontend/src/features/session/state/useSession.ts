@@ -3,6 +3,7 @@ import type { SessionState } from "../model/sessionState";
 import type { TransferState } from "../../transfer/model/transferState";
 import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionSignalingEvent, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
 import type { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
+import type { FileQueueAddResult, FileQueueSnapshot } from "../../transfer/model/fileQueueState";
 
 export type SessionSignalingHandoffFailure =
   | "early_offer_expired"
@@ -23,6 +24,15 @@ export interface SessionContextValue {
   state: SessionState;
   transferState?: TransferState;
   completedFileOwner?: CompletedFileOwner;
+  fileQueue?: FileQueueSnapshot;
+  addFilesToQueue?(files: readonly File[]): FileQueueAddResult;
+  removeQueuedFile?(itemId: string): boolean;
+  startFileQueue?(): Promise<boolean>;
+  continueFileQueue?(): Promise<boolean>;
+  cancelRemainingFiles?(): boolean;
+  discardFileQueue?(): boolean;
+  clearFileQueue?(): boolean;
+  reconcileFileQueue?(): Promise<boolean>;
   selectTransferFile?(file: File | null): boolean;
   selectTransferText?(kind: "Text" | "Link", value: string): boolean;
   requestTransfer?(): Promise<boolean>;

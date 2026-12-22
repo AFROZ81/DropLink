@@ -22,6 +22,7 @@ import { WebRtcSessionController } from "../../webrtc/connection/webrtcSessionCo
 import type { WebRtcSessionIdentity } from "../../webrtc/model/webrtcContracts";
 import { TransferCoordinator, type TransferAuthorizationCapability } from "../../transfer/state/transferCoordinator";
 import { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
+import { SequentialFileQueue } from "../../transfer/state/sequentialFileQueue";
 
 interface ActiveOperation { id: number; generation: number; kind: SessionOperation; controller: AbortController; }
 interface RealtimeWork { key: string; serial: number; controller: AbortController; promise: Promise<boolean>; }
@@ -87,6 +88,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [completedFileOwner] = useState(() => new CompletedFileOwner());
   const completedOwnerLifecycle = useRef(0);
   const transferState = useSyncExternalStore(transferCoordinator.subscribe, transferCoordinator.getSnapshot, transferCoordinator.getSnapshot);
+  const [sequentialFileQueue] = useState(() => new SequentialFileQueue(transferCoordinator));
+  const fileQueue = useSyncExternalStore(sequentialFileQueue.subscribe, sequentialFileQueue.getSnapshot, sequentialFileQueue.getSnapshot);
+  const fileQueueLifecycle = useRef(0);
 
   const clearSignalingHandoff = useCallback(() => {
     if (earlySignalingHandoff.current) clearTimeout(earlySignalingHandoff.current.timer);
@@ -124,6 +128,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const invalidateOperations = useCallback((newGeneration: number) => {
+    sequentialFileQueue.invalidateCurrent();
     transferCoordinator.reset();
     for (const operation of active.current.values()) operation.controller.abort();
     active.current.clear();
@@ -140,9 +145,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     lastRealtimeRevision.current = 0;
     latestRealtimeNotification.current = null;
     reconciliationQueue.current = { revision: null, force: false, running: false };
-  }, [cancelRealtimeAttempt, clearSignalingHandoff, transferCoordinator]);
+  }, [cancelRealtimeAttempt, clearSignalingHandoff, sequentialFileQueue, transferCoordinator]);
 
   const clearSensitiveSession = useCallback((error: SessionApiError["kind"] | null, preserveTerminal = false, outcome?: SessionOutcome | null) => {
+    sequentialFileQueue.invalidateCurrent();
     transferCoordinator.reset();
     cancelRealtimeAttempt();
     clearSignalingHandoff();
@@ -160,7 +166,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     reconciliationQueue.current = { revision: null, force: false, running: false };
     if (preserveTerminal) dispatch({ type: "credentialsCleared", generation: generationRef.current, preserveTerminal: true, outcome });
     else dispatch({ type: "sessionInvalidated", generation: generationRef.current, error, outcome });
-  }, [cancelRealtimeAttempt, clearSignalingHandoff, dispatch, transferCoordinator]);
+  }, [cancelRealtimeAttempt, clearSignalingHandoff, dispatch, sequentialFileQueue, transferCoordinator]);
 
   useEffect(() => {
     mounted.current = true;
@@ -338,6 +344,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       queueMicrotask(() => { if (completedOwnerLifecycle.current === token) completedFileOwner.dispose(); });
     };
   }, [completedFileOwner]);
+
+  useEffect(() => {
+    fileQueueLifecycle.current += 1;
+    return () => {
+      const token = ++fileQueueLifecycle.current;
+      queueMicrotask(() => { if (fileQueueLifecycle.current === token) sequentialFileQueue.dispose(); });
+    };
+  }, [sequentialFileQueue]);
 
   const isRealtimeAttemptCurrent = useCallback((generation: number, sessionId: string, participantId: string, serial: number, key: string) => {
     const current = stateRef.current.session;
@@ -675,12 +689,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (state.session?.status === "Connected" && state.session.permission === "Approved" && !state.session.reconciliationRequired) {
+      sequentialFileQueue.bind({ sessionId: state.session.sessionId, participantId: state.session.participantId, generation: state.generation });
       transferCoordinator.bind();
     } else {
+      sequentialFileQueue.bind(null);
       transferCoordinator.reset();
     }
   }, [state.generation, state.session?.sessionId, state.session?.participantId, state.session?.status,
-    state.session?.permission, state.session?.reconciliationRequired, state.webRtc, state.signalR, transferCoordinator]);
+    state.session?.permission, state.session?.reconciliationRequired, state.webRtc, state.signalR, sequentialFileQueue, transferCoordinator]);
 
   useEffect(() => {
     const handoff = earlySignalingHandoff.current;
@@ -1092,9 +1108,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     state,
     transferState,
     completedFileOwner,
-    selectTransferFile: (file) => transferCoordinator.selectFile(file),
-    selectTransferText: (kind, value) => transferCoordinator.selectText(kind, value),
-    requestTransfer: () => transferCoordinator.requestTransfer(),
+    fileQueue,
+    addFilesToQueue: (files) => sequentialFileQueue.add(files),
+    removeQueuedFile: (itemId) => sequentialFileQueue.remove(itemId),
+    startFileQueue: () => sequentialFileQueue.start(),
+    continueFileQueue: () => sequentialFileQueue.continue(),
+    cancelRemainingFiles: () => sequentialFileQueue.cancelRemaining(),
+    discardFileQueue: () => sequentialFileQueue.discard(),
+    clearFileQueue: () => sequentialFileQueue.clearResolved(),
+    reconcileFileQueue: () => sequentialFileQueue.reconcile(),
+    selectTransferFile: (file) => !sequentialFileQueue.ownsOutgoingWorkflow() && transferCoordinator.selectFile(file),
+    selectTransferText: (kind, value) => !sequentialFileQueue.ownsOutgoingWorkflow() && transferCoordinator.selectText(kind, value),
+    requestTransfer: () => sequentialFileQueue.ownsOutgoingWorkflow() ? Promise.resolve(false) : transferCoordinator.requestTransfer(),
     acceptTransfer: () => transferCoordinator.accept(),
     rejectTransfer: () => transferCoordinator.reject(),
     cancelTransfer: () => transferCoordinator.cancel(),

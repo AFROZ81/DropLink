@@ -1,11 +1,14 @@
-import { useEffect, useState, useSyncExternalStore, type ChangeEvent } from "react";
-import { isValidFileName, type TransferSnapshot } from "../model/transferContracts";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import type { TransferSnapshot } from "../model/transferContracts";
 import { validateLinkContent, validateTextContent } from "../model/contentValidation";
 import type { TransferState } from "../model/transferState";
 import { useSession } from "../../session/state/useSession";
+import { FileQueuePanel } from "./FileQueuePanel";
 
 export function TransferPanel() {
-  const { state, transferState, completedFileOwner, selectTransferFile, selectTransferText, requestTransfer, acceptTransfer, rejectTransfer, cancelTransfer, refreshTransfer } = useSession();
+  const { state, transferState, completedFileOwner, fileQueue, addFilesToQueue, removeQueuedFile, startFileQueue, continueFileQueue,
+    cancelRemainingFiles, discardFileQueue, clearFileQueue, reconcileFileQueue, selectTransferFile, selectTransferText, requestTransfer,
+    acceptTransfer, rejectTransfer, cancelTransfer, refreshTransfer } = useSession();
   useSyncExternalStore(completedFileOwner?.subscribe ?? noopSubscribe, completedFileOwner?.getSnapshot ?? noCompletedFile, completedFileOwner?.getSnapshot ?? noCompletedFile);
   const [now, setNow] = useState(() => Date.now());
   const [mode, setMode] = useState<"File" | "Text" | "Link">("File");
@@ -28,17 +31,13 @@ export function TransferPanel() {
 
   if (!session || session.status !== "Connected" || session.permission !== "Approved") return null;
 
-  const selected = transferState?.selectedFile;
   const validation = mode === "Text" ? validateTextContent(draft) : mode === "Link" ? validateLinkContent(draft) : null;
   const busy = transferState?.mutation !== undefined && transferState.mutation !== "none";
   const cancellationPending = transferState?.mutation === "cancel";
-  const handleFile = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.item(0) ?? null;
-    if (file && !isValidFileName(file.name)) { selectTransferFile?.(file); event.currentTarget.value = ""; return; }
-    selectTransferFile?.(file);
-    event.currentTarget.value = "";
-  };
   const terminal = transfer && ["Completed", "Rejected", "Cancelled", "Failed"].includes(transfer.status);
+  const queueSnapshot = fileQueue;
+  const queueOwned = !!queueSnapshot && queueSnapshot.status !== "Empty" && queueSnapshot.status !== "Invalidated";
+  const showFileQueue = !!queueSnapshot && queueSnapshot.status !== "Invalidated" && (queueOwned || (mode === "File" && (!transfer || terminal)));
   return (
     <section aria-labelledby="transfer-heading" className="dl-transfer-card mx-auto mt-6 max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
       <h2 id="transfer-heading" className="text-xl font-semibold text-slate-950">Share content</h2>
@@ -48,16 +47,12 @@ export function TransferPanel() {
       {!transfer || terminal ? <div className="mt-4 space-y-3">
         {terminal ? <p role="status" className="text-sm text-slate-700">{terminalMessage(transfer)}</p> : null}
         <div aria-label="Content type" className="flex flex-wrap gap-2">{(["File", "Text", "Link"] as const).map((choice) =>
-          <button key={choice} type="button" aria-pressed={mode === choice} disabled={busy} onClick={() => { setMode(choice); selectTransferFile?.(null); }}
+          <button key={choice} type="button" aria-pressed={mode === choice} disabled={busy || (queueOwned && choice !== "File")}
+            title={queueOwned && choice !== "File" ? "Clear the file batch before starting a separate text or link request." : undefined}
+            onClick={() => { setMode(choice); if (choice !== "File") selectTransferFile?.(null); }}
             className={`rounded-lg border px-3 py-2 text-sm font-semibold ${mode === choice ? "border-blue-700 bg-blue-50 text-blue-800" : "border-slate-300 text-slate-700"}`}>{choice}</button>)}</div>
-        {mode === "File" ? <>
-        <label className="block text-sm font-medium text-slate-700" htmlFor="transfer-file">Choose one file</label>
-        <input id="transfer-file" type="file" disabled={busy} onChange={handleFile} className="block w-full text-sm text-slate-700 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-4 file:py-2 file:font-semibold file:text-blue-700" />
-        {selected ? <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3">
-          <p className="min-w-0 break-words text-sm text-slate-800">{selected.name} <span className="text-slate-500">({formatBytes(selected.size)})</span></p>
-          <button type="button" onClick={() => selectTransferFile?.(null)} disabled={busy} className="shrink-0 rounded px-2 py-1 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50">Remove file</button>
-        </div> : null}
-        </> : <>
+        {queueOwned ? <p className="text-sm text-[var(--muted)]">Clear the file batch before starting a separate text or link request. Incoming requests and active-transfer controls remain available.</p> : null}
+        {mode !== "File" ? <>
           <label className="block text-sm font-medium text-slate-700" htmlFor="transfer-text">{mode === "Text" ? "Text to share" : "HTTP or HTTPS link"}</label>
           {mode === "Text" ? <textarea id="transfer-text" disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} rows={6} maxLength={10_001}
             className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" /> :
@@ -65,11 +60,13 @@ export function TransferPanel() {
               className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" />}
           <p className="text-xs text-slate-600">Text size: {draft.length} / 10,000 units · {new TextEncoder().encode(draft).byteLength} / 30,000 bytes</p>
           {validation?.valid === false ? <p role="alert" className="text-sm text-amber-800">{validation.reason === "too_long" ? "Content exceeds the allowed size." : validation.reason === "malformed_unicode" ? "Content contains invalid Unicode." : "Enter a valid absolute HTTP or HTTPS URL."}</p> : null}
-        </>}
+        </> : null}
+        {mode !== "File" ? <>
         {transferState?.localTransportReady ? null : <p className="text-sm text-amber-800">The peer connection is not ready for a new request.</p>}
-        <button type="button" onClick={() => { if (mode !== "File" && !selectTransferText?.(mode, draft)) return; void requestTransfer?.(); }} disabled={(mode === "File" ? !selected : validation?.valid !== true) || !transferState?.localTransportReady || busy ||
+        <button type="button" onClick={() => { if (!selectTransferText?.(mode, draft)) return; void requestTransfer?.(); }} disabled={validation?.valid !== true || !transferState?.localTransportReady || busy || queueOwned ||
           transferState?.admissionSequence === null || transferState?.sessionRevision === null}
           className="w-full rounded-lg bg-blue-700 px-4 py-3 font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50">{busy && transferState?.mutation === "admission" ? "Requesting…" : "Request transfer"}</button>
+        </> : null}
       </div> : null}
       {pending ? <div className="mt-4 space-y-3">
         <p role="status" className="text-sm text-slate-700">Waiting for the other participant to respond to your {transfer.metadata.kind.toLowerCase()} request ({formatBytes(transfer.metadata.declaredBytes)}).</p>
@@ -84,6 +81,10 @@ export function TransferPanel() {
           <p className="text-sm text-slate-700">Transfer status: {transfer.status}.</p>}
         <button type="button" onClick={() => void cancelTransfer?.()} disabled={cancellationPending} className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50">{cancellationPending ? "Cancelling transfer..." : "Cancel transfer"}</button>
       </div> : null}
+      {showFileQueue && queueSnapshot ? <FileQueuePanel snapshot={queueSnapshot} addFiles={addFilesToQueue ?? (() => ({ kind: "rejected", reason: "stale_binding" }))}
+        remove={removeQueuedFile ?? (() => false)} start={startFileQueue ?? (async () => false)} continueQueue={continueFileQueue ?? (async () => false)}
+        cancelRemaining={cancelRemainingFiles ?? (() => false)} discard={discardFileQueue ?? (() => false)} clear={clearFileQueue ?? (() => false)}
+        reconcile={reconcileFileQueue ?? (async () => false)} disabled={busy} activeTransferStatus={transfer?.status ?? null} /> : null}
       <button type="button" onClick={() => void refreshTransfer?.()} disabled={transferState?.reconciling} className="mt-4 rounded px-2 py-1 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50">Refresh transfer status</button>
     </section>
   );

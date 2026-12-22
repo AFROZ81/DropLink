@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import BackendHealthStatus from "./features/backendHealth/BackendHealthStatus";
 import { CreatorWaiting } from "./features/session/pairing/CreatorWaiting";
 import { JoinerWaiting } from "./features/session/pairing/JoinerWaiting";
@@ -14,9 +14,15 @@ import { ThemeProvider } from "./features/theme/ThemeProvider";
 import { ThemeSelector } from "./features/theme/ThemeSelector";
 import { DropLinkBrand } from "./shared/branding/DropLinkBrand";
 import { NetworkHint } from "./shared/ui/NetworkHint";
+import { PairingFragmentConsumer } from "./features/session/pairing/pairingUrl";
+
+const pairingFragmentConsumer = new PairingFragmentConsumer();
 
 function SessionExperience() {
   const { state, completedFileOwner } = useSession();
+  const [initialPairing] = useState(() => state.session === null
+    ? { code: pairingFragmentConsumer.consume(window.location, window.history), generation: state.generation }
+    : null);
   const session = state.session;
   const viewKey = session
     ? `${session.sessionId}:${session.status}:${session.pendingParticipantId ?? ""}:${session.reconciliationRequired}`
@@ -38,7 +44,7 @@ function SessionExperience() {
 
   return (
     <>
-      {session === null ? <SessionEntry state={state} /> : null}
+      {session === null ? <SessionEntry state={state} initialPairingCode={initialPairing?.generation === state.generation ? initialPairing.code : null} /> : null}
       {creatorWaiting ? <CreatorWaiting state={state} /> : null}
       {joinerWaiting ? <JoinerWaiting state={state} /> : null}
       {creatorApproval && session?.pendingParticipantId ? <PeerApproval key={session.pendingParticipantId}

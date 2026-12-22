@@ -7,6 +7,10 @@ import type { TransferState } from "../model/transferState";
 import type { TransferSnapshot } from "../model/transferContracts";
 import { TransferPanel } from "./TransferPanel";
 import { CompletedFileOwner } from "../engine/completedFileOwner";
+import type { FileQueueSnapshot } from "../model/fileQueueState";
+
+const emptyQueue: FileQueueSnapshot = { status: "Empty", items: [], itemCount: 0, totalDeclaredBytes: 0, completedCount: 0,
+  unsuccessfulCount: 0, queuedCount: 0, activeItemId: null, pendingAdmissionItemId: null, uncertainItemId: null, stopAdvancement: false, pauseReason: null };
 
 function renderPanel(overrides: Partial<SessionContextValue> = {}) {
   const state = createInitialSessionState();
@@ -18,7 +22,10 @@ function renderPanel(overrides: Partial<SessionContextValue> = {}) {
     admissionSequence: 1, sessionRevision: 3, selectedFile: { name: "photo.png", size: 0, mimeHint: null } },
     completedFileOwner: new CompletedFileOwner(), close: vi.fn(async () => true), reset: vi.fn(), create: vi.fn(async () => true), join: vi.fn(async () => true), refreshStatus: vi.fn(async () => true),
     approvePending: vi.fn(async () => true), rejectPending: vi.fn(async () => true), withdraw: vi.fn(async () => true), reconnectRealtime: vi.fn(async () => true),
-    dismissOutcome: vi.fn(), ...overrides };
+    dismissOutcome: vi.fn(), fileQueue: emptyQueue, addFilesToQueue: vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map((_, index) => `item-${index}`), skippedDuplicates: 0 })),
+    removeQueuedFile: vi.fn(() => true), startFileQueue: vi.fn(async () => true), continueFileQueue: vi.fn(async () => true),
+    cancelRemainingFiles: vi.fn(() => true), discardFileQueue: vi.fn(() => true), clearFileQueue: vi.fn(() => true), reconcileFileQueue: vi.fn(async () => true),
+    ...overrides };
   return render(<SessionContext.Provider value={context}><TransferPanel /></SessionContext.Provider>);
 }
 function retainForTest(owner: CompletedFileOwner, transferId: string, fileName: string) {
@@ -41,13 +48,66 @@ function activeTransferState(role: "sender" | "receiver", totalBytes: number, lo
 }
 
 describe("TransferPanel", () => {
-  it("offers accessible file selection and an explicit request action", () => {
+  it("offers accessible multiple-file selection and does not start sharing on selection", () => {
     const requestTransfer = vi.fn(async () => true);
-    renderPanel({ requestTransfer });
-    expect(screen.getByLabelText("Choose one file")).toBeInTheDocument();
-    expect(screen.getByText(/photo\.png/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Request transfer" }));
-    expect(requestTransfer).toHaveBeenCalledOnce();
+    const addFilesToQueue = vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map(() => "queue-one"), skippedDuplicates: 0 }));
+    renderPanel({ requestTransfer, addFilesToQueue });
+    const picker = screen.getByLabelText("Choose files");
+    expect(picker).toHaveAttribute("multiple");
+    fireEvent.change(picker, { target: { files: [new File(["one"], "one.txt"), new File(["two"], "two.txt")] } });
+    expect(addFilesToQueue).toHaveBeenCalledOnce();
+    expect(addFilesToQueue.mock.calls[0]?.[0]).toHaveLength(2);
+    expect(requestTransfer).not.toHaveBeenCalled();
+  });
+
+  it("passes all valid dropped files atomically to the queue action without starting sharing", () => {
+    const first = new File(["hello"], "drop.txt", { type: "text/plain" });
+    const second = new File(["world"], "drop.txt", { type: "text/plain" });
+    const addFilesToQueue = vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map((_, index) => `queue-${index}`), skippedDuplicates: 0 }));
+    const requestTransfer = vi.fn(async () => true);
+    renderPanel({ addFilesToQueue, requestTransfer });
+    const zone = screen.getByTestId("file-dropzone");
+    fireEvent.drop(zone, { dataTransfer: { types: ["Files"], items: [first, second].map((file) => ({ kind: "file", getAsFile: () => file })), files: [first, second] } });
+    expect(addFilesToQueue).toHaveBeenCalledOnce();
+    expect(addFilesToQueue.mock.calls[0]?.[0]).toEqual([first, second]);
+    expect(requestTransfer).not.toHaveBeenCalled();
+  });
+
+  it("preserves the existing queue when an atomic addition is rejected", () => {
+    const first = new File(["one"], "one.txt"); const second = new File(["two"], "two.txt");
+    const existing: FileQueueSnapshot = { ...emptyQueue, status: "Ready", items: [{ id: "existing-id", fileName: "already.txt", size: 4, mimeHint: null, status: "Queued" }],
+      itemCount: 1, totalDeclaredBytes: 4, queuedCount: 1 };
+    const addFilesToQueue = vi.fn((files: readonly File[]) => { void files.length; return { kind: "rejected" as const, reason: "too_many_items" as const }; });
+    renderPanel({ fileQueue: existing, addFilesToQueue });
+    fireEvent.drop(screen.getByTestId("file-dropzone"), { dataTransfer: { types: ["Files"],
+      items: [{ kind: "file", getAsFile: () => first }, { kind: "file", getAsFile: () => second }], files: [first, second] } });
+    expect(addFilesToQueue).toHaveBeenCalledOnce();
+    expect(screen.getByText("already.txt")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("A batch can contain up to 5 files. Nothing was added.");
+  });
+
+  it("keeps the drop target active across nested drag events without visual flicker", () => {
+    renderPanel();
+    const zone = screen.getByTestId("file-dropzone");
+    const dataTransfer = { types: ["Files"], items: [{ kind: "file", getAsFile: () => new File([], "nested.txt") }], files: [] };
+    fireEvent.dragEnter(zone, { dataTransfer }); fireEvent.dragEnter(zone, { dataTransfer });
+    expect(zone).toHaveAttribute("data-drag-active", "true");
+    fireEvent.dragLeave(zone, { dataTransfer });
+    expect(zone).toHaveAttribute("data-drag-active", "true");
+    fireEvent.dragLeave(zone, { dataTransfer });
+    expect(zone).toHaveAttribute("data-drag-active", "false");
+  });
+
+  it("prevents file-drop navigation and disables selection while busy", () => {
+    const file = new File(["hello"], "drop.txt"); const addFilesToQueue = vi.fn();
+    const transferState = { ...createInitialTransferState(), mutation: "admission" as const };
+    renderPanel({ transferState, addFilesToQueue });
+    const zone = screen.getByTestId("file-dropzone");
+    const dataTransfer = { types: ["Files"], items: [{ kind: "file", getAsFile: () => file }], files: [file] };
+    fireEvent.dragEnter(zone, { dataTransfer });
+    fireEvent.drop(zone, { dataTransfer });
+    expect(addFilesToQueue).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Choose files")).toBeDisabled();
   });
 
   it("offers explicit text and link sharing with concise size guidance", () => {
@@ -81,6 +141,23 @@ describe("TransferPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reject request" }));
     expect(acceptTransfer).toHaveBeenCalledOnce(); expect(rejectTransfer).toHaveBeenCalledOnce();
     expect(screen.getByText(/Respond within/)).toBeInTheDocument();
+  });
+
+  it("keeps incoming consent available while an outgoing file queue exists", () => {
+    const incoming = { ...createInitialTransferState(), snapshot: { sessionId: "11111111-1111-4111-8111-111111111111", transferId: "22222222-2222-4222-8222-222222222222",
+      senderParticipantId: "44444444-4444-4444-8444-444444444444", receiverParticipantId: "33333333-3333-4333-8333-333333333333",
+      metadata: { kind: "File" as const, declaredBytes: 0, fileName: "incoming-empty.bin", mimeHint: null, utf16CodeUnits: null, utf8PayloadBytes: null },
+      status: "Requested" as const, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", consentDeadline: new Date(Date.now() + 60_000).toISOString(),
+      acceptedAt: null, verificationDeadline: null, acknowledgementDeadline: null, reconciliationDeadline: null, receivedBytes: 0, transferRevision: 1, sessionRevision: 4,
+      terminalReason: null, receiverReportedSuccess: false, senderReportedSuccess: false } };
+    const localQueue: FileQueueSnapshot = { ...emptyQueue, status: "Ready", items: [{ id: "local-item-id", fileName: "local.bin", size: 4, mimeHint: null, status: "Queued" }],
+      itemCount: 1, queuedCount: 1, totalDeclaredBytes: 4 };
+    const acceptTransfer = vi.fn(async () => true);
+    renderPanel({ transferState: incoming, fileQueue: localQueue, acceptTransfer });
+    expect(screen.getByText("local.bin")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept request" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Accept request" }));
+    expect(acceptTransfer).toHaveBeenCalledOnce();
   });
 
   it("shows sanitized rate-limit guidance without technical request diagnostics", () => {
@@ -120,7 +197,7 @@ describe("TransferPanel", () => {
     ];
     for (const [status, message] of outcomes) {
       const view = renderPanel({ transferState: activeTransferState("sender", 10, 10, "finalizing", status) });
-      expect(screen.getByRole("status")).toHaveTextContent(message);
+      expect(screen.getAllByRole("status").some((element) => element.textContent?.includes(message))).toBe(true);
       view.unmount();
     }
   });
@@ -148,7 +225,10 @@ describe("TransferPanel", () => {
     const fullOwner = new CompletedFileOwner();
     for (let index = 0; index < 5; index += 1) retainForTest(fullOwner, `full-${index}`, `full-${index}.bin`);
     const requestTransfer = vi.fn(async () => true);
-    renderPanel({ completedFileOwner: fullOwner, requestTransfer });
+    const selectTransferText = vi.fn(() => true);
+    renderPanel({ completedFileOwner: fullOwner, requestTransfer, selectTransferText });
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    fireEvent.change(screen.getByLabelText("Text to share"), { target: { value: "hello" } });
     fireEvent.click(screen.getByRole("button", { name: "Request transfer" })); expect(requestTransfer).toHaveBeenCalledOnce();
     fullOwner.dispose();
   });

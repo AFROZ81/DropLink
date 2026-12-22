@@ -6,6 +6,7 @@ import type { DataChannelTransportMessage } from "../transport/dataChannelTransp
 import { CompletedFileOwner } from "../engine/completedFileOwner";
 import { decodeDataChannelMessage } from "../protocol/protocolValidation";
 import type { TransferControlMessage } from "../protocol/transferControlMessages";
+import type { FileQueueBinding } from "../model/fileQueueState";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const transferId = "22222222-2222-4222-8222-222222222222";
@@ -27,6 +28,184 @@ function retainSynthetic(owner: CompletedFileOwner, transferId: string, fileName
 afterEach(() => vi.unstubAllGlobals());
 
 describe("TransferCoordinator", () => {
+  it("returns the exact identity from the queue admission POST and binds operation metadata", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const queued = { ...snapshot, transferId: queuedTransferId, metadata: { ...snapshot.metadata, declaredBytes: 3, fileName: "queued.bin" }, sessionRevision: 9 };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation()))
+      .mockResolvedValueOnce(response({ transfer: queued, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().sessionRevision).toBe(8));
+    const binding: FileQueueBinding = { sessionId, participantId, generation: 1 };
+    const selected = new File(["abc"], "queued.bin");
+    const result = await coordinator.requestFileTransferWithIdentity(selected, binding);
+    expect(result).toMatchObject({ kind: "admitted", sessionId, participantId, generation: 1, admissionSequence: 1,
+      expectedSessionRevision: 8, transferId: queuedTransferId, transferRevision: 1 });
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ kind: "File", fileName: "queued.bin", declaredBytes: 3,
+      admissionSequence: 1, expectedSessionRevision: 8 });
+    expect(JSON.stringify(result)).not.toContain("private");
+    coordinator.dispose();
+  });
+
+  it("keeps the queued File bound through admission and sends its bytes only after receiver acceptance", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const selected = new File([new Uint8Array([7, 8, 9])], "queued.bin", { type: "application/octet-stream" });
+    const requested = { ...snapshot, transferId: queuedTransferId,
+      metadata: { ...snapshot.metadata, declaredBytes: selected.size, fileName: selected.name, mimeHint: selected.type }, sessionRevision: 9 };
+    const accepted = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+    const transferring = { ...accepted, status: "Transferring", transferRevision: 3, sessionRevision: 11 };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation()))
+      .mockResolvedValueOnce(response({ transfer: requested, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201))
+      .mockResolvedValueOnce(response({ transfer: accepted, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 10 }))
+      .mockResolvedValueOnce(response({ transfer: transferring, nextAdmissionSequence: 2, nextOperationSequence: 2, sessionRevision: 11, replayed: false }));
+    vi.stubGlobal("fetch", fetchMock);
+    let capability: TransferAuthorizationCapability | null = null;
+    let receiveMessage: ((message: DataChannelTransportMessage) => void) | null = null;
+    const controls: string[] = [];
+    const frames: Uint8Array[] = [];
+    const controlPermission = (message: TransferControlMessage): Parameters<TransferAuthorizationCapability["allows"]>[0] => {
+      switch (message.type) {
+        case "start": return "control:start";
+        case "end": return "control:end";
+        case "completion-ack": return "control:completion-ack";
+        case "receiver-ready": return "control:receiver-ready";
+        case "cancel": return "control:cancel";
+        case "failure": return "control:failure";
+      }
+    };
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      onAuthorization: (value) => { capability = value; },
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (listener) => { receiveMessage = listener; return () => { receiveMessage = null; }; },
+        sendControl: async (message) => {
+          controls.push(message.type);
+          const permitted = capability?.allows(controlPermission(message)) ?? false;
+          if (permitted && message.type === "start") setTimeout(() => receiveMessage?.({ kind: "control",
+            message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } }), 0);
+          return permitted ? { sent: true as const } : { sent: false as const, failure: "unauthorized" as const };
+        },
+        sendFrame: async (frame) => {
+          if (!(capability?.allows("binary") ?? false)) return { sent: false as const, failure: "unauthorized" as const };
+          frames.push(frame.payload);
+          return { sent: true as const };
+        } }) });
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+
+    const binding: FileQueueBinding = { sessionId, participantId, generation: 1 };
+    const admission = await coordinator.requestFileTransferWithIdentity(selected, binding);
+    expect(admission).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    expect(coordinator.getSnapshot().selectedFile).toMatchObject({ name: selected.name, size: selected.size });
+    expect(controls).toEqual([]);
+    expect(frames).toEqual([]);
+
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(frames.length).toBeGreaterThan(0));
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Transferring");
+    expect(controls[0]).toBe("start");
+    expect(frames.flatMap((frame) => [...frame])).toEqual([7, 8, 9]);
+    expect(coordinator.getSnapshot().localProgress).toMatchObject({ role: "sender", bytes: 3, totalBytes: 3 });
+    coordinator.dispose();
+  });
+
+  it("does not bind a queued File to an unrelated transfer with identical metadata", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const unrelatedTransferId = "66666666-6666-4666-8666-666666666666";
+    const selected = new File([new Uint8Array([4, 5, 6])], "duplicate.bin");
+    const metadata = { ...snapshot.metadata, declaredBytes: selected.size, fileName: selected.name };
+    const requested = { ...snapshot, transferId: queuedTransferId, metadata, sessionRevision: 9 };
+    const unrelatedAccepted = { ...requested, transferId: unrelatedTransferId, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z",
+      transferRevision: 2, sessionRevision: 10 };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation()))
+      .mockResolvedValueOnce(response({ transfer: requested, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201))
+      .mockResolvedValueOnce(response({ transfer: unrelatedAccepted, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 10 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const sendControl = vi.fn(async () => ({ sent: true as const }));
+    const sendFrame = vi.fn(async () => ({ sent: true as const }));
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame }) });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const result = await coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
+    expect(result).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    await coordinator.reconcileCurrent();
+    await Promise.resolve();
+    expect(coordinator.getSnapshot().snapshot?.transferId).toBe(unrelatedTransferId);
+    expect(sendControl).not.toHaveBeenCalled();
+    expect(sendFrame).not.toHaveBeenCalled();
+    coordinator.dispose();
+  });
+
+  it("does not restore a queued File binding after its session generation becomes stale", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const selected = new File([new Uint8Array([1])], "stale.bin");
+    const requested = { ...snapshot, transferId: queuedTransferId,
+      metadata: { ...snapshot.metadata, declaredBytes: selected.size, fileName: selected.name }, sessionRevision: 9 };
+    let generation = 1;
+    let resolvePost!: (value: Response) => void;
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation()))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { resolvePost = resolve; }))
+      .mockResolvedValueOnce(response(reconciliation()));
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const pending = coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    generation = 2;
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().generation).toBe(2));
+    resolvePost(response({ transfer: requested, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201));
+    expect(await pending).toEqual({ kind: "stale" });
+    expect(coordinator.getSnapshot()).toMatchObject({ generation: 2, selectedFile: null, snapshot: null });
+    coordinator.dispose();
+  });
+
+  it.each(["definitive non-admission", "ambiguous admission"] as const)("does not bind or transmit a File after %s", async (outcome) => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const unrelatedTransferId = "66666666-6666-4666-8666-666666666666";
+    const selected = new File([new Uint8Array([2, 4])], "unresolved.bin");
+    const unrelatedAccepted = { ...snapshot, transferId: unrelatedTransferId, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z",
+      metadata: { ...snapshot.metadata, declaredBytes: selected.size, fileName: selected.name }, transferRevision: 2, sessionRevision: 10 };
+    let currentRead = 0;
+    const fetchMock = vi.fn<typeof fetch>((_input, init) => {
+      if (init?.method === "POST") return outcome === "ambiguous admission"
+        ? Promise.reject(new Error("synthetic connection interruption"))
+        : Promise.resolve(response({ code: "transfer_busy" }, 409));
+      currentRead += 1;
+      return Promise.resolve(response(currentRead < 3 ? reconciliation() : reconciliation(unrelatedAccepted)));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const sendControl = vi.fn(async () => ({ sent: true as const }));
+    const sendFrame = vi.fn(async () => ({ sent: true as const }));
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame }) });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const result = await coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
+    expect(result.kind).toBe(outcome === "ambiguous admission" ? "uncertain" : "not-admitted");
+    await coordinator.reconcileCurrent();
+    await Promise.resolve();
+    expect(coordinator.getSnapshot().snapshot?.transferId).toBe(unrelatedTransferId);
+    expect(sendControl).not.toHaveBeenCalled();
+    expect(sendFrame).not.toHaveBeenCalled();
+    coordinator.dispose();
+  });
+
   it.each([
     { name: "receiver rejection reaches the sender", participant: participantId, role: "Creator" as const, reasonCode: "receiver_rejected" },
     { name: "sender cancellation reaches the receiver", participant: otherId, role: "Joiner" as const, reasonCode: "participant_cancelled" },

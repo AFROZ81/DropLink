@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { SessionState } from "../model/sessionState";
 import { sessionErrorMessage } from "../components/sessionErrorMessage";
 import { useSession } from "../state/useSession";
+import { PairingCodeQr } from "./PairingCodeQr";
 
 interface CreatorWaitingProps { state: SessionState; }
 
@@ -77,6 +78,7 @@ export function CreatorWaiting({ state }: CreatorWaitingProps) {
         <p className="text-sm font-medium text-slate-700">Your pairing code</p>
         {pairingCode ? <>
           <p aria-label="Pairing code" className="mt-2 select-all font-mono text-4xl font-semibold tracking-[0.24em] text-slate-950 sm:text-5xl">{pairingCode}</p>
+          <PairingCodeQr code={pairingCode} />
           <p className="mt-3 text-sm text-slate-600">Code valid for about {formatDuration(seconds)}.</p>
           {manualCopy ? <input aria-label="Select pairing code to copy manually" readOnly value={pairingCode} onFocus={(event) => event.currentTarget.select()} className="mt-3 min-h-11 w-full rounded-md border border-slate-300 bg-white px-3 text-center font-mono text-lg tracking-widest text-slate-900" /> : null}
         </> : <p role="status" className="mt-3 text-sm font-medium text-amber-800">The displayed code is no longer valid. Refresh session status.</p>}

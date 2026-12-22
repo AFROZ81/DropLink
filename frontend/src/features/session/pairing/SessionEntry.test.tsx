@@ -35,6 +35,13 @@ describe("SessionEntry", () => {
     await waitFor(() => expect(join).toHaveBeenCalledWith("001204"));
   });
 
+  it("prefills a supplied code without submitting it", () => {
+    render(<SessionEntry state={createInitialSessionState()} initialPairingCode="000007" />);
+    expect(screen.getByLabelText("Pairing code")).toHaveValue("000007");
+    expect(join).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("explains and blocks creation, joining, and direct form submission when WebRTC is unavailable", () => {
     vi.stubGlobal("RTCPeerConnection", undefined);
     render(<SessionEntry state={createInitialSessionState()} />);

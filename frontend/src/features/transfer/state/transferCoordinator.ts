@@ -13,10 +13,27 @@ import type { ReservationToken } from "../engine/completedFileOwner";
 import type { DataChannelTransportMessage, DataChannelTransportResult } from "../transport/dataChannelTransport";
 import { planTransferSizing, readNegotiatedMessageLimit } from "../protocol/transferProtocolConstants";
 import type { TransferControlMessage } from "../protocol/transferControlMessages";
+import type { FileQueueBinding } from "../model/fileQueueState";
 
 export interface TransferSessionBinding { generation: number; session: SessionStatusResponse; localTransportReady: boolean; }
+export type QueueFileAdmissionResult =
+  | { readonly kind: "admitted"; readonly sessionId: string; readonly participantId: string; readonly generation: number;
+      readonly operationId: string; readonly admissionSequence: number; readonly expectedSessionRevision: number;
+      readonly transferId: string; readonly transferRevision: number; }
+  | { readonly kind: "not-admitted"; readonly reason: "guarded" | "contention" | "stale-revision" | "rate-limited" | "rejected" }
+  | { readonly kind: "uncertain"; readonly operationId: string; readonly reason: "unresolved-response" | "unexpected-admission-result" }
+  | { readonly kind: "stale" };
+export type ExactTransferReadResult =
+  | { readonly kind: "snapshot"; readonly snapshot: TransferSnapshot }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "stale" }
+  | { readonly kind: "busy" };
 export type TransferListener = () => void;
 interface PendingCancellation { readonly key: string; readonly promise: Promise<boolean>; }
+interface AdmissionMutationObserver {
+  onResponse?(result: TransferMutationResult): void;
+  onFailure?(error: unknown): void;
+}
 export interface TransferAuthorizationCapability {
   readonly sessionId: string; readonly transferId: string; readonly generation: number; readonly participantId: string;
   readonly role: "sender" | "receiver"; isValid(): boolean;
@@ -114,6 +131,7 @@ export class TransferCoordinator {
 
   setOptions(options: TransferCoordinatorOptions): void { this.options = options; }
   getSnapshot = (): TransferState => this.stateValue;
+  get isQuiescent(): boolean { return !this.mutationActive && !this.reconcileActive && this.cancellationIntent === null && !this.disposed; }
   subscribe = (listener: TransferListener): (() => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
 
   bind(): void {
@@ -198,6 +216,91 @@ export class TransferCoordinator {
       } else { this.file = null; this.fileTransferId = null; this.textTransfer = null; }
       return result;
     });
+  }
+
+  /** File-only admission entry used by the sequential queue; it reports identity only from this POST's response. */
+  async requestFileTransferWithIdentity(file: File, expected: FileQueueBinding): Promise<QueueFileAdmissionResult> {
+    const binding = this.currentBinding();
+    if (!binding || !sameQueueBinding(binding, expected)) return { kind: "stale" };
+    const view = this.stateValue;
+    if (!binding.localTransportReady || view.mutation !== "none" || this.mutationActive || this.reconcileActive ||
+        view.admissionSequence === null || view.sessionRevision === null) return { kind: "not-admitted", reason: "guarded" };
+    if (hasActiveTransfer(view.snapshot)) return { kind: "not-admitted", reason: "contention" };
+    if (!this.selectFile(file)) return { kind: "not-admitted", reason: "guarded" };
+    const selected = this.stateValue.selectedFile;
+    if (!selected || this.file !== file) return { kind: "not-admitted", reason: "guarded" };
+    const operationId = crypto.randomUUID();
+    const admissionSequence = view.admissionSequence;
+    const expectedSessionRevision = Math.max(binding.session.revision, view.sessionRevision);
+    const request: CreateTransferRequest = { operationId, admissionSequence, expectedSessionRevision, kind: "File", declaredBytes: selected.size,
+      fileName: selected.name, ...(selected.mimeHint ? { mimeHint: selected.mimeHint } : {}) };
+    let invoked = false;
+    let response: TransferMutationResult | null = null;
+    let failure: unknown;
+    await this.mutate("admission", binding, async (credential, signal) => {
+      invoked = true;
+      const result = await transferApi.create(binding.session.sessionId, credential, request, { signal });
+      const admitted = result.transfer;
+      if (this.isCurrent(binding) && this.file === file && admitted.sessionId === binding.session.sessionId &&
+          admitted.senderParticipantId === binding.session.participantId && metadataMatches(admitted, selected)) {
+        this.file = file;
+        this.fileTransferId = admitted.transferId;
+      }
+      return result;
+    }, undefined, { onResponse: (result) => { response = result; }, onFailure: (error) => { failure = error; } });
+    if (!this.isCurrent(binding)) return { kind: "stale" };
+    if (response) {
+      const admitted = response as TransferMutationResult;
+      const snapshot = admitted.transfer;
+      if (snapshot.sessionId !== binding.session.sessionId || snapshot.senderParticipantId !== binding.session.participantId ||
+          !metadataMatches(snapshot, selected)) return { kind: "uncertain", operationId, reason: "unexpected-admission-result" };
+      return { kind: "admitted", sessionId: binding.session.sessionId, participantId: binding.session.participantId,
+        generation: binding.generation, operationId, admissionSequence, expectedSessionRevision,
+        transferId: snapshot.transferId, transferRevision: snapshot.transferRevision };
+    }
+    if (!invoked) return { kind: "not-admitted", reason: "guarded" };
+    if (failure instanceof SessionApiError) {
+      if (failure.kind === "rate_limited") return { kind: "not-admitted", reason: "rate-limited" };
+      if (failure.code === "stale_admission_sequence" || failure.code === "stale_transfer_revision") return { kind: "not-admitted", reason: "stale-revision" };
+      if (failure.code === "transfer_busy" || failure.code === "transfer_conflict") return { kind: "not-admitted", reason: "contention" };
+      if (["invalid_request", "authentication_or_authorization", "session_unavailable", "state_conflict"].includes(failure.kind))
+        return { kind: "not-admitted", reason: "rejected" };
+    }
+    return { kind: "uncertain", operationId, reason: "unresolved-response" };
+  }
+
+  /** Reads only the exact transfer ID through the coordinator's credential and reconciliation boundary. */
+  async reconcileQueueTransfer(transferId: string, expected: FileQueueBinding): Promise<ExactTransferReadResult> {
+    const binding = this.currentBinding();
+    if (!binding || !sameQueueBinding(binding, expected) || !transferId) return { kind: "stale" };
+    if (this.mutationActive || this.reconcileActive || this.cancellationIntent) return { kind: "busy" };
+    const options = this.options;
+    if (!options) return { kind: "stale" };
+    this.reconcileActive = true;
+    this.beginReconciliation();
+    const controller = new AbortController();
+    this.reconcileController = controller;
+    try {
+      const result = await options.useCredential(binding.session.sessionId, binding.session.participantId,
+        (credential) => transferApi.read(binding.session.sessionId, transferId, credential, { signal: controller.signal }));
+      if (!result || controller.signal.aborted || !this.isCurrent(binding)) return { kind: "stale" };
+      const snapshot = result.transfer;
+      if (!snapshot || snapshot.sessionId !== binding.session.sessionId || snapshot.transferId !== transferId) return { kind: "unavailable" };
+      this.apply(result, false, true);
+      return { kind: "snapshot", snapshot };
+    } catch {
+      if (!this.isCurrent(binding)) return { kind: "stale" };
+      return { kind: "unavailable" };
+    } finally {
+      if (this.reconcileController === controller) {
+        this.reconcileController = null;
+        this.reconcileActive = false;
+        this.schedulePendingReconciliation();
+        this.scheduleProgressDispatch();
+        this.endReconciliation();
+        this.notify();
+      }
+    }
   }
 
   accept(): Promise<boolean> { return this.decide("Accept"); }
@@ -322,6 +425,7 @@ export class TransferCoordinator {
       else if (this.isCurrent(binding) && this.stateValue.snapshot?.transferId === transferId && this.stateValue.mutation === "cancel")
         this.dispatch({ type: "mutation", generation: binding.generation, mutation: "none" });
       this.schedulePendingReconciliation();
+      this.notify();
     }
   }
 
@@ -376,6 +480,7 @@ export class TransferCoordinator {
         this.schedulePendingReconciliation();
         this.scheduleProgressDispatch();
         this.endReconciliation();
+        this.notify();
       }
     }
   }
@@ -454,7 +559,8 @@ export class TransferCoordinator {
   }
 
   private async mutate(kind: "admission" | "accept" | "reject" | "cancel", binding: TransferSessionBinding,
-    action: (credential: string, signal: AbortSignal) => Promise<TransferMutationResult>, transferId?: string): Promise<boolean> {
+    action: (credential: string, signal: AbortSignal) => Promise<TransferMutationResult>, transferId?: string,
+    admissionObserver?: AdmissionMutationObserver): Promise<boolean> {
     const options = this.options;
     if (!options || !this.beginMutation()) return false;
     const controller = new AbortController(); this.activeController = controller;
@@ -462,6 +568,7 @@ export class TransferCoordinator {
     try {
       const result = await options.useCredential(binding.session.sessionId, binding.session.participantId,
         (secret) => action(secret, controller.signal));
+      if (result && kind === "admission") admissionObserver?.onResponse?.(result);
       if (!result || !this.isCurrent(binding)) return false;
       if (this.apply(result, true)) return true;
       this.finishMutation();
@@ -473,6 +580,7 @@ export class TransferCoordinator {
       if (kind === "cancel") return current.status === "Cancelled";
       return current.transferId === result.transfer?.transferId;
     } catch (error) {
+      if (kind === "admission") admissionObserver?.onFailure?.(error);
       const cancellationOwnsOutcome = this.cancellationIntent?.key === (transferId ? transferOwnershipKey(binding, transferId) : "");
       if (this.isCurrent(binding) && !controller.signal.aborted && !cancellationOwnsOutcome) {
         const preserveConflict = !(error instanceof SessionApiError && (error.code === "stale_admission_sequence" || error.code === "stale_transfer_revision"));
@@ -486,6 +594,7 @@ export class TransferCoordinator {
         this.activeController = null; this.finishMutation();
         this.schedulePendingReconciliation();
         this.scheduleProgressDispatch();
+        this.notify();
       }
     }
   }
@@ -1218,6 +1327,7 @@ export class TransferCoordinator {
       await Promise.resolve();
       if (this.reconcileActive) await this.waitForReconciliation();
     }
+    this.notify();
     return (mutationSucceeded || reconcileAmbiguousOutcome) && this.operationSatisfied(kind, snapshot.transferId, binding, bytes, outcome);
   }
 
@@ -1279,6 +1389,11 @@ function isMessageAllowed(status: TransferSnapshot["status"], role: "sender" | "
 }
 function transferOwnershipKey(binding: TransferSessionBinding, transferId: string): string {
   return `${binding.generation}:${binding.session.sessionId}:${binding.session.participantId}:${transferId}`;
+}
+function sameQueueBinding(binding: TransferSessionBinding, expected: FileQueueBinding): boolean {
+  return binding.generation === expected.generation && binding.session.sessionId === expected.sessionId &&
+    binding.session.participantId === expected.participantId && binding.session.status === "Connected" &&
+    binding.session.permission === "Approved";
 }
 function mapProtocolFailure(code: string): string {
   if (code === "invalid_metadata" || code === "invalid_frame" || code === "invalid_sequence") return "receiver_validation_failed";

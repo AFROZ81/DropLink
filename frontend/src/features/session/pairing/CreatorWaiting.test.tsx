@@ -43,8 +43,10 @@ describe("CreatorWaiting", () => {
     const state = creatorState("2030-01-01T00:00:02Z");
     render(<CreatorWaiting state={state} />);
     expect(screen.getByText(/about 2s/)).toBeInTheDocument();
+    expect(screen.getByTitle("DropLink pairing code QR")).toBeInTheDocument();
     act(() => { vi.advanceTimersByTime(3500); });
     expect(screen.queryByText("001234")).not.toBeInTheDocument();
+    expect(screen.queryByTitle("DropLink pairing code QR")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy code" })).toBeDisabled();
     expect(state.session?.status).toBe("WaitingForPeer");
     expect(refreshStatus).not.toHaveBeenCalled();
