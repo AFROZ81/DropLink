@@ -4,12 +4,26 @@ using DropLink.Core.Sessions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Logging;
+using System.Net;
 using System.Buffers;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var blanketForwardingSetting = builder.Configuration["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] ??
+    builder.Configuration["FORWARDEDHEADERS_ENABLED"] ??
+    Environment.GetEnvironmentVariable("ASPNETCORE_FORWARDEDHEADERS_ENABLED");
+if (bool.TryParse(blanketForwardingSetting, out var blanketForwardingEnabled) && blanketForwardingEnabled)
+{
+    throw new InvalidOperationException("ASPNETCORE_FORWARDEDHEADERS_ENABLED is not permitted; use the explicit DropLink:ReverseProxy configuration.");
+}
+
+var forwardedHeaders = CreateForwardedHeadersOptions(builder.Configuration, out var forwardingEnabled);
+var contentSecurityPolicy = CreateReportOnlyPolicy(builder.Configuration);
 
 builder.Services.AddDropLinkSessions(builder.Configuration);
 builder.Services.AddDropLinkHttpSecurity(builder.Configuration);
@@ -57,6 +71,24 @@ builder.Services.AddSignalR(options =>
 
 var app = builder.Build();
 
+// This must run before any middleware that consumes scheme or client IP. Trust is
+// explicitly configured per deployment and remains disabled unless requested.
+if (forwardingEnabled)
+{
+    app.UseForwardedHeaders(forwardedHeaders);
+}
+
+if (app.Environment.IsProduction())
+{
+    var webRoot = app.Environment.WebRootPath;
+    if (string.IsNullOrWhiteSpace(webRoot) ||
+        !Directory.Exists(webRoot) ||
+        !File.Exists(Path.Combine(webRoot, "index.html")))
+    {
+        throw new InvalidOperationException("Production frontend web root is missing the required index.html file.");
+    }
+}
+
 if (!app.Environment.IsDevelopment())
 {
     const int sanitizedUnhandledRequestEventId = 9101;
@@ -97,6 +129,12 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["Referrer-Policy"] = "no-referrer";
     context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Permissions-Policy"] =
+        "camera=(), microphone=(), geolocation=(), usb=(), serial=(), bluetooth=(), display-capture=()";
+    if (contentSecurityPolicy is not null)
+    {
+        context.Response.Headers["Content-Security-Policy-Report-Only"] = contentSecurityPolicy;
+    }
     if (context.Request.Path.StartsWithSegments("/api"))
     {
         context.Response.Headers.CacheControl = "no-store";
@@ -113,6 +151,32 @@ app.Use(async (context, next) =>
 });
 
 app.UseHttpsRedirection();
+
+if (app.Environment.IsProduction())
+{
+    app.UseWhen(context => !IsReservedBackendPath(context.Request.Path), staticFiles =>
+    {
+        staticFiles.UseWhen(
+            context => context.Request.Path == "/" &&
+                (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)),
+            rootNavigation =>
+            {
+                var defaults = new DefaultFilesOptions();
+                defaults.DefaultFileNames.Clear();
+                defaults.DefaultFileNames.Add("index.html");
+                rootNavigation.UseDefaultFiles(defaults);
+            });
+
+        var contentTypeProvider = new FileExtensionContentTypeProvider();
+        contentTypeProvider.Mappings[".webmanifest"] = "application/manifest+json";
+
+        staticFiles.UseStaticFiles(new StaticFileOptions
+        {
+            ContentTypeProvider = contentTypeProvider,
+            OnPrepareResponse = context => ApplyStaticCachePolicy(context.Context)
+        });
+    });
+}
 
 var globalRateLimiter = app.Services.GetRequiredService<PartitionedRateLimiter<HttpContext>>();
 app.Use(async (context, next) =>
@@ -207,6 +271,137 @@ static async Task WriteRequestTooLarge(HttpContext context)
     };
     problem.Extensions["code"] = "request_too_large";
     await JsonSerializer.SerializeAsync(context.Response.Body, problem, new JsonSerializerOptions(JsonSerializerDefaults.Web), context.RequestAborted);
+}
+
+static bool IsReservedBackendPath(PathString path) =>
+    path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+    path.StartsWithSegments("/hubs", StringComparison.OrdinalIgnoreCase) ||
+    path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase);
+
+static ForwardedHeadersOptions CreateForwardedHeadersOptions(IConfiguration configuration, out bool enabled)
+{
+    const int maximumConfiguredEntriesPerKind = 16;
+    const int maximumForwardLimit = 5;
+    var section = configuration.GetSection("DropLink:ReverseProxy");
+    enabled = section.GetValue("Enabled", false);
+    var options = new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+        ForwardLimit = section.GetValue("ForwardLimit", 1),
+        RequireHeaderSymmetry = true
+    };
+
+    if (!enabled)
+    {
+        return options;
+    }
+
+    // Remove framework loopback defaults: enabled forwarding trusts only the
+    // explicit addresses and networks configured for this deployment.
+    options.KnownProxies.Clear();
+    options.KnownIPNetworks.Clear();
+    if (options.ForwardLimit is < 1 or > maximumForwardLimit)
+    {
+        throw new InvalidOperationException($"DropLink:ReverseProxy:ForwardLimit must be between 1 and {maximumForwardLimit}.");
+    }
+
+    var proxyValues = ReadBoundedValues(section.GetSection("KnownProxies"), maximumConfiguredEntriesPerKind,
+        "DropLink:ReverseProxy:KnownProxies");
+    var networkValues = ReadBoundedValues(section.GetSection("KnownIPNetworks"), maximumConfiguredEntriesPerKind,
+        "DropLink:ReverseProxy:KnownIPNetworks");
+    if (proxyValues.Count == 0 && networkValues.Count == 0)
+    {
+        throw new InvalidOperationException("Enabled reverse-proxy forwarding requires at least one explicit trusted proxy address or network.");
+    }
+
+    foreach (var value in proxyValues)
+    {
+        if (!IPAddress.TryParse(value, out var address))
+        {
+            throw new InvalidOperationException("DropLink:ReverseProxy:KnownProxies contains an invalid IP address.");
+        }
+        if (options.KnownProxies.Contains(address))
+        {
+            throw new InvalidOperationException("DropLink:ReverseProxy:KnownProxies contains a duplicate address.");
+        }
+        options.KnownProxies.Add(address);
+    }
+
+    foreach (var value in networkValues)
+    {
+        if (!System.Net.IPNetwork.TryParse(value, out var network))
+        {
+            throw new InvalidOperationException("DropLink:ReverseProxy:KnownIPNetworks contains an invalid CIDR network.");
+        }
+        if (network.PrefixLength == 0)
+        {
+            throw new InvalidOperationException("Unrestricted /0 reverse-proxy networks are not permitted.");
+        }
+        if (options.KnownIPNetworks.Contains(network))
+        {
+            throw new InvalidOperationException("DropLink:ReverseProxy:KnownIPNetworks contains a duplicate network.");
+        }
+        options.KnownIPNetworks.Add(network);
+    }
+
+    return options;
+}
+
+static List<string> ReadBoundedValues(IConfigurationSection section, int maximumCount, string settingName)
+{
+    var values = section.GetChildren().Select(child => child.Value?.Trim() ?? string.Empty).ToList();
+    if (values.Count == 0 && section.Value is { } scalarValue)
+    {
+        values.Add(scalarValue.Trim());
+    }
+    if (values.Count > maximumCount || values.Any(string.IsNullOrWhiteSpace))
+    {
+        throw new InvalidOperationException($"{settingName} must contain between zero and {maximumCount} non-empty entries.");
+    }
+    if (values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != values.Count)
+    {
+        throw new InvalidOperationException($"{settingName} must not contain duplicates.");
+    }
+    return values;
+}
+
+static string? CreateReportOnlyPolicy(IConfiguration configuration)
+{
+    var section = configuration.GetSection("DropLink:SecurityHeaders:CspReportOnly");
+    if (!section.GetValue("Enabled", false))
+    {
+        return null;
+    }
+
+    var configuredOrigin = section["WebSocketOrigin"];
+    if (!Uri.TryCreate(configuredOrigin, UriKind.Absolute, out var origin) ||
+        origin.Scheme != Uri.UriSchemeHttps ||
+        !string.IsNullOrEmpty(origin.UserInfo) ||
+        origin.AbsolutePath != "/" ||
+        !string.IsNullOrEmpty(origin.Query) ||
+        !string.IsNullOrEmpty(origin.Fragment) ||
+        origin.HostNameType == UriHostNameType.Unknown)
+    {
+        throw new InvalidOperationException("DropLink:SecurityHeaders:CspReportOnly:WebSocketOrigin must be an exact HTTPS origin without credentials, path, query, or fragment.");
+    }
+
+    var websocketOrigin = $"wss://{origin.Authority}";
+    return "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; " +
+        "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; " +
+        $"connect-src 'self' {websocketOrigin}; worker-src 'self'; manifest-src 'self'";
+}
+
+static void ApplyStaticCachePolicy(HttpContext context)
+{
+    var path = context.Request.Path.Value ?? string.Empty;
+    var isFingerprintAsset = System.Text.RegularExpressions.Regex.IsMatch(
+        path,
+        "^/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\\.(?:js|css)$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    context.Response.Headers.CacheControl = isFingerprintAsset
+        ? "public, max-age=31536000, immutable"
+        : "no-cache";
 }
 
 app.Run();

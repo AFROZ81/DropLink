@@ -10,6 +10,7 @@ using DropLink.Api.Sessions;
 using DropLink.Core.Sessions;
 using DropLink.Infrastructure.Sessions;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
@@ -179,7 +180,12 @@ public sealed class HttpSecurityTests
     [Fact]
     public async Task Production_host_adds_hsts_on_https_responses()
     {
-        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder.UseEnvironment("Production"));
+        using var webRoot = new TemporaryProductionWebRoot();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.UseWebRoot(webRoot.Path);
+        });
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
         {
             BaseAddress = new Uri("https://example.test"),
@@ -190,6 +196,187 @@ public sealed class HttpSecurityTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("max-age=", response.Headers.GetValues("Strict-Transport-Security").Single(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Forwarding_is_disabled_by_default_and_forged_headers_do_not_partition_clients()
+    {
+        using var factory = CreateFactory(("RequestsPerIpPerMinute", "1"), ("SessionCreationPerMinute", "100"));
+        using var client = factory.CreateClient(ClientOptions);
+
+        using var first = await ForwardedCreate(client, "198.51.100.10", "https");
+        using var second = await ForwardedCreate(client, "203.0.113.20", "https");
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        await AssertRateLimited(second);
+    }
+
+    [Fact]
+    public async Task Forwarding_disabled_by_default_ignores_a_forged_https_scheme()
+    {
+        using var webRoot = new TemporaryProductionWebRoot();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.UseWebRoot(webRoot.Path);
+            builder.UseSetting("https_port", "443");
+        });
+
+        var response = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "https", "http");
+
+        Assert.Equal(StatusCodes.Status307TemporaryRedirect, response.StatusCode);
+        Assert.Empty(response.Hsts);
+    }
+
+    [Fact]
+    public async Task Enabled_trusted_forwarding_partitions_by_client_ip_and_uses_forwarded_https_for_hsts()
+    {
+        using var webRoot = new TemporaryProductionWebRoot();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.UseWebRoot(webRoot.Path);
+            builder.UseSetting("DropLink:RateLimiting:RequestsPerIpPerMinute", "1");
+            builder.UseSetting("DropLink:RateLimiting:SessionCreationPerMinute", "100");
+            builder.UseSetting("DropLink:ReverseProxy:Enabled", "true");
+            builder.UseSetting("DropLink:ReverseProxy:KnownProxies:0", "192.0.2.200");
+        });
+
+        var first = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "https", "http");
+        var second = await SendFromProxy(factory, "192.0.2.200", "203.0.113.20", "https");
+        var limited = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "https");
+
+        Assert.Equal(StatusCodes.Status201Created, first.StatusCode);
+        Assert.Contains("max-age=", first.Hsts, StringComparison.Ordinal);
+        Assert.Equal(StatusCodes.Status201Created, second.StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, limited.StatusCode);
+    }
+
+    [Fact]
+    public async Task Untrusted_forwarding_source_cannot_change_the_client_ip_partition()
+    {
+        using var factory = CreateFactory(
+            ("RequestsPerIpPerMinute", "1"),
+            ("SessionCreationPerMinute", "100"),
+            ("DropLink:ReverseProxy:Enabled", "true"),
+            ("DropLink:ReverseProxy:KnownProxies:0", "192.0.2.200"));
+
+        var first = await SendFromProxy(factory, "192.0.2.201", "198.51.100.10", "https");
+        var second = await SendFromProxy(factory, "192.0.2.201", "203.0.113.20", "https");
+
+        Assert.Equal(StatusCodes.Status201Created, first.StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, second.StatusCode);
+    }
+
+    [Fact]
+    public async Task Trusted_forwarding_applies_hop_limit_and_rejects_malformed_chain_without_expanding_trust()
+    {
+        using var factory = CreateFactory(
+            ("RequestsPerIpPerMinute", "1"),
+            ("SessionCreationPerMinute", "100"),
+            ("DropLink:ReverseProxy:Enabled", "true"),
+            ("DropLink:ReverseProxy:KnownProxies:0", "192.0.2.200"),
+            ("DropLink:ReverseProxy:ForwardLimit", "1"));
+
+        var first = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10, 203.0.113.20", "http,https");
+        var sameEffectiveClient = await SendFromProxy(factory, "192.0.2.200", "192.0.2.40, 203.0.113.20", "http,https");
+        var malformed = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10,not-an-ip", "http,https");
+        var repeatedMalformed = await SendFromProxy(factory, "192.0.2.200", "192.0.2.40,also-not-an-ip", "http,https");
+
+        Assert.Equal(StatusCodes.Status201Created, first.StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, sameEffectiveClient.StatusCode);
+        Assert.Equal(StatusCodes.Status201Created, malformed.StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, repeatedMalformed.StatusCode);
+    }
+
+    [Fact]
+    public async Task Trusted_forwarding_requires_symmetric_header_counts()
+    {
+        using var factory = CreateFactory(
+            ("RequestsPerIpPerMinute", "1"),
+            ("SessionCreationPerMinute", "100"),
+            ("DropLink:ReverseProxy:Enabled", "true"),
+            ("DropLink:ReverseProxy:KnownProxies:0", "192.0.2.200"));
+
+        var first = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "http,https");
+        var second = await SendFromProxy(factory, "192.0.2.200", "203.0.113.20", "http,https");
+
+        Assert.Equal(StatusCodes.Status201Created, first.StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, second.StatusCode);
+    }
+
+    [Fact]
+    public async Task Trusted_proxy_network_is_accepted_and_host_filtering_ignores_forwarded_host()
+    {
+        using var webRoot = new TemporaryProductionWebRoot();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.UseWebRoot(webRoot.Path);
+            builder.UseSetting("AllowedHosts", "example.test");
+            builder.UseSetting("DropLink:ReverseProxy:Enabled", "true");
+            builder.UseSetting("DropLink:ReverseProxy:KnownIPNetworks:0", "192.0.2.0/24");
+        });
+
+        var forwardedHost = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "https",
+            forwardedHost: "attacker.example");
+        var rejectedHost = await SendFromProxy(factory, "192.0.2.200", "198.51.100.10", "https",
+            requestHost: "attacker.test");
+
+        Assert.Equal(StatusCodes.Status201Created, forwardedHost.StatusCode);
+        Assert.Equal(StatusCodes.Status400BadRequest, rejectedHost.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("DropLink:ReverseProxy:ForwardLimit", "0")]
+    [InlineData("DropLink:ReverseProxy:ForwardLimit", "6")]
+    [InlineData("DropLink:ReverseProxy:KnownProxies:0", "proxy.example")]
+    [InlineData("DropLink:ReverseProxy:KnownIPNetworks:0", "192.0.2.0/33")]
+    [InlineData("DropLink:ReverseProxy:KnownIPNetworks:0", "0.0.0.0/0")]
+    [InlineData("DropLink:ReverseProxy:KnownIPNetworks:0", "::/0")]
+    public void Invalid_enabled_reverse_proxy_configuration_fails_closed(string key, string value)
+    {
+        using var factory = CreateFactory(("DropLink:ReverseProxy:Enabled", "true"), (key, value));
+
+        var exception = Assert.ThrowsAny<Exception>(() => factory.CreateClient(ClientOptions));
+
+        Assert.True(exception.ToString().Contains("DropLink:ReverseProxy", StringComparison.OrdinalIgnoreCase) ||
+            exception.ToString().Contains("Unrestricted /0", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Enabled_forwarding_without_trusted_proxy_fails_closed()
+    {
+        using var factory = CreateFactory(("DropLink:ReverseProxy:Enabled", "true"));
+
+        var exception = Assert.ThrowsAny<Exception>(() => factory.CreateClient(ClientOptions));
+
+        Assert.Contains("requires at least one explicit trusted proxy", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Enabled_forwarding_rejects_more_than_the_bounded_trusted_proxy_collection()
+    {
+        var values = new List<(string Key, string Value)> { ("DropLink:ReverseProxy:Enabled", "true") };
+        values.AddRange(Enumerable.Range(0, 17).Select(index =>
+            ($"DropLink:ReverseProxy:KnownProxies:{index}", $"192.0.2.{index + 1}")));
+        using var factory = CreateFactory(values.ToArray());
+
+        var exception = Assert.ThrowsAny<Exception>(() => factory.CreateClient(ClientOptions));
+
+        Assert.Contains("KnownProxies", exception.ToString(), StringComparison.Ordinal);
+        Assert.Contains("between zero and 16", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Blanket_framework_forwarded_headers_environment_switch_is_rejected()
+    {
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            builder.UseSetting("FORWARDEDHEADERS_ENABLED", "true"));
+
+        var exception = Assert.ThrowsAny<Exception>(() => factory.CreateClient(ClientOptions));
+
+        Assert.Contains("ASPNETCORE_FORWARDEDHEADERS_ENABLED is not permitted", exception.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -213,9 +400,11 @@ public sealed class HttpSecurityTests
 
         var manager = new ThrowingCreateSessionManager(new InMemorySessionManager(SessionOptions.Default, TimeProvider.System,
             new SequentialCodeGenerator(), new CryptographicCredentialService()), exceptionMarker, innerExceptionMarker, dataMarker);
+        using var webRoot = new TemporaryProductionWebRoot();
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Production");
+            builder.UseWebRoot(webRoot.Path);
             builder.ConfigureLogging(logging =>
             {
                 logging.ClearProviders();
@@ -331,7 +520,9 @@ public sealed class HttpSecurityTests
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             foreach (var (key, value) in values)
-                builder.UseSetting($"DropLink:RateLimiting:{key}", value);
+                builder.UseSetting(key.StartsWith("DropLink:", StringComparison.Ordinal)
+                    ? key
+                    : $"DropLink:RateLimiting:{key}", value);
         });
 
     private static Task<HttpResponseMessage> Create(HttpClient client, string forwardedFor)
@@ -339,6 +530,36 @@ public sealed class HttpSecurityTests
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/sessions");
         request.Headers.TryAddWithoutValidation("X-Forwarded-For", forwardedFor);
         return client.SendAsync(request, TestContext.Current.CancellationToken);
+    }
+
+    private static Task<HttpResponseMessage> ForwardedCreate(HttpClient client, string forwardedFor, string forwardedProto)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/sessions");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", forwardedFor);
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Proto", forwardedProto);
+        return client.SendAsync(request, TestContext.Current.CancellationToken);
+    }
+
+    private sealed record SimulatedProxyResponse(int StatusCode, string Hsts);
+
+    private static async Task<SimulatedProxyResponse> SendFromProxy(
+        WebApplicationFactory<Program> factory, string proxyAddress, string forwardedFor, string forwardedProto,
+        string requestScheme = "https", string? forwardedHost = null, string requestHost = "example.test")
+    {
+        var context = await factory.Server.SendAsync(context =>
+        {
+            context.Connection.RemoteIpAddress = IPAddress.Parse(proxyAddress);
+            context.Request.Method = HttpMethods.Post;
+            context.Request.Path = "/api/sessions";
+            context.Request.Scheme = requestScheme;
+            context.Request.Host = new HostString(requestHost);
+            context.Request.Headers["X-Forwarded-For"] = forwardedFor;
+            context.Request.Headers["X-Forwarded-Proto"] = forwardedProto;
+            if (forwardedHost is not null) context.Request.Headers["X-Forwarded-Host"] = forwardedHost;
+            context.Response.Body = new MemoryStream();
+        });
+        return new SimulatedProxyResponse(context.Response.StatusCode,
+            context.Response.Headers.StrictTransportSecurity.ToString());
     }
 
     private static Task<HttpResponseMessage> Join(HttpClient client, string code) =>
@@ -444,6 +665,22 @@ public sealed class HttpSecurityTests
     {
         private int _value;
         public string Generate() => Interlocked.Increment(ref _value).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private sealed class TemporaryProductionWebRoot : IDisposable
+    {
+        public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"droplink-production-test-{Guid.NewGuid():N}");
+
+        public TemporaryProductionWebRoot()
+        {
+            Directory.CreateDirectory(Path);
+            File.WriteAllText(System.IO.Path.Combine(Path, "index.html"), "<main>test shell</main>");
+        }
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Path)) Directory.Delete(Path, recursive: true);
+        }
     }
 
     private static InvalidOperationException CreateSyntheticException(string exceptionMarker, string innerExceptionMarker, string dataMarker)
