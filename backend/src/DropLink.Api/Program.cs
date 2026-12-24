@@ -1,5 +1,6 @@
 using DropLink.Api.Sessions;
 using DropLink.Api.RealTime;
+using DropLink.Api.Hosting;
 using DropLink.Core.Sessions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.RateLimiting;
@@ -14,14 +15,7 @@ using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
-var blanketForwardingSetting = builder.Configuration["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] ??
-    builder.Configuration["FORWARDEDHEADERS_ENABLED"] ??
-    Environment.GetEnvironmentVariable("ASPNETCORE_FORWARDEDHEADERS_ENABLED");
-if (bool.TryParse(blanketForwardingSetting, out var blanketForwardingEnabled) && blanketForwardingEnabled)
-{
-    throw new InvalidOperationException("ASPNETCORE_FORWARDEDHEADERS_ENABLED is not permitted; use the explicit DropLink:ReverseProxy configuration.");
-}
-
+var hostingOptions = ManagedEdgeHostingOptions.FromConfiguration(builder.Configuration, builder.Environment.IsProduction());
 var forwardedHeaders = CreateForwardedHeadersOptions(builder.Configuration, out var forwardingEnabled);
 var contentSecurityPolicy = CreateReportOnlyPolicy(builder.Configuration);
 
@@ -121,7 +115,23 @@ if (!app.Environment.IsDevelopment())
             return true;
         }
     });
-    app.UseHsts();
+    if (hostingOptions.Enabled)
+    {
+        app.Use(async (context, next) =>
+        {
+            context.Response.OnStarting(static state =>
+            {
+                var response = (HttpResponse)state;
+                response.Headers.StrictTransportSecurity = "max-age=2592000";
+                return Task.CompletedTask;
+            }, context.Response);
+            await next();
+        });
+    }
+    else
+    {
+        app.UseHsts();
+    }
 }
 
 app.Use(async (context, next) =>
@@ -143,6 +153,11 @@ app.Use(async (context, next) =>
     await next();
 });
 
+// Verification mode serves only the validated production static shell before its
+// default-deny gate. WebSocket tickets are never issued or consumed in this mode.
+if (hostingOptions.VerificationEnabled)
+    UseProductionStaticFiles(app);
+
 app.UseWebSockets();
 app.Use(async (context, next) =>
 {
@@ -150,33 +165,11 @@ app.Use(async (context, next) =>
     await next();
 });
 
-app.UseHttpsRedirection();
+if (!hostingOptions.Enabled)
+    app.UseHttpsRedirection();
 
-if (app.Environment.IsProduction())
-{
-    app.UseWhen(context => !IsReservedBackendPath(context.Request.Path), staticFiles =>
-    {
-        staticFiles.UseWhen(
-            context => context.Request.Path == "/" &&
-                (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)),
-            rootNavigation =>
-            {
-                var defaults = new DefaultFilesOptions();
-                defaults.DefaultFileNames.Clear();
-                defaults.DefaultFileNames.Add("index.html");
-                rootNavigation.UseDefaultFiles(defaults);
-            });
-
-        var contentTypeProvider = new FileExtensionContentTypeProvider();
-        contentTypeProvider.Mappings[".webmanifest"] = "application/manifest+json";
-
-        staticFiles.UseStaticFiles(new StaticFileOptions
-        {
-            ContentTypeProvider = contentTypeProvider,
-            OnPrepareResponse = context => ApplyStaticCachePolicy(context.Context)
-        });
-    });
-}
+if (!hostingOptions.VerificationEnabled)
+    UseProductionStaticFiles(app);
 
 var globalRateLimiter = app.Services.GetRequiredService<PartitionedRateLimiter<HttpContext>>();
 app.Use(async (context, next) =>
@@ -189,6 +182,11 @@ app.Use(async (context, next) =>
     }
     await next();
 });
+
+// Place the default-deny gate after the shared rate limiter but before request
+// body parsing, authentication, ticket consumption, and SignalR endpoint execution.
+if (hostingOptions.VerificationEnabled)
+    app.UseMiddleware<DeploymentVerificationMiddleware>();
 
 app.Use(async (context, next) =>
 {
@@ -276,14 +274,43 @@ static async Task WriteRequestTooLarge(HttpContext context)
 static bool IsReservedBackendPath(PathString path) =>
     path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
     path.StartsWithSegments("/hubs", StringComparison.OrdinalIgnoreCase) ||
-    path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase);
+    path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase) ||
+    path.StartsWithSegments("/deployment-verification", StringComparison.OrdinalIgnoreCase);
+
+static void UseProductionStaticFiles(WebApplication app)
+{
+    if (!app.Environment.IsProduction()) return;
+
+    app.UseWhen(context => !IsReservedBackendPath(context.Request.Path), staticFiles =>
+    {
+        staticFiles.UseWhen(
+            context => context.Request.Path == "/" &&
+                (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)),
+            rootNavigation =>
+            {
+                var defaults = new DefaultFilesOptions();
+                defaults.DefaultFileNames.Clear();
+                defaults.DefaultFileNames.Add("index.html");
+                rootNavigation.UseDefaultFiles(defaults);
+            });
+
+        var contentTypeProvider = new FileExtensionContentTypeProvider();
+        contentTypeProvider.Mappings[".webmanifest"] = "application/manifest+json";
+
+        staticFiles.UseStaticFiles(new StaticFileOptions
+        {
+            ContentTypeProvider = contentTypeProvider,
+            OnPrepareResponse = context => ApplyStaticCachePolicy(context.Context)
+        });
+    });
+}
 
 static ForwardedHeadersOptions CreateForwardedHeadersOptions(IConfiguration configuration, out bool enabled)
 {
     const int maximumConfiguredEntriesPerKind = 16;
     const int maximumForwardLimit = 5;
     var section = configuration.GetSection("DropLink:ReverseProxy");
-    enabled = section.GetValue("Enabled", false);
+    enabled = ManagedEdgeHostingOptions.ReadBoolean(configuration, "DropLink:ReverseProxy:Enabled", defaultValue: false);
     var options = new ForwardedHeadersOptions
     {
         ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
@@ -368,7 +395,7 @@ static List<string> ReadBoundedValues(IConfigurationSection section, int maximum
 static string? CreateReportOnlyPolicy(IConfiguration configuration)
 {
     var section = configuration.GetSection("DropLink:SecurityHeaders:CspReportOnly");
-    if (!section.GetValue("Enabled", false))
+    if (!ManagedEdgeHostingOptions.ReadBoolean(configuration, "DropLink:SecurityHeaders:CspReportOnly:Enabled", defaultValue: false))
     {
         return null;
     }

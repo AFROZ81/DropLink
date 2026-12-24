@@ -180,3 +180,66 @@ For the corrected scripts, PowerShell syntax parsing passed. The Windows packagi
 The cumulative unique automated application inventory is 786 tests; the separate unique packaging inventory is 21 tests; the combined unique inventory is 807. This combines relevant verified runs and is not one simultaneous run of 807 tests. Backend Debug/Release executions do not double the unique backend count. Manual browser groups, Docker acceptance groups, and 11 negative artifact checks are separate evidence and are not counted as automated tests.
 
 N.4.5 local implementation and verification are complete. Provider security clarification remains unresolved; public deployment is not authorized. Render ingress proxy ranges, header sanitization, forwarding topology and trusted hop count remain unverified. A non-`/0` CIDR is not inherently safe; every trusted range still requires provider confirmation. Infrastructure WebSocket ticket-query logging, tracing, retention and access remain unverified. Public HTTPS/WSS, edge redirects, deployed health behavior and deployed CSP remain unverified. Physical-device and cross-network WebRTC connectivity remain unverified; host-only ICE limitations persist. Free-tier resource, cold-start and lifecycle limitations remain. Hardened-container graceful-shutdown log evidence is incomplete. Keep `TC-SEC-011` and `TC-SEC-012` open; do not mark DropLink production-ready. N.4.6 GitHub deployment preparation is the next engineering activity. N.4.7 public Render deployment remains blocked pending security resolution and explicit developer authorization.
+
+## 13. N.4.7.1C managed-edge hosting and verification mode
+
+`DropLink:Hosting:ManagedEdgeEnabled` and `DropLink:DeploymentVerification:Enabled` are strict Boolean settings that default to `false`. Managed-edge mode is Production-only, cannot be combined with `DropLink:ReverseProxy:Enabled=true`, and requires exact non-wildcard `AllowedHosts` plus at least one exact HTTPS SignalR trusted origin whose host is permitted. If report-only CSP is enabled, its exact HTTPS WebSocket origin must match an allowed SignalR origin. Malformed Boolean values and blanket forwarded-header enablement fail startup with sanitized configuration errors. Managed-edge mode never processes forwarded headers or fabricates request scheme, HTTPS state, or client IP; the existing direct HTTPS and explicitly trusted-proxy modes remain available.
+
+In managed-edge mode, public HTTP-to-HTTPS redirection belongs to the configured external edge and application HTTPS redirection is skipped. The app emits `Strict-Transport-Security: max-age=2592000` without `includeSubDomains` or `preload`. This mode relies on a verified provider ingress contract and does not independently authenticate the edge. The application-to-edge hop is HTTP under Render's documented topology and is not end-to-end encrypted. Verify public redirect and HSTS pass-through before enabling normal application functionality.
+
+With verification mode enabled, the Production static shell and `/health` remain available. Static serving still excludes reserved backend paths. After static serving and the existing shared rate limiter, a default-deny gate rejects all other dynamic functionality with a generic `503` and `Cache-Control: no-store`; it runs before request-body processing, authentication, ticket consumption, and SignalR endpoint execution. The only diagnostic is `GET`/`HEAD /deployment-verification`, available only in this mode. `GET` returns only the internal request scheme and the two enabled-mode flags. It emits `Cache-Control: no-store`, rejects query strings, and exposes no request headers, IPs, credentials, tickets, session data, or infrastructure identifiers. The existing service worker handles only `/` and `/index.html` navigations and does not cache or intercept this diagnostic.
+
+Verification-mode configuration for a separately authorized first Render deployment is:
+
+```text
+ASPNETCORE_ENVIRONMENT=Production
+DropLink__Hosting__ManagedEdgeEnabled=true
+DropLink__DeploymentVerification__Enabled=true
+DropLink__ReverseProxy__Enabled=false
+AllowedHosts=<exact public hostname>
+DropLink__SignalR__TrustedOrigins__0=https://<exact public origin>
+```
+
+Render documents TLS termination and HTTP forwarding for web services. It also documents that a Free web service cannot receive private-network requests. Its web-service IP allow-list requires Scale or Enterprise, and maintenance mode is for paid services; those features cannot be treated as Free-plan deployment isolation. Verification mode is an application gate, not an IP restriction: the shell, health route, and minimal diagnostic remain public. The deployment must use the Free plan and confirm the documented ingress path. The mode does not authenticate the edge or establish encrypted internal transport.
+
+The default shared rate budgets remain unchanged: 5 creates/minute and 10 pairing attempts/minute per IP bucket; 120 general requests/minute per bucket and 10,000 globally; 120 authenticated operations/minute per participant; 30 progress reports/minute per participant, with an additional 60/minute shared IP cap and 5,000/minute global progress cap. Users sharing an ingress address share these IP budgets. This can cause legitimate throttling or bucket exhaustion; the limits are best-effort for a small demonstration, not fair per-client abuse prevention. Session state remains in memory, with the current 1,000-session bound, 15-minute inactivity expiry and 30-second cleanup interval. Free-tier resource, cold-start, lifecycle, and restart loss remain limitations.
+
+Retain the existing 30-second, 256-bit, single-use SignalR ticket bound to a session and participant. Application redaction cannot prevent the provider edge from seeing the WebSocket URL before the request reaches the app. Pre-consumption interception may impersonate the bound participant until expiry, consumption, or revocation. Upstream URL/query logging, access, retention, and redaction remain unverified; expiration and single-use behavior do not eliminate interception risk.
+
+### Verification and rollback
+
+The developer reports that the local Docker checks below were completed with loopback-only port binding for the `droplink-local:managed-edge` image. Repeat them after relevant image or configuration changes; they do not test the public edge. Verify direct mode and trusted-proxy regression behavior, inspect HSTS on internal HTTP responses, confirm the health/static shell, test blocked routes and WebSocket upgrades, and verify synthetic forwarding headers do not affect the diagnostic scheme or IP partition. For example:
+
+```powershell
+docker build --platform linux/amd64 -t droplink-local:edge-review .
+docker run --rm -d --name droplink-edge-verify `
+  -p 127.0.0.1:18080:10000 `
+  -e ASPNETCORE_ENVIRONMENT=Production `
+  -e DropLink__Hosting__ManagedEdgeEnabled=true `
+  -e DropLink__DeploymentVerification__Enabled=true `
+  -e DropLink__ReverseProxy__Enabled=false `
+  -e AllowedHosts=edge-check.example.test `
+  -e DropLink__SignalR__TrustedOrigins__0=https://edge-check.example.test `
+  droplink-local:edge-review
+curl.exe -i -H "Host: edge-check.example.test" http://127.0.0.1:18080/deployment-verification
+curl.exe -i -H "Host: edge-check.example.test" http://127.0.0.1:18080/health
+curl.exe -i -X POST -H "Host: edge-check.example.test" http://127.0.0.1:18080/api/sessions
+curl.exe -i -H "Host: edge-check.example.test" -H "X-Forwarded-Proto: https" -H "X-Forwarded-For: 198.51.100.9" http://127.0.0.1:18080/deployment-verification
+docker stop droplink-edge-verify
+```
+
+The test `.example.test` host is synthetic. The local container check does not simulate Render's public TLS edge or prove external HSTS pass-through. The live edge must then show one public HTTP-to-HTTPS redirect, HSTS on external HTTPS, exact host/origin behavior, blocked session APIs/hub, ignored spoofed forwarding headers, and sanitized logs using synthetic values only. Relevant provider documentation: [Render web services](https://render.com/docs/web-services), [Render private network](https://render.com/docs/private-network), [Render TLS](https://render.com/docs/tls), [Render inbound IP rules](https://render.com/docs/inbound-ip-rules), and [Render maintenance mode](https://render.com/docs/maintenance-mode). These pages do not establish request-log redaction or retention for this service.
+
+Keep verification mode enabled during infrastructure acceptance. If any gate, redirect, HSTS, host, forwarding, or logging check fails, leave normal functionality disabled. Do not roll back to the pre-mode artifact as a functional Render deployment; it may loop redirects behind the HTTP edge hop. A functional rollout requires separate approval after reviewing all evidence. `TC-SEC-011` and `TC-SEC-012` remain open, and this local implementation does not establish production readiness or authorize a Render resource or deployment.
+
+### N.4.7.1C local verification record
+
+On 2026-12-24, the developer reported the focused managed-edge integration suite passed 53/53. The full backend solution suite passed 253/253 in Debug and 253/253 in Release; these repeated configurations represent 253 unique backend cases. Debug and Release solution builds succeeded with zero warnings and errors. Frontend typecheck, lint, all 586 tests across 49 files, and production build passed; the build continues to report the existing 556.65 kB minified JavaScript chunk warning. The packaging validator passed 20 tests and skipped one symbolic-link case because link creation was restricted. Combined unique automated inventory is 839 application tests (253 backend plus 586 frontend) and 21 packaging tests; packaging tests are separate.
+
+The developer reports a successful Production Docker build of `droplink-local:managed-edge` for `linux/amd64`, manifest-list digest `sha256:85f7b285bb8c9820e663bbea3a05b517a0c07b6f1a0bd7c66dcbfa13fc9e6a89`. The validated Linux artifact contained 21 files and 1,084,208 bytes; its worker version was `f288c3cc297d6eb11119` with 11 allowlist entries. Local runtime acceptance used loopback-only port publication. Homepage and health returned 200, health was Healthy, and application HTTPS redirection did not occur. HSTS was `max-age=2592000`; the no-store diagnostic reported internal HTTP and both enabled flags without sensitive fields. All eight blocked dynamic paths returned 503; session creation returned a generic non-cacheable 503. Synthetic forwarding headers did not alter the observed scheme, and an untrusted Host returned 400. All eight invalid startup configurations were rejected with expected validation exceptions and exit code 139. Test containers were stopped and removed.
+
+An initial WebSocket upgrade attempt returned an unexpected 403 without HSTS or `Cache-Control: no-store`; its root cause is unconfirmed and the result was not reproduced in the controlled retest. The developer reports that the retest used explicit environment configuration, verified image identity, a different loopback port, proxy bypass, and verbose request inspection. Requests with trusted and untrusted Origins both returned 503, `Cache-Control: no-store`, and `Strict-Transport-Security: max-age=2592000`. No WebSocket connection was established. This verifies local verification-gate isolation, not authenticated SignalR connectivity.
+
+The developer reports a resource snapshot of 32.86 MiB memory against a 512 MiB limit and 1.08% CPU. This is a point-in-time observation, not load testing or capacity validation. Fresh NuGet and npm audits reported zero vulnerabilities (exit 0). These manual Docker, audit, and regression results were supplied by the developer and were not independently rerun during this documentation update.
+
+The first focused pre-change HTTP security run failed 1/29 because Windows EventLog source access was denied. Re-running with process-local `Logging__EventLog__LogLevel__Default=None` passed 29/29. This temporary process setting was restored after each test command; no machine or repository logging configuration changed. Test-host Data Protection also emitted DPAPI/key-directory access warnings in an unsuccessful diagnostic run; no permissions were changed. The local Docker runtime is now verified for the reported acceptance scope, but Render ingress, public redirects, external HSTS pass-through, provider logs, authenticated public WSS, physical-device connectivity, and normal functionality on a deployed service remain unverified. Runtime observations still report ephemeral Data Protection keys, no persistent key volume, and key material not encrypted at rest inside the container; framework consumers remain uncertain. Free-tier resource/lifecycle limitations and the existing JavaScript bundle warning remain. `TC-SEC-011` and `TC-SEC-012` remain open; this evidence does not establish production readiness.

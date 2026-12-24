@@ -376,7 +376,7 @@ public sealed class HttpSecurityTests
 
         var exception = Assert.ThrowsAny<Exception>(() => factory.CreateClient(ClientOptions));
 
-        Assert.Contains("ASPNETCORE_FORWARDEDHEADERS_ENABLED is not permitted", exception.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Blanket forwarded-header configuration is not permitted", exception.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
