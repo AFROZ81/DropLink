@@ -28,14 +28,20 @@ function statusBody(overrides: Record<string, unknown> = {}) {
     role: "Creator",
     permission: "Approved",
     createdAt: "2026-12-15T10:00:00Z",
-    revision: 4,
+    revision: 1,
     pendingParticipantId: participantId,
-    transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false },
+    transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
     recovery: null,
-    recoveryRetryEligible: true,
+    recoveryRetryEligible: false,
     extra: "allowed",
     ...overrides,
   };
+}
+
+function initialWaitingStatusBody(overrides: Record<string, unknown> = {}) {
+  return statusBody({ status: "WaitingForPeer", revision: 0, pendingParticipantId: null,
+    transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
+    recoveryRetryEligible: false, ...overrides });
 }
 
 function jsonResponse(value: unknown, status = 200, headers?: HeadersInit) {
@@ -101,16 +107,23 @@ describe("session REST API", () => {
   });
 
   it.each([
-    ["status", () => getSessionStatus(sessionId, credential), "GET", `/api/sessions/${sessionId}`, undefined, 200],
-    ["approval", () => approveParticipant(sessionId, credential, participantId), "POST", `/api/sessions/${sessionId}/approve`, { pendingParticipantId: participantId }, 200],
-    ["rejection", () => rejectParticipant(sessionId, credential, participantId), "POST", `/api/sessions/${sessionId}/reject`, { pendingParticipantId: participantId }, 200],
-    ["withdrawal", () => withdrawJoinRequest(sessionId, credential), "POST", `/api/sessions/${sessionId}/withdraw`, undefined, 204],
-    ["connected report", () => reportConnected(sessionId, credential), "POST", `/api/sessions/${sessionId}/connected`, undefined, 200],
-    ["closure", () => closeSession(sessionId, credential), "POST", `/api/sessions/${sessionId}/close`, undefined, 200],
-    ["ticket issuance", () => requestConnectionTicket(sessionId, credential), "POST", `/api/sessions/${sessionId}/connection-ticket`, undefined, 200],
-  ])("uses the exact %s endpoint and protected request contract", async (_name, invoke, method, path, body, expectedStatus) => {
+    ["status", () => getSessionStatus(sessionId, credential), "GET", `/api/sessions/${sessionId}`, undefined, 200, initialWaitingStatusBody()],
+    ["approval", () => approveParticipant(sessionId, credential, participantId), "POST", `/api/sessions/${sessionId}/approve`, { pendingParticipantId: participantId }, 200,
+      statusBody({ status: "Connecting", permission: "Approved", revision: 2, pendingParticipantId: null,
+        transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } })],
+    ["rejection", () => rejectParticipant(sessionId, credential, participantId), "POST", `/api/sessions/${sessionId}/reject`, { pendingParticipantId: participantId }, 200,
+      initialWaitingStatusBody()],
+    ["withdrawal", () => withdrawJoinRequest(sessionId, credential), "POST", `/api/sessions/${sessionId}/withdraw`, undefined, 204, undefined],
+    ["connected report", () => reportConnected(sessionId, credential), "POST", `/api/sessions/${sessionId}/connected`, undefined, 200,
+      statusBody({ status: "Connecting", permission: "Approved", revision: 2, pendingParticipantId: null,
+        transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } })],
+    ["closure", () => closeSession(sessionId, credential), "POST", `/api/sessions/${sessionId}/close`, undefined, 200,
+      statusBody({ status: "Closed", revision: 2, pendingParticipantId: null,
+        transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } })],
+    ["ticket issuance", () => requestConnectionTicket(sessionId, credential), "POST", `/api/sessions/${sessionId}/connection-ticket`, undefined, 200, undefined],
+  ])("uses the exact %s endpoint and protected request contract", async (_name, invoke, method, path, body, expectedStatus, responseBody) => {
     fetchMock.mockResolvedValueOnce(expectedStatus === 204 ? new Response(null, { status: 204 }) : jsonResponse(
-      path.endsWith("connection-ticket") ? { ticket: credential, expiresAt: "2026-12-15T10:00:30Z" } : statusBody(),
+      path.endsWith("connection-ticket") ? { ticket: credential, expiresAt: "2026-12-15T10:00:30Z" } : responseBody,
       expectedStatus as number,
     ));
     await invoke();
@@ -149,8 +162,76 @@ describe("session REST API", () => {
   });
 
   it("accepts nullable pending participant IDs and nonnegative safe revisions", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(statusBody({ pendingParticipantId: null, revision: 0 })));
+    fetchMock.mockResolvedValueOnce(jsonResponse(initialWaitingStatusBody()));
     await expect(getSessionStatus(sessionId, credential)).resolves.toMatchObject({ pendingParticipantId: null, revision: 0 });
+  });
+
+  it.each([
+    ["WaitingForPeer", initialWaitingStatusBody()],
+    ["AwaitingApproval", statusBody()],
+  ])("accepts the exact initial zero-counter transport sentinel for %s snapshots", async (_name, body) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(body, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" }));
+    await expect(getSessionStatus(sessionId, credential)).resolves.toMatchObject({
+      status: body.status, revision: body.revision, transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
+      recovery: null, recoveryRetryEligible: false,
+    });
+  });
+
+  it.each([
+    ["mixed zero and positive counters", { transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "1", participantReady: false } }],
+    ["Negotiating zero counters", { transport: { status: "Negotiating", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } }],
+    ["Ready zero counters", { transport: { status: "Ready", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } }],
+    ["zero counters with participant readiness", { transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: true } }],
+    ["Connected zero counters", { status: "Connected", transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } }],
+    ["noncanonical counter strings", { transport: { status: "Unavailable", negotiationEpoch: "00", readinessGeneration: "0", participantReady: false } }],
+    ["negative counter strings", { transport: { status: "Unavailable", negotiationEpoch: "-1", readinessGeneration: "0", participantReady: false } }],
+    ["numeric counters", { transport: { status: "Unavailable", negotiationEpoch: 0, readinessGeneration: 0, participantReady: false } }],
+  ])("rejects %s", async (_name, overrides) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(initialWaitingStatusBody(overrides)));
+    await expectSafeError(getSessionStatus(sessionId, credential), "unexpected_response", 200);
+  });
+
+  it("continues to reject zero counters in recovery operation responses", async () => {
+    const cycleId = "33333333-3333-4333-8333-333333333333";
+    const requestId = "44444444-4444-4444-8444-444444444444";
+    fetchMock.mockResolvedValueOnce(jsonResponse({ requestId, sessionId, status: "Connected", revision: 10,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
+      recovery: { cycleId, purpose: "Transport", status: "Active", startedAt: "2026-12-15T10:00:00Z", deadlineAt: "2026-12-15T10:02:00Z",
+        passiveDeadlineAt: "2026-12-15T10:00:30Z", replacementDeadlineAt: null, replacementUsed: false, replacementEligible: false,
+        participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true, authorizedNegotiationInitiator: null }, replay: false }));
+    await expect(executeRecoveryCommand(sessionId, credential, { requestId, operation: "startTransport", expectedSessionRevision: 9,
+      recoveryCycleId: cycleId, negotiationEpoch: "1", readinessGeneration: "1" })).rejects.toMatchObject({ kind: "unexpected_response" });
+  });
+
+  it("rejects the initial zero-counter sentinel in lifecycle operation responses", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(initialWaitingStatusBody()));
+    await expectSafeError(approveParticipant(sessionId, credential, participantId), "unexpected_response", 200);
+  });
+
+  it.each([
+    ["approval", () => approveParticipant(sessionId, credential, participantId)],
+    ["connected report", () => reportConnected(sessionId, credential)],
+  ])("rejects zero transport counters in a %s response because negotiation has begun", async (_name, invoke) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(initialWaitingStatusBody({
+      status: "Connecting", permission: "Approved", revision: 2, pendingParticipantId: null,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
+    })));
+    await expectSafeError(invoke(), "unexpected_response", 200);
+  });
+
+  it("does not allow the initial snapshot sentinel in recovery command requests", () => {
+    expect(() => executeRecoveryCommand(sessionId, credential, { requestId: "44444444-4444-4444-8444-444444444444",
+      operation: "startTransport", expectedSessionRevision: 1, recoveryCycleId: null, negotiationEpoch: "0", readinessGeneration: "0" }))
+      .toThrow(SessionApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("continues to accept positive canonical counters for active transport snapshots", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(statusBody({ status: "Connected", revision: 4,
+      transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "2", participantReady: true } })));
+    await expect(getSessionStatus(sessionId, credential)).resolves.toMatchObject({
+      status: "Connected", transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "2", participantReady: true },
+    });
   });
 
   it("does not parse a successful 204 response body", async () => {

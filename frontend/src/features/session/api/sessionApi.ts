@@ -3,6 +3,7 @@ import {
   type CreateSessionResponse,
   type JoinSessionResponse,
   type SessionStatusResponse,
+  type SessionTransportResponse,
   type RecoveryOperationResponse,
   sessionStatuses,
 } from "../model/sessionContracts";
@@ -32,7 +33,8 @@ export function joinSession(pairingCode: string, options?: SessionRequestOptions
 }
 
 export function getSessionStatus(sessionId: string, credential: string, options?: SessionRequestOptions): Promise<SessionStatusResponse> {
-  return protectedRequest(sessionId, credential, "GET", "", 200, isStatusResponse, undefined, options);
+  return protectedRequest(sessionId, credential, "GET", "", 200,
+    (value): value is SessionStatusResponse => isStatusResponse(value, ["WaitingForPeer", "AwaitingApproval", "Closed", "Expired"]), undefined, options);
 }
 
 export function approveParticipant(sessionId: string, credential: string, pendingParticipantId: string, options?: SessionRequestOptions): Promise<SessionStatusResponse> {
@@ -105,11 +107,15 @@ function isRecoveryReadinessRequest(value: unknown): value is RecoveryReadinessR
 
 function lifecycleWithPending(sessionId: string, credential: string, action: "approve" | "reject", pendingParticipantId: string, options?: SessionRequestOptions): Promise<SessionStatusResponse> {
   if (!isGuid(pendingParticipantId)) throw new SessionApiError("invalid_request");
-  return protectedRequest(sessionId, credential, "POST", action, 200, isStatusResponse, { pendingParticipantId }, options);
+  const zeroCounterStatuses = action === "reject" ? ["WaitingForPeer"] : [];
+  return protectedRequest(sessionId, credential, "POST", action, 200,
+    (value): value is SessionStatusResponse => isStatusResponse(value, zeroCounterStatuses), { pendingParticipantId }, options);
 }
 
 function lifecycleStatus(sessionId: string, credential: string, action: "connected" | "close", options?: SessionRequestOptions): Promise<SessionStatusResponse> {
-  return protectedRequest(sessionId, credential, "POST", action, 200, isStatusResponse, undefined, options);
+  const zeroCounterStatuses = action === "close" ? ["Closed"] : [];
+  return protectedRequest(sessionId, credential, "POST", action, 200,
+    (value): value is SessionStatusResponse => isStatusResponse(value, zeroCounterStatuses), undefined, options);
 }
 
 function protectedRequest<T>(sessionId: string, credential: string, method: string, suffix: string, expectedStatus: number, validate: (value: unknown) => value is T, body?: unknown, options?: SessionRequestOptions, emptyResult?: () => T): Promise<T> {
@@ -202,13 +208,18 @@ function isJoinResponse(value: unknown): value is JoinSessionResponse {
   return isRecord(value) && isGuid(value.sessionId) && isGuid(value.participantId) && isCredential(value.credential) &&
     value.status === "AwaitingApproval" && value.permission === "Pending";
 }
-function isStatusResponse(value: unknown): value is SessionStatusResponse {
+function isStatusResponse(value: unknown, unavailableZeroCounterStatuses: readonly string[] = []): value is SessionStatusResponse {
   return isRecord(value) && isGuid(value.sessionId) && isSessionStatus(value.status) && isGuid(value.participantId) &&
     (value.role === "Creator" || value.role === "Joiner") && (value.permission === "Pending" || value.permission === "Approved") &&
     isDate(value.createdAt) && typeof value.revision === "number" && Number.isSafeInteger(value.revision) && value.revision >= 0 &&
     (value.pendingParticipantId === null || isGuid(value.pendingParticipantId)) &&
-    (value.transport === null || isSessionTransport(value.transport)) &&
+    (value.transport === null || isSessionTransport(value.transport) ||
+      (unavailableZeroCounterStatuses.includes(value.status) && isInitialUnavailableTransport(value.transport))) &&
     (value.recovery === null || isRecoveryCycle(value.recovery)) && typeof value.recoveryRetryEligible === "boolean";
+}
+function isInitialUnavailableTransport(value: unknown): value is SessionTransportResponse {
+  return isRecord(value) &&
+    value.status === "Unavailable" && value.negotiationEpoch === "0" && value.readinessGeneration === "0" && value.participantReady === false;
 }
 function isTicketResponse(value: unknown): value is ConnectionTicketResponse {
   return isRecord(value) && isCredential(value.ticket) && isDate(value.expiresAt);

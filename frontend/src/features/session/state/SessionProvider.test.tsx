@@ -135,15 +135,20 @@ describe("SessionProvider", () => {
 
   it("reconciles create before publishing authoritative state and never exposes the primary credential", async () => {
     const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+    const initialStatus = status({ status: "WaitingForPeer", revision: 0, pendingParticipantId: null,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false },
+      recovery: null, recoveryRetryEligible: false });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push({ input, init });
-      return String(input) === "/api/sessions" ? json(created, 201) : json(status());
+      return String(input) === "/api/sessions" ? json(created, 201) : json(initialStatus);
     }));
     const { result } = renderHook(() => useSession(), { wrapper });
     let success = false;
     await act(async () => { success = await result.current.create(); });
     expect(success).toBe(true);
-    expect(result.current.state.session).toMatchObject({ status: "WaitingForPeer", revision: 1, reconciliationRequired: false, pairingCode: "001234" });
+    expect(result.current.state.session).toMatchObject({ status: "WaitingForPeer", revision: 0, reconciliationRequired: false, pairingCode: "001234",
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false }, recovery: null });
+    expect(result.current.state.error).toBeNull();
     expect(JSON.stringify(result.current.state)).not.toContain(credential);
     expect(requests.map(({ input }) => String(input))).toEqual(["/api/sessions", `/api/sessions/${sessionId}`]);
     expect(requests[1]?.init?.headers).toBeInstanceOf(Headers);
@@ -152,11 +157,13 @@ describe("SessionProvider", () => {
 
   it("activates the controller after approved Connecting and reports local readiness once through authenticated REST", async () => {
     let authoritativeStatus: "WaitingForPeer" | "Connecting" | "Connected" = "WaitingForPeer";
-    let revision = 1;
+    let revision = 0;
     const pendingReport = deferred<Response>();
     const authoritativeSnapshot = () => status({ status: authoritativeStatus, revision,
-      transport: { status: authoritativeStatus === "Connected" ? "Ready" : "Negotiating", negotiationEpoch: "1", readinessGeneration: "1",
-        participantReady: authoritativeStatus === "Connected" } });
+      transport: authoritativeStatus === "WaitingForPeer"
+        ? { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false }
+        : { status: authoritativeStatus === "Connected" ? "Ready" : "Negotiating", negotiationEpoch: "1", readinessGeneration: "1",
+          participantReady: authoritativeStatus === "Connected" } });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/sessions") return json(created, 201);
@@ -173,6 +180,8 @@ describe("SessionProvider", () => {
     });
     const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
     await act(async () => { expect(await result.current.create()).toBe(true); });
+    expect(result.current.state.session).toMatchObject({ status: "WaitingForPeer", revision: 0,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
     const realtime = realtimeMock.options.at(-1) as RealtimeOptionsForTest;
     authoritativeStatus = "Connecting";
@@ -180,6 +189,7 @@ describe("SessionProvider", () => {
     act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
     await waitFor(() => expect(webRtcMock.options.length).toBe(1));
     expect(result.current.state.session?.status).toBe("Connecting");
+    expect(result.current.state.session?.transport).toMatchObject({ status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1" });
 
     act(() => webRtcMock.activateReadiness[0]?.(true));
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/connected"))).toHaveLength(1));
