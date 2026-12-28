@@ -9,14 +9,21 @@ export interface TransferSnapshot {
   acceptedAt: string | null; verificationDeadline: string | null; acknowledgementDeadline: string | null; reconciliationDeadline: string | null;
   receivedBytes: number; transferRevision: number; sessionRevision: number; terminalReason: string | null;
   receiverReportedSuccess: boolean; senderReportedSuccess: boolean;
+  /** Backend counters are JSON integers; validated safe integers are retained as canonical decimal strings. */
+  negotiationEpoch: string; readinessGeneration: string;
 }
 export interface TransferReconciliation { transfer: TransferSnapshot | null; nextAdmissionSequence: number | null; nextOperationSequence: number | null; sessionRevision: number | null; }
 export interface TransferMutationResult extends TransferReconciliation { transfer: TransferSnapshot; replayed: boolean; }
 export interface CreateTransferRequest { operationId: string; admissionSequence: number; expectedSessionRevision: number; kind: TransferKind; declaredBytes: number; fileName?: string; mimeHint?: string; utf16CodeUnits?: number; utf8PayloadBytes?: number; }
-export interface TransferDecisionRequest { operationId: string; operationSequence: number; expectedRevision: number; decision: "Accept" | "Reject"; }
-export interface TransferOperationRequest { operationId: string; operationSequence: number; expectedRevision: number; }
-export interface TransferProgressRequest extends TransferOperationRequest { receivedBytes: number; }
-export interface TransferOutcomeRequest extends TransferOperationRequest { outcome: "Succeeded" | "Failed"; reasonCode?: string; acknowledgementConfirmed?: boolean; }
+export interface TransferBinding { expectedNegotiationEpoch: string; expectedReadinessGeneration: string; }
+interface TransferOperationIdentity { operationId: string; operationSequence: number; expectedRevision: number; }
+export type TransferDecisionRequest = TransferOperationIdentity &
+  ({ decision: "Accept" } & TransferBinding | { decision: "Reject" });
+export type TransferOperationRequest = TransferOperationIdentity;
+export type BoundTransferOperationRequest = TransferOperationIdentity & TransferBinding;
+export interface TransferProgressRequest extends BoundTransferOperationRequest { receivedBytes: number; }
+export type TransferOutcomeRequest = TransferOperationIdentity &
+  ({ outcome: "Succeeded"; acknowledgementConfirmed: true } & TransferBinding | { outcome: "Failed"; reasonCode: string; acknowledgementConfirmed?: false; });
 
 export type TransferErrorCategory = "busy" | "expired" | "rejected" | "unavailable" | "authorization" | "rate_limited" | "network" | "timeout" | "cancelled" | "unexpected";
 export function transferErrorCategory(error: unknown): TransferErrorCategory {
@@ -38,6 +45,7 @@ const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const statuses: readonly string[] = ["Requested", "Accepted", "Transferring", "Verifying", "Completed", "Rejected", "Cancelled", "Failed"];
 function record(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function safeInt(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
+function safeTransportCounter(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function date(value: unknown): value is string { return typeof value === "string" && Number.isFinite(Date.parse(value)); }
 function nullableDate(value: unknown): value is string | null { return value === null || date(value); }
 function nullableString(value: unknown): value is string | null { return value === null || typeof value === "string"; }
@@ -52,6 +60,7 @@ export function parseTransferSnapshot(value: unknown, expectedSessionId: string,
       !isTransferStatus(value.status) || !date(value.createdAt) || !date(value.updatedAt) || !date(value.consentDeadline) ||
       !nullableDate(value.acceptedAt) || !nullableDate(value.verificationDeadline) || !nullableDate(value.acknowledgementDeadline) || !nullableDate(value.reconciliationDeadline) ||
       !safeInt(value.receivedBytes) || !safeInt(value.transferRevision) || !safeInt(value.sessionRevision) || !nullableString(value.terminalReason) ||
+      !safeTransportCounter(value.negotiationEpoch) || !safeTransportCounter(value.readinessGeneration) ||
       typeof value.receiverReportedSuccess !== "boolean" || typeof value.senderReportedSuccess !== "boolean") return null;
   const kind: TransferKind | null = value.metadata.kind === 0 ? "File" : value.metadata.kind === 1 ? "Text" : value.metadata.kind === 2 ? "Link" : null;
   if (!kind || !nullableString(value.metadata.fileName) || !nullableString(value.metadata.mimeHint) ||
@@ -71,8 +80,15 @@ export function parseTransferSnapshot(value: unknown, expectedSessionId: string,
     acceptedAt: value.acceptedAt, verificationDeadline: value.verificationDeadline, acknowledgementDeadline: value.acknowledgementDeadline,
     reconciliationDeadline: value.reconciliationDeadline, receivedBytes: value.receivedBytes, transferRevision: value.transferRevision,
     sessionRevision: value.sessionRevision, terminalReason: value.terminalReason, receiverReportedSuccess: value.receiverReportedSuccess,
-    senderReportedSuccess: value.senderReportedSuccess,
+    senderReportedSuccess: value.senderReportedSuccess, negotiationEpoch: String(value.negotiationEpoch), readinessGeneration: String(value.readinessGeneration),
   };
+}
+
+/** Canonical counters are safe for the numeric JSON fields declared by the current backend DTOs. */
+export function transportCounterToWireNumber(value: string): number | null {
+  if (!/^[1-9][0-9]*$/u.test(value)) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 && String(number) === value ? number : null;
 }
 
 export function parseTransferReconciliation(value: unknown, sessionId: string, transferId?: string): TransferReconciliation | null {

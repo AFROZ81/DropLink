@@ -192,7 +192,7 @@ public sealed class SessionHostingTests
 
     private sealed class NoOpTicketStore : IConnectionTicketStore
     {
-        public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant) => new(ConnectionTicketIssueError.Unauthorized);
+        public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant, Guid? recoveryCycleId = null) => new(ConnectionTicketIssueError.Unauthorized);
         public AuthenticatedParticipant? Consume(Guid sessionId, string? ticket) => null;
         public int RevokeParticipant(Guid sessionId, Guid participantId) => 0;
         public int RevokeSession(Guid sessionId) => 0;

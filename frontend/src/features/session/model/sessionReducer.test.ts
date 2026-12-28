@@ -71,6 +71,19 @@ describe("sessionReducer", () => {
     expect(conflicted.session).toEqual(current.session);
   });
 
+  it("refreshes recovery ticket budget and retry eligibility without inventing a session revision", () => {
+    const cycle = { cycleId: "55555555-5555-4555-8555-555555555555", purpose: "SignalROnly" as const, status: "Active" as const,
+      startedAt: "2030-01-01T00:00:00Z", deadlineAt: "2030-01-01T00:02:00Z", passiveDeadlineAt: "2030-01-01T00:00:30Z",
+      replacementDeadlineAt: null, replacementUsed: false, replacementEligible: false, participantTicketIssuancesRemaining: 5,
+      cooldownUntil: null, retryEligible: true, authorizedNegotiationInitiator: null };
+    const current = accept(snapshot({ status: "Connected", revision: 3, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery: { ...cycle, participantTicketIssuancesRemaining: 6 }, recoveryRetryEligible: true }));
+    const refreshed = accept(snapshot({ status: "Connected", revision: 3, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery: cycle, recoveryRetryEligible: false }), current);
+    expect(refreshed.error).toBeNull();
+    expect(refreshed.session?.revision).toBe(3);
+    expect(refreshed.session?.recovery?.participantTicketIssuancesRemaining).toBe(5);
+    expect(refreshed.session?.recoveryRetryEligible).toBe(false);
+  });
+
   it("preserves safe failure metadata for the matching operation and clears it on replacement work", () => {
     const startedState = sessionReducer(createInitialSessionState(), {
       type: "operationStarted", generation: 0, operation: { id: 3, kind: "join" },

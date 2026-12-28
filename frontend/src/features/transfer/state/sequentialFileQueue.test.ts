@@ -26,7 +26,7 @@ function snapshot(transferId: string, status: TransferSnapshot["status"], revisi
     metadata: { kind: "File", declaredBytes: 2, fileName: "same.bin", mimeHint: null, utf16CodeUnits: null, utf8PayloadBytes: null },
     status, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", consentDeadline: "2026-01-01T00:01:00Z",
     acceptedAt: null, verificationDeadline: null, acknowledgementDeadline: null, reconciliationDeadline: null, receivedBytes: 2,
-    transferRevision: revision, sessionRevision: revision, terminalReason: null,
+    transferRevision: revision, sessionRevision: revision, terminalReason: null, negotiationEpoch: "1", readinessGeneration: "1",
     receiverReportedSuccess: status === "Completed", senderReportedSuccess: status === "Completed" };
 }
 function admission(id: string): QueueFileAdmissionResult {
@@ -128,6 +128,32 @@ describe("SequentialFileQueue", () => {
     await test.queue.start();
     expect(test.queue.getSnapshot()).toMatchObject({ status: "Paused", pauseReason: "transport_unavailable", queuedCount: 1 });
     expect(test.request).not.toHaveBeenCalled();
+  });
+
+  it("keeps an active interrupted identity until its exact outcome, then requires explicit queue continuation", async () => {
+    const test = setup();
+    test.queue.add([file("active.bin"), file("later.bin")]);
+    await test.queue.start();
+    expect(test.queue.getSnapshot()).toMatchObject({ status: "Running", activeItemId: expect.any(String), queuedCount: 1 });
+
+    expect(test.queue.pauseForTransportInterruption()).toBe(true);
+    expect(test.queue.getSnapshot()).toMatchObject({ status: "Paused", pauseReason: "transport_interrupted", activeItemId: expect.any(String), queuedCount: 1 });
+    expect(await test.queue.continue()).toBe(false);
+    expect(test.request).toHaveBeenCalledTimes(1);
+
+    test.state.snapshot = snapshot(transferId1, "Failed", 3);
+    test.emit();
+    expect(test.queue.getSnapshot()).toMatchObject({ status: "Paused", pauseReason: "transport_interrupted", activeItemId: null, queuedCount: 1,
+      unsuccessfulCount: 1 });
+    expect(test.request).toHaveBeenCalledTimes(1);
+
+    test.request.mockImplementationOnce(async () => {
+      test.state.snapshot = snapshot(transferId2, "Requested", 1);
+      return admission(transferId2);
+    });
+    await test.queue.continue();
+    expect(test.request).toHaveBeenCalledTimes(2);
+    expect(test.queue.getSnapshot()).toMatchObject({ status: "Running", activeItemId: expect.any(String), queuedCount: 0 });
   });
 
   it("pauses on a definitive non-admission and requires explicit continuation", async () => {

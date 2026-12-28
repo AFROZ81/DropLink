@@ -15,7 +15,9 @@ const realtimeMock = vi.hoisted(() => ({
   options: [] as unknown[],
 }));
 const webRtcMock = vi.hoisted(() => ({ create: vi.fn<(options: unknown) => unknown>(), options: [] as Array<Record<string, unknown>>,
-  activateReadiness: [] as Array<(ready: boolean) => void>, setChannelStatus: [] as Array<(status: string) => void>, controllers: [] as unknown[] }));
+  activateReadiness: [] as Array<(ready: boolean) => void>, setChannelStatus: [] as Array<(status: string) => void>,
+  interrupt: [] as Array<(reason: string) => void>, controllers: [] as unknown[], lifecycle: [] as string[], failCreateAt: null as number | null,
+  signalingBoundaries: [] as unknown[], signalingConsumers: [] as Array<{ onEvent(event: SessionSignalingEvent): void; onFailure(failure: string): void }> }));
 
 vi.mock("../realtime/sessionRealtimeClient", () => ({
   SessionRealtimeClient: class {
@@ -31,19 +33,40 @@ vi.mock("../../webrtc/connection/webrtcSessionController", () => ({
   WebRtcSessionController: {
     create: (options: Record<string, unknown>) => {
       webRtcMock.options.push(options);
-      const callbacks = options.callbacks as { onStatus(status: string): void; onDataChannelStatus?(status: string): void; onReadiness?(ready: boolean): void };
-      const identity = options.identity as { sessionId: string; participantId: string; generation: number; role: "Creator" | "Joiner"; ownershipScope: object };
+      const callbacks = options.callbacks as { onStatus(status: string): void; onNegotiationStarted?(negotiationId: string, epoch: string): void; onDataChannelStatus?(status: string): void; onReadiness?(ready: boolean): void; onEstablishedInterruption?(reason: string): void };
+      const identity = options.identity as { sessionId: string; participantId: string; generation: number; peerGeneration: number; role: "Creator" | "Joiner"; negotiationEpoch: string; ownershipScope: object };
+      webRtcMock.lifecycle.push(`create:${identity.peerGeneration}:${identity.role}`);
+      if (webRtcMock.failCreateAt === webRtcMock.options.length - 1) return { created: false, failure: "construction_failed" };
       let locallyReady = false;
       const controller = {
         identity,
         isDisposed: false,
         get isLocallyReady() { return locallyReady; },
-        dispose: vi.fn(function (this: { isDisposed: boolean }) { if (this.isDisposed) return; this.isDisposed = true; callbacks.onStatus("closed"); }),
-        startInitialNegotiation: vi.fn(async () => ({ succeeded: true, negotiationId: "33333333-3333-4333-8333-333333333333" })),
+        acknowledgeAuthoritativeRecovery: vi.fn(() => true),
+        setTransferAuthorization: vi.fn(),
+        startAuthorizedReplacementNegotiation: vi.fn(async (signaling: { subscribeSignaling(consumer: { onEvent(event: SessionSignalingEvent): void; onFailure(failure: string): void }): () => void }) => {
+          webRtcMock.lifecycle.push(`start-replacement:${identity.peerGeneration}`);
+          callbacks.onNegotiationStarted?.("33333333-3333-4333-8333-333333333333", identity.negotiationEpoch);
+          webRtcMock.signalingBoundaries.push(signaling);
+          const consumer = { onEvent: vi.fn(), onFailure: vi.fn() };
+          webRtcMock.signalingConsumers.push(consumer);
+          signaling.subscribeSignaling(consumer);
+          return { succeeded: true, negotiationId: "33333333-3333-4333-8333-333333333333" };
+        }),
+        dispose: vi.fn(function (this: { isDisposed: boolean }) { if (this.isDisposed) return; this.isDisposed = true; webRtcMock.lifecycle.push(`dispose:${identity.peerGeneration}`); callbacks.onStatus("closed"); }),
+        startInitialNegotiation: vi.fn(async (signaling: { subscribeSignaling(consumer: { onEvent(event: SessionSignalingEvent): void; onFailure(failure: string): void }): () => void }) => {
+          callbacks.onNegotiationStarted?.("33333333-3333-4333-8333-333333333333", identity.negotiationEpoch);
+          webRtcMock.signalingBoundaries.push(signaling);
+          const consumer = { onEvent: vi.fn(), onFailure: vi.fn() };
+          webRtcMock.signalingConsumers.push(consumer);
+          signaling.subscribeSignaling(consumer);
+          return { succeeded: true, negotiationId: "33333333-3333-4333-8333-333333333333" };
+        }),
       };
       webRtcMock.controllers.push(controller);
       webRtcMock.activateReadiness.push((ready) => { locallyReady = ready; callbacks.onReadiness?.(ready); });
       webRtcMock.setChannelStatus.push((status) => callbacks.onDataChannelStatus?.(status));
+      webRtcMock.interrupt.push((reason) => callbacks.onEstablishedInterruption?.(reason));
       return { created: true, controller };
     },
   },
@@ -58,7 +81,7 @@ const joinerCredential = "B".repeat(43);
 const created = { sessionId, participantId, credential, pairingCode: "001234", expiresAt: "2030-01-01T00:05:00Z", status: "WaitingForPeer" };
 const status = (overrides: Record<string, unknown> = {}) => ({
   sessionId, participantId, role: "Creator", permission: "Approved", status: "WaitingForPeer",
-  createdAt: "2030-01-01T00:00:00Z", revision: 1, pendingParticipantId: null, ...overrides,
+  createdAt: "2030-01-01T00:00:00Z", revision: 1, pendingParticipantId: null, transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false }, recovery: null, recoveryRetryEligible: true, ...overrides,
 });
 const json = (value: unknown, statusCode = 200) => new Response(JSON.stringify(value), { status: statusCode, headers: { "Content-Type": "application/json" } });
 const wrapper = ({ children }: { children: ReactNode }) => <SessionProvider>{children}</SessionProvider>;
@@ -74,7 +97,12 @@ beforeEach(() => {
   webRtcMock.options.length = 0;
   webRtcMock.activateReadiness.length = 0;
   webRtcMock.setChannelStatus.length = 0;
+  webRtcMock.interrupt.length = 0;
   webRtcMock.controllers.length = 0;
+  webRtcMock.lifecycle.length = 0;
+  webRtcMock.signalingBoundaries.length = 0;
+  webRtcMock.signalingConsumers.length = 0;
+  webRtcMock.failCreateAt = null;
   realtimeMock.options.length = 0;
   realtimeMock.start.mockReset().mockResolvedValue({ connected: false, failure: "connection_failed" });
   realtimeMock.stop.mockReset().mockResolvedValue(true);
@@ -82,7 +110,7 @@ beforeEach(() => {
   realtimeMock.sendAnswer.mockReset().mockResolvedValue({ kind: "accepted" });
   realtimeMock.sendIceCandidate.mockReset().mockResolvedValue({ kind: "accepted" });
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); vi.restoreAllMocks(); });
 
 interface RealtimeOptionsForTest {
   sessionId: string;
@@ -95,10 +123,13 @@ interface RealtimeOptionsForTest {
 }
 
 describe("SessionProvider", () => {
-  it("exposes a render-safe queue contract and rejects queue files before an approved connected generation", () => {
-    const { result } = renderHook(() => useSession(), { wrapper });
+  it("exposes a render-safe queue contract and rejects queue files before an approved connected generation", async () => {
+    const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
     expect(result.current.fileQueue).toMatchObject({ status: "Empty", itemCount: 0 });
     expect(result.current.addFilesToQueue?.([new File([], "queued.bin")])).toEqual({ kind: "rejected", reason: "stale_binding" });
+    expect(result.current.selectTransferFile?.(new File([], "selected.bin"))).toBe(false);
+    expect(result.current.selectTransferText?.("Text", "draft")).toBe(false);
+    await act(async () => { expect(await result.current.requestTransfer?.()).toBe(false); });
     expect(JSON.stringify(result.current.fileQueue)).not.toContain("File");
   });
 
@@ -123,13 +154,16 @@ describe("SessionProvider", () => {
     let authoritativeStatus: "WaitingForPeer" | "Connecting" | "Connected" = "WaitingForPeer";
     let revision = 1;
     const pendingReport = deferred<Response>();
+    const authoritativeSnapshot = () => status({ status: authoritativeStatus, revision,
+      transport: { status: authoritativeStatus === "Connected" ? "Ready" : "Negotiating", negotiationEpoch: "1", readinessGeneration: "1",
+        participantReady: authoritativeStatus === "Connected" } });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/sessions") return json(created, 201);
       if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
       if (url.endsWith("/connected")) return pendingReport.promise;
-      if (init?.method === "GET") return json(status({ status: authoritativeStatus, revision }));
-      return json(status({ status: authoritativeStatus, revision }));
+      if (init?.method === "GET") return json(authoritativeSnapshot());
+      return json(authoritativeSnapshot());
     });
     vi.stubGlobal("fetch", fetchMock);
     realtimeMock.start.mockImplementation(async (rawOptions) => {
@@ -167,6 +201,427 @@ describe("SessionProvider", () => {
     expect(result.current.selectTransferFile?.(new File(["y"], "other.bin"))).toBe(false);
     await act(async () => { expect(await result.current.requestTransfer?.()).toBe(false); });
     expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "POST" && String(url).includes("/transfers"))).toHaveLength(0);
+  });
+
+  it("reconnects signaling with a fresh cycle-bound ticket while preserving a healthy WebRTC owner", async () => {
+    let authoritativeStatus: "WaitingForPeer" | "Connecting" | "Connected" = "WaitingForPeer";
+    let revision = 1;
+    const cycleId = "66666666-6666-4666-8666-666666666666";
+    const cycleStartedAt = Date.now();
+    let recovery: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "I".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.includes("/connection-ticket?recoveryCycleId=")) return json({ ticket: "R".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) return json(status({ status: "Connected", revision: 4 }));
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string };
+        recovery = { cycleId, purpose: "SignalROnly", status: "Active", startedAt: new Date(cycleStartedAt).toISOString(), deadlineAt: new Date(cycleStartedAt + 120_000).toISOString(),
+          passiveDeadlineAt: new Date(cycleStartedAt + 30_000).toISOString(), replacementDeadlineAt: null, replacementUsed: false, replacementEligible: false,
+          participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true, authorizedNegotiationInitiator: null };
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 5,
+          transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true },
+          recovery, replay: false });
+      }
+      if (init?.method === "GET") return json(status({ status: authoritativeStatus, revision,
+        transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery, recoveryRetryEligible: true }));
+      return json(status({ status: authoritativeStatus, revision }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (rawOptions) => {
+      await (rawOptions as RealtimeOptionsForTest).getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    const initialRealtime = realtimeMock.options.at(-1) as RealtimeOptionsForTest;
+    authoritativeStatus = "Connecting";
+    revision = 2;
+    act(() => initialRealtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritativeStatus = "Connected";
+    revision = 4;
+    act(() => initialRealtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision }));
+    await waitFor(() => expect(result.current.state.session?.status).toBe("Connected"));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    act(() => initialRealtime.onClosed());
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    expect(realtimeMock.start).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url) === `/api/sessions/${sessionId}/recovery` && init?.method === "POST")).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(`recoveryCycleId=${cycleId}`))).toBe(true);
+    expect(result.current.state.webRtc).toBe("connected");
+    expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).not.toHaveBeenCalled();
+    expect(result.current.state.session?.status).toBe("Connected");
+  });
+
+  it("routes an established interruption through one passive recovery workflow and requires authoritative bilateral Ready", async () => {
+    const cycleId = "77777777-7777-4777-8777-777777777777";
+    const startedAt = Date.now();
+    const cycle = { cycleId, purpose: "Transport", status: "Active", startedAt: new Date(startedAt).toISOString(),
+      deadlineAt: new Date(startedAt + 120_000).toISOString(), passiveDeadlineAt: new Date(startedAt + 30_000).toISOString(),
+      replacementDeadlineAt: null, replacementUsed: false, replacementEligible: false, participantTicketIssuancesRemaining: 6,
+      cooldownUntil: null, retryEligible: true, authorizedNegotiationInitiator: null };
+    let authoritative = status({ status: "WaitingForPeer", revision: 1 });
+    let realtime!: RealtimeOptionsForTest;
+    let recoveryStarts = 0;
+    let lossReports = 0;
+    let readinessReports = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        recoveryStarts += 1;
+        const request = JSON.parse(String(init.body)) as { requestId: string };
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 5,
+          transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery: cycle, replay: false });
+      }
+      if (url.endsWith("/recovery/readiness") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; report: string };
+        if (request.report === "transportLost") {
+          lossReports += 1;
+          authoritative = status({ status: "Connected", revision: 6, transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: cycle });
+          return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 6, transport: authoritative.transport, recovery: cycle, replay: false });
+        }
+        readinessReports += 1;
+        const completedCycle = { ...cycle, status: "Completed" };
+        authoritative = status({ status: "Connected", revision: 8, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "2", participantReady: true }, recovery: completedCycle });
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 8, transport: authoritative.transport, recovery: completedCycle, replay: false });
+      }
+      if (init?.method === "GET") return json(authoritative);
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => {
+      realtime = options as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2, transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    act(() => { webRtcMock.activateReadiness[0]?.(false); webRtcMock.interrupt[0]?.("connection_failed"); webRtcMock.interrupt[0]?.("grace_expired"); });
+    await waitFor(() => expect(lossReports).toBe(1));
+    expect(recoveryStarts).toBe(1);
+    expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).not.toHaveBeenCalled();
+    expect(result.current.state.session?.status).toBe("Connected");
+    expect(result.current.state.webRtc).toBe("temporarily_interrupted");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(readinessReports).toBe(1));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    expect((webRtcMock.controllers[0] as { acknowledgeAuthoritativeRecovery: ReturnType<typeof vi.fn> }).acknowledgeAuthoritativeRecovery)
+      .toHaveBeenCalledWith("1", "2");
+    expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("invalidates and disposes the old peer before authorized replacement creation (factory failure: %s)", async (factoryFailure) => {
+    if (factoryFailure) webRtcMock.failCreateAt = 1;
+    const cycleId = "88888888-8888-4888-8888-888888888888";
+    const now = Date.now();
+    const cycle = { cycleId, purpose: "Transport", status: "Active", startedAt: new Date(now - 1_000).toISOString(),
+      deadlineAt: new Date(now + 119_000).toISOString(), passiveDeadlineAt: new Date(now - 1).toISOString(), replacementDeadlineAt: null,
+      replacementUsed: false, replacementEligible: true, participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true,
+      authorizedNegotiationInitiator: "Creator" };
+    const authorizedCycle = { ...cycle, replacementUsed: true, replacementEligible: false,
+      replacementDeadlineAt: new Date(now + 30_000).toISOString() };
+    let authoritative = status({ status: "WaitingForPeer", revision: 1 });
+    let realtime!: RealtimeOptionsForTest;
+    const pendingReplacementStatus = deferred<Response>();
+    let replacementStatusReads = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; operation: string };
+        authoritative = status({ status: "Connected", revision: 7, transport: { status: "Negotiating", negotiationEpoch: "2", readinessGeneration: "3", participantReady: false }, recovery: authorizedCycle });
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 7, transport: authoritative.transport,
+          recovery: authorizedCycle, replay: false });
+      }
+      if (init?.method === "GET") {
+        if ((authoritative.recovery as { replacementUsed?: boolean } | null)?.replacementUsed) {
+          replacementStatusReads += 1;
+          if (replacementStatusReads === 2) return pendingReplacementStatus.promise;
+        }
+        return json(authoritative);
+      }
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => { realtime = options as RealtimeOptionsForTest; await realtime.getFreshTicket(); return { connected: true }; });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2, transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    authoritative = status({ status: "Connected", revision: 5, transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: cycle });
+
+    act(() => { webRtcMock.activateReadiness[0]?.(false); webRtcMock.interrupt[0]?.("connection_failed"); webRtcMock.interrupt[0]?.("grace_expired"); });
+    await waitFor(() => expect(webRtcMock.options).toHaveLength(2));
+    if (factoryFailure) expect(webRtcMock.lifecycle.slice(-2)).toEqual(["dispose:1", "create:2:Creator"]);
+    else {
+      const earlyReplacementCandidate: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: "33333333-3333-4333-8333-333333333333",
+        negotiationEpoch: "2", senderParticipantId: joinerId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+      await waitFor(() => expect(replacementStatusReads).toBe(2));
+      act(() => realtime.onSignaling?.(earlyReplacementCandidate));
+      pendingReplacementStatus.resolve(json(authoritative));
+      await waitFor(() => expect(webRtcMock.lifecycle).toContain("start-replacement:2"));
+      expect(webRtcMock.lifecycle.slice(-3)).toEqual(["dispose:1", "create:2:Creator", "start-replacement:2"]);
+      expect(webRtcMock.signalingConsumers[1]?.onEvent).toHaveBeenCalledWith(earlyReplacementCandidate);
+      const oldBoundary = webRtcMock.signalingBoundaries[0] as { sendSignalingOffer(request: unknown): Promise<{ kind: string }> };
+      const replacementBoundary = webRtcMock.signalingBoundaries[1] as { sendSignalingOffer(request: unknown): Promise<{ kind: string }> };
+      await expect(oldBoundary.sendSignalingOffer({ sessionId, negotiationId: "33333333-3333-4333-8333-333333333333", negotiationEpoch: "1", sdp: "v=0\r\n" }))
+        .resolves.toMatchObject({ kind: "failed", reason: "obsolete" });
+      await expect(replacementBoundary.sendSignalingOffer({ sessionId, negotiationId: "33333333-3333-4333-8333-333333333333", negotiationEpoch: "2", sdp: "v=0\r\n" }))
+        .resolves.toEqual({ kind: "accepted" });
+      expect(realtimeMock.sendOffer).toHaveBeenCalledOnce();
+      const replacementCandidate: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: "33333333-3333-4333-8333-333333333333",
+        negotiationEpoch: "2", senderParticipantId: joinerId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+      act(() => realtime.onSignaling?.(replacementCandidate));
+      expect(webRtcMock.signalingConsumers[1]?.onEvent).toHaveBeenCalledWith(replacementCandidate);
+    }
+    expect(webRtcMock.options[1]?.authorization).toMatchObject({ status: "Connected", replacement: { cycleId, revision: 7, epoch: "2", readinessGeneration: "3" } });
+    expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+    expect(result.current.state.session?.status).toBe("Connected");
+    if (factoryFailure) expect(webRtcMock.controllers).toHaveLength(1);
+    else {
+      expect(webRtcMock.controllers).toHaveLength(2);
+      expect((webRtcMock.controllers[1] as { startInitialNegotiation: ReturnType<typeof vi.fn> }).startInitialNegotiation).not.toHaveBeenCalled();
+      expect((webRtcMock.controllers[1] as { startAuthorizedReplacementNegotiation: ReturnType<typeof vi.fn> }).startAuthorizedReplacementNegotiation).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("uses explicit peerless Retry connection to create one backend-authorized replacement after the old peer is retired", async () => {
+    const documentAdd = vi.spyOn(document, "addEventListener");
+    const documentRemove = vi.spyOn(document, "removeEventListener");
+    const windowAdd = vi.spyOn(window, "addEventListener");
+    const windowRemove = vi.spyOn(window, "removeEventListener");
+    const now = Date.now();
+    const cycleId = "abababab-abab-4bab-8bab-abababababab";
+    const cycle = { cycleId, purpose: "Transport", status: "Active", startedAt: new Date(now - 40_000).toISOString(),
+      deadlineAt: new Date(now + 80_000).toISOString(), passiveDeadlineAt: new Date(now - 10_000).toISOString(), replacementDeadlineAt: null,
+      replacementUsed: false, replacementEligible: true, participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true,
+      authorizedNegotiationInitiator: "Creator" };
+    const exhaustedCycle = { ...cycle, status: "Exhausted" };
+    const retryCycle = { ...cycle, cycleId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd" };
+    const authorizedCycle = { ...cycle, replacementUsed: true, replacementEligible: false,
+      replacementDeadlineAt: new Date(now + 30_000).toISOString() };
+    let authoritative = status({ status: "WaitingForPeer", revision: 1 });
+    let realtime!: RealtimeOptionsForTest;
+    let replacementRequests = 0;
+    let transportStarts = 0;
+    let holdForegroundSnapshot = false;
+    const foregroundSnapshot = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; operation: string };
+        if (request.operation === "startTransport") {
+          transportStarts += 1;
+          authoritative = status({ status: "Connected", revision: 6,
+            transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: retryCycle });
+          return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 6, transport: authoritative.transport,
+            recovery: retryCycle, replay: false });
+        }
+        expect(request.operation).toBe("requestReplacementNegotiation");
+        replacementRequests += 1;
+        const authorized = { ...authorizedCycle, cycleId: retryCycle.cycleId };
+        authoritative = status({ status: "Connected", revision: 7,
+          transport: { status: "Negotiating", negotiationEpoch: "2", readinessGeneration: "3", participantReady: false }, recovery: authorized });
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 7, transport: authoritative.transport,
+          recovery: authorized, replay: false });
+      }
+      if (url.endsWith("/recovery/readiness") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; report: string };
+        expect(request.report).toBe("participantReady");
+        const completed = { ...authorizedCycle, cycleId: retryCycle.cycleId, status: "Completed" };
+        authoritative = status({ status: "Connected", revision: 8,
+          transport: { status: "Ready", negotiationEpoch: "2", readinessGeneration: "3", participantReady: true }, recovery: completed });
+        return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 8, transport: authoritative.transport,
+          recovery: completed, replay: false });
+      }
+      if (init?.method === "GET") {
+        if (holdForegroundSnapshot) { holdForegroundSnapshot = false; return foregroundSnapshot.promise; }
+        return json(authoritative);
+      }
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => { realtime = options as RealtimeOptionsForTest; await realtime.getFreshTicket(); return { connected: true }; });
+    const { result, unmount } = renderHook(() => useSession(), { wrapper: strictWrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2, transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    const statusReadsBeforeForeground = fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length;
+    holdForegroundSnapshot = true;
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("pageshow"));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length)
+      .toBe(statusReadsBeforeForeground + 1));
+    foregroundSnapshot.resolve(json(authoritative));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length)
+      .toBe(statusReadsBeforeForeground + 2));
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const statusReadsBeforeHidden = fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length)
+      .toBe(statusReadsBeforeHidden);
+    visibility.mockRestore();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+    expect(result.current.state.session?.status).toBe("Connected");
+
+    authoritative = status({ status: "Connected", revision: 5,
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: exhaustedCycle });
+    act(() => webRtcMock.interrupt[0]?.("connection_failed"));
+    await waitFor(() => expect((webRtcMock.controllers[0] as { isDisposed: boolean }).isDisposed).toBe(true));
+    expect(result.current.state.webRtc).toBe("temporarily_interrupted");
+    expect(result.current.state.session?.status).toBe("Connected");
+    expect(replacementRequests).toBe(0);
+    expect(transportStarts).toBe(0);
+
+    let firstRetry = false;
+    let secondRetry = false;
+    await act(async () => {
+      const first = result.current.retryConnection?.() ?? Promise.resolve(false);
+      const second = result.current.retryConnection?.() ?? Promise.resolve(false);
+      [firstRetry, secondRetry] = await Promise.all([first, second]);
+    });
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(2));
+    expect(firstRetry).toBe(true);
+    expect(secondRetry).toBe(true);
+    expect(transportStarts).toBe(1);
+    expect(replacementRequests).toBe(1);
+    expect(webRtcMock.lifecycle).toContain("start-replacement:2");
+    expect(webRtcMock.options[1]?.identity).toMatchObject({ peerGeneration: 2, negotiationEpoch: "2", readinessGeneration: "3" });
+    act(() => webRtcMock.activateReadiness[1]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/recovery/readiness") && init?.method === "POST" &&
+      JSON.parse(String(init.body)).report === "participantReady")).toBe(true);
+    expect(result.current.state.session?.status).toBe("Connected");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+    unmount();
+    expect(documentAdd.mock.calls.filter(([type]) => type === "visibilitychange")).toHaveLength(1);
+    expect(documentRemove.mock.calls.filter(([type]) => type === "visibilitychange")).toHaveLength(1);
+    expect(windowAdd.mock.calls.filter(([type]) => type === "pageshow")).toHaveLength(1);
+    expect(windowRemove.mock.calls.filter(([type]) => type === "pageshow")).toHaveLength(1);
+  });
+
+  it("defers transport recovery during an active SignalROnly cycle and reconciles once it settles", async () => {
+    const signalCycleId = "99999999-9999-4999-8999-999999999999";
+    const transportCycleId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const now = Date.now();
+    const signalCycle = { cycleId: signalCycleId, purpose: "SignalROnly", status: "Active", startedAt: new Date(now - 1_000).toISOString(),
+      deadlineAt: new Date(now + 119_000).toISOString(), passiveDeadlineAt: new Date(now + 30_000).toISOString(), replacementDeadlineAt: null,
+      replacementUsed: false, replacementEligible: false, participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true,
+      authorizedNegotiationInitiator: null };
+    const transportCycle = { ...signalCycle, cycleId: transportCycleId, purpose: "Transport", status: "Active",
+      passiveDeadlineAt: new Date(now + 30_000).toISOString() };
+    let authoritative = status({ status: "WaitingForPeer", revision: 1 });
+    let realtime!: RealtimeOptionsForTest;
+    let transportStarts = 0;
+    let transportLossReports = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; operation: string };
+        if (request.operation === "startTransport") {
+          transportStarts += 1;
+          return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 7,
+            transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery: transportCycle, replay: false });
+        }
+      }
+      if (url.endsWith("/recovery/readiness") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body)) as { requestId: string; report: string };
+        if (request.report === "transportLost") {
+          transportLossReports += 1;
+          authoritative = status({ status: "Connected", revision: 8, transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: transportCycle });
+          return json({ requestId: request.requestId, sessionId, status: "Connected", revision: 8, transport: authoritative.transport, recovery: transportCycle, replay: false });
+        }
+      }
+      if (init?.method === "GET") return json(authoritative);
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => { realtime = options as RealtimeOptionsForTest; await realtime.getFreshTicket(); return { connected: true }; });
+    const { result } = renderHook(() => useSession(), { wrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2, transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    authoritative = status({ status: "Connected", revision: 5, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true }, recovery: signalCycle });
+    act(() => { webRtcMock.activateReadiness[0]?.(false); webRtcMock.interrupt[0]?.("connection_failed"); });
+    await waitFor(() => expect(result.current.state.webRtc).toBe("temporarily_interrupted"));
+    expect(transportStarts).toBe(0);
+    expect(transportLossReports).toBe(0);
+
+    authoritative = status({ status: "Connected", revision: 6, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true },
+      recovery: { ...signalCycle, status: "Completed" } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 6 }));
+    await waitFor(() => expect(transportLossReports).toBe(1));
+    expect(transportStarts).toBe(1);
+    expect(fetchMock.mock.calls.filter(([url, init]) => String(url).endsWith("/recovery") && init?.method === "POST")).toHaveLength(1);
+    expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).not.toHaveBeenCalled();
+    expect(result.current.state.session?.status).toBe("Connected");
   });
 
   it("reconciles an ambiguous readiness report once and closes instead of retrying", async () => {
@@ -674,11 +1129,11 @@ describe("SessionProvider", () => {
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { expect(await result.current.join("001234")).toBe(true); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
-    const outgoing = { sessionId, negotiationId: pendingId, sdp: "v=0\n" };
+    const outgoing = { sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" };
     await act(async () => { await result.current.sendSignalingOffer?.(outgoing); });
     expect(realtimeMock.sendOffer).not.toHaveBeenCalled();
-    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" };
-    const ice: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\r\n" };
+    const ice: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
     act(() => realtimeOptions.onSignaling?.(ice));
     act(() => realtimeOptions.onSignaling?.(ice));
@@ -719,7 +1174,7 @@ describe("SessionProvider", () => {
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
     vi.useFakeTimers();
-    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" };
+    const offer: SessionSignalingEvent = { event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" };
     act(() => realtimeOptions.onSignaling?.(offer));
     await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
     act(() => realtimeOptions.onSignaling?.(offer));
@@ -748,10 +1203,10 @@ describe("SessionProvider", () => {
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
-    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
-    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
-    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\na=conflict\r\n" }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\r\na=conflict\r\n" }));
     const onEvent = vi.fn();
     const onFailure = vi.fn();
     act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
@@ -776,7 +1231,7 @@ describe("SessionProvider", () => {
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
     for (let index = 1; index <= 17; index += 1) {
-      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
         senderParticipantId: participantId, candidate: `candidate:${index} 1 UDP 2122260223 192.0.2.1 5000 typ host`, sdpMid: "0", sdpMLineIndex: 0 }));
     }
     const onEvent = vi.fn();
@@ -805,7 +1260,7 @@ describe("SessionProvider", () => {
     for (let index = 1; index <= 16; index += 1) {
       const prefix = `candidate:${index} 1 UDP 2122260223 192.0.2.1 5000 typ host x `;
       const candidate = `${prefix}${"a".repeat(2_040 - prefix.length)}`;
-      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+      act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
         senderParticipantId: participantId, candidate, sdpMid: "0", sdpMLineIndex: 0 }));
     }
     const onEvent = vi.fn();
@@ -832,7 +1287,7 @@ describe("SessionProvider", () => {
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
     vi.useFakeTimers();
-    const candidate: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    const candidate: SessionSignalingEvent = { event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 };
     act(() => realtimeOptions.onSignaling?.(candidate));
     await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
@@ -861,9 +1316,9 @@ describe("SessionProvider", () => {
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
-    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
-    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: "77777777-7777-4777-8777-777777777777",
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: "77777777-7777-4777-8777-777777777777", negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:2 1 UDP 2122260223 192.0.2.2 5001 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
     const onEvent = vi.fn();
     const onFailure = vi.fn();
@@ -891,9 +1346,9 @@ describe("SessionProvider", () => {
     const { result } = renderHook(() => useSession(), { wrapper });
     await act(async () => { await result.current.join("001234"); });
     await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
-    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    act(() => realtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
-    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
+    act(() => realtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" }));
     const oldRealtimeOptions = realtimeOptions;
     act(() => result.current.reset());
     expect(result.current.state.session).toBeNull();
@@ -904,8 +1359,8 @@ describe("SessionProvider", () => {
     const onEvent = vi.fn();
     const onFailure = vi.fn();
     act(() => result.current.subscribeSignaling!({ onEvent, onFailure }));
-    act(() => oldRealtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" }));
-    act(() => oldRealtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId,
+    act(() => oldRealtimeOptions.onSignaling?.({ event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" }));
+    act(() => oldRealtimeOptions.onSignaling?.({ event: "IceCandidateReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1",
       senderParticipantId: participantId, candidate: "candidate:2 1 UDP 2122260223 192.0.2.2 5001 typ host", sdpMid: "0", sdpMLineIndex: 0 }));
     expect(onEvent).not.toHaveBeenCalled();
     expect(onFailure).not.toHaveBeenCalled();

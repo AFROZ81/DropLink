@@ -37,7 +37,7 @@ describe("SessionStatusPanel", () => {
 
   it("distinguishes authoritative backend Connected from local peer readiness", () => {
     render(<SessionStatusPanel state={sessionState("Connected")} />);
-    expect(screen.getByRole("heading", { name: "Session reported connected" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Control connection unavailable" })).toBeInTheDocument();
     expect(screen.getByText(/Peer connection: Not started/)).toBeInTheDocument();
     expect(screen.queryByText(/progress/i)).not.toBeInTheDocument();
   });
@@ -46,8 +46,44 @@ describe("SessionStatusPanel", () => {
     const state = sessionState("Connected");
     state.webRtc = "failed";
     render(<SessionStatusPanel state={state} />);
-    expect(screen.getByRole("heading", { name: "Session reported connected" })).toBeInTheDocument();
-    expect(screen.getByText(/does not currently have a healthy peer connection/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Connection interrupted" })).toBeInTheDocument();
+    expect(screen.getByText(/Automatic recovery could not restore the connection/)).toBeInTheDocument();
+  });
+
+  it("offers explicit retry only when the authoritative snapshot says it is eligible", async () => {
+    const state = sessionState("Connected");
+    state.webRtc = "failed";
+    state.session!.recoveryRetryEligible = true;
+    const retryConnection = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+    render(<SessionStatusPanel state={state} onRetryConnection={retryConnection} />);
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    await waitFor(() => expect(retryConnection).toHaveBeenCalledOnce());
+  });
+
+  it("announces recovery status and suppresses repeated retry clicks while the explicit action is pending", async () => {
+    const state = sessionState("Connected");
+    state.webRtc = "failed";
+    state.session!.recoveryRetryEligible = true;
+    let finish!: (value: boolean) => void;
+    const retryConnection = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    render(<SessionStatusPanel state={state} onRetryConnection={retryConnection} />);
+    expect(screen.getByRole("status")).toHaveAttribute("aria-live", "polite");
+    const retry = screen.getByRole("button", { name: "Retry connection" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(retryConnection).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Retrying connection…" })).toBeDisabled();
+    finish(true);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry connection" })).toBeEnabled());
+  });
+
+  it("gives terminal state precedence over recovery retry availability", () => {
+    const state = sessionState("Closed");
+    state.webRtc = "failed";
+    state.session!.recoveryRetryEligible = true;
+    render(<SessionStatusPanel state={state} onRetryConnection={vi.fn(async () => true)} />);
+    expect(screen.getByRole("heading", { name: "Session closed" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry connection" })).not.toBeInTheDocument();
   });
 
   it.each(["Creator", "Joiner"] as const)("allows the approved %s to end a healthy Connected session and refresh status", async (role) => {
@@ -88,7 +124,7 @@ describe("SessionStatusPanel", () => {
     const state = sessionState("Connected");
     state.webRtc = "temporarily_interrupted";
     render(<SessionStatusPanel state={state} />);
-    expect(screen.getByText(/no automatic reconnection is attempted/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Connection interrupted" })).toBeInTheDocument();
     expect(screen.getByText(/does not confirm that the server closed the session/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "End session" }));
     await waitFor(() => expect(closeSession).toHaveBeenCalledOnce());

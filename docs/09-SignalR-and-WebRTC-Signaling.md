@@ -73,7 +73,9 @@ On participant removal or session termination, the server revokes tickets, remov
 
 Notifications can be missed or arrive out of order. Each state notification includes the authoritative session `revision`. Clients should ignore state updates older than the latest revision they have applied and use the authenticated REST status endpoint as the authoritative reconciliation read. Notification delivery is not acknowledged by the backend. A participant's HTTP connectivity report is a participant-reported state, not proof of browser-to-browser network connectivity.
 
-If the initial offer or answer is missed, or the browser cannot establish the same negotiation after reconnecting, there is no SDP replay, automatic renegotiation, ICE restart, or backend recovery store. Fail closed: close the session and create a new one. The browser integration owns the peer connection and expected DataChannel readiness; the backend cannot observe ICE connectivity or independently verify peer state.
+If the initial offer or answer is missed, or initial negotiation fails, do not replay SDP or ICE; preserve the initial fail-closed behavior. After establishment, the accepted D.5 design uses backend-authoritative, bounded transport recovery: retain the current peer during passive recovery, and create one replacement peer only after a valid backend-authorized epoch and readiness-generation advance. D.5.5 starts one replacement negotiation under that peer owner: Creator sends one fresh offer; Joiner waits for that authorized offer and sends one answer. Both directions use the existing DataChannel contract. The backend accepts Creator ICE after the replacement offer is accepted and before the answer; Joiner ICE remains blocked until answer acceptance. The backend cannot observe ICE connectivity or independently verify peer state, and recovery does not resume or replay transfer content.
+
+The backend allows one active recovery purpose per logical session. Provider integration serializes overlapping workflows: an established WebRTC interruption observed during an active `SignalROnly` cycle is held as a bounded owner-bound observation and rechecked after authoritative cycle settlement; it does not start a competing `Transport` cycle. Replacement negotiation reuses the existing SignalR recovery coordinator when the hub is unavailable, then fetches fresh authenticated status and rechecks cycle, epoch, readiness generation and deadlines before SDP starts. SignalR recovery may use an already-active transport cycle without creating a second cycle. No polling or second SignalR retry loop is introduced. Ownership, deadline, cooldown and current backend eligibility are revalidated before any later command. Ambiguous SDP invocation results are not blindly replayed; a matching inbound answer can establish that an ambiguous Creator offer was delivered. There is no general signaling replay or proof of relay registration from session status alone.
 
 ## 3.1 Transfer lifecycle notifications
 
@@ -174,7 +176,7 @@ Either approved participant may send candidates for the existing accepted negoti
 }
 ```
 
-End-of-candidates is represented by `candidate: ""`; at least one of `sdpMid` or `sdpMLineIndex` must still be supplied. Do not send a new offer, answer, renegotiation, or ICE restart after the session reaches `Connected`.
+End-of-candidates is represented by `candidate: ""`; at least one of `sdpMid` or `sdpMLineIndex` must still be supplied. The original negotiation does not continue after `Connected`. The separately authorized D.5 replacement flow introduces a new offer/answer only after backend replacement authorization; it does not perform ICE restart. D.5.5 implements this replacement SDP flow under the current peer owner and authorized epoch.
 
 The client invocation result example:
 

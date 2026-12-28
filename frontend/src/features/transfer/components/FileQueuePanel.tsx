@@ -81,8 +81,8 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
     if (result.files) processFiles(result.files);
   };
 
-  const canClear = (snapshot.status === "Finished" || snapshot.status === "Cancelled") && snapshot.activeItemId === null &&
-    snapshot.pendingAdmissionItemId === null && snapshot.uncertainItemId === null;
+  const canClear = (snapshot.status === "Finished" || snapshot.status === "Cancelled" || snapshot.status === "Paused" && snapshot.queuedCount === 0) &&
+    snapshot.activeItemId === null && snapshot.pendingAdmissionItemId === null && snapshot.uncertainItemId === null;
   const canStop = !snapshot.stopAdvancement && snapshot.status !== "Finished" && snapshot.status !== "Cancelled" &&
     snapshot.status !== "Invalidated" && snapshot.status !== "Uncertain" && (snapshot.queuedCount > 0 || snapshot.pendingAdmissionItemId !== null);
 
@@ -139,8 +139,10 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
       {snapshot.status === "Ready" ? <button type="button" className="dl-button dl-button--primary" disabled={disabled || snapshot.queuedCount === 0}
         onClick={() => { setFeedback(null); void start(); }}>Start sharing</button> : null}
       {snapshot.status === "Starting" ? <span className="dl-queue-action-note">Starting the next file request…</span> : null}
-      {snapshot.status === "Paused" && snapshot.queuedCount > 0 ? <button type="button" className="dl-button dl-button--primary" disabled={disabled}
+      {snapshot.status === "Paused" && snapshot.queuedCount > 0 && snapshot.activeItemId === null && snapshot.pendingAdmissionItemId === null ? <button type="button" className="dl-button dl-button--primary" disabled={disabled}
         onClick={() => { setFeedback(null); void continueQueue(); }}>Continue sharing</button> : null}
+      {snapshot.status === "Paused" && snapshot.activeItemId !== null ? <button type="button" className="dl-button" disabled={disabled}
+        onClick={() => { setFeedback(null); void reconcile(); }}>Reconcile active transfer</button> : null}
       {canStop ? <button type="button" className="dl-button" onClick={() => { setFeedback(null); cancelRemaining(); }}>
         Cancel remaining files</button> : null}
       {snapshot.status === "Uncertain" ? <>
@@ -190,6 +192,7 @@ function pauseMessage(reason: FileQueueSnapshot["pauseReason"]): string {
   switch (reason) {
     case "contention": return "Another transfer is active. This file remains queued; continue when the outgoing transfer slot is available.";
     case "transport_unavailable": return "The local peer connection is not ready. This file remains queued.";
+    case "transport_interrupted": return "The peer connection was interrupted. The active transfer must be reconciled; remaining files stay queued and will not restart automatically.";
     case "rejected": return "The receiver declined this file. It will not be retried automatically.";
     case "cancelled": return "The active file was cancelled. It will not be retried automatically.";
     case "failed": return "The active file failed. It will not be retried automatically.";

@@ -18,6 +18,18 @@ public interface ISessionManager
     SignalingParticipantContext? ResolveSignalingContext(Guid sessionId, Guid participantId);
     SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential);
     SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false);
+    RecoveryOperationResult StartOrJoinRecovery(Guid sessionId, Guid participantId, string? credential, long expectedRevision, RecoveryPurpose purpose) => new(SessionError.InvalidState);
+    SessionOperationResult ReportRecoveryTransportLoss(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => SessionOperationResult.Fail(SessionError.InvalidState);
+    SessionOperationResult ReportRecoveryReadiness(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => SessionOperationResult.Fail(SessionError.InvalidState);
+    SessionOperationResult RequestReplacementNegotiation(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => SessionOperationResult.Fail(SessionError.InvalidState);
+    SessionOperationResult CompleteRecovery(Guid sessionId, Guid participantId, string? credential, Guid cycleId, bool exhausted) => SessionOperationResult.Fail(SessionError.InvalidState);
+    SessionOperationResult ReadRecoveryState(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
+    bool TryUseRecoveryTicketBudget(Guid sessionId, Guid participantId, string? credential, Guid cycleId) => false;
+    RecoveryOperationResult ExecuteRecoveryOperation(Guid sessionId, Guid participantId, string? credential, RecoveryOperationCommand command) => new(SessionError.InvalidState);
+    ConnectionTicketAuthorization? GetConnectionTicketAuthorization(AuthenticatedParticipant participant, Guid? requestedRecoveryCycleId) => null;
+    bool IsConnectionTicketAuthorizationCurrent(AuthenticatedParticipant participant, Guid? recoveryCycleId) => false;
+    bool TryConsumeConnectionTicketAuthorization(AuthenticatedParticipant participant, Guid? recoveryCycleId) => false;
+    bool TryUseRecoveryTicketBudget(AuthenticatedParticipant participant, Guid cycleId) => false;
     TransferOperationResult AdmitTransfer(Guid sessionId, Guid participantId, string? credential, CreateTransferRequest request) => TransferOperationResult.Fail(TransferError.InvalidState);
     TransferOperationResult ReadCurrentTransfer(Guid sessionId, Guid participantId, string? credential) => TransferOperationResult.Fail(TransferError.InvalidState);
     TransferOperationResult ReadTransfer(Guid sessionId, Guid participantId, string? credential, Guid transferId) => TransferOperationResult.Fail(TransferError.InvalidState);

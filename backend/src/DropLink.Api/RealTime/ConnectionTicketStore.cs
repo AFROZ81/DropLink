@@ -5,14 +5,14 @@ namespace DropLink.Api.RealTime;
 
 public interface IConnectionTicketStore
 {
-    ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant);
+    ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant, Guid? recoveryCycleId = null);
     AuthenticatedParticipant? Consume(Guid sessionId, string? ticket);
     int RevokeParticipant(Guid sessionId, Guid participantId);
     int RevokeSession(Guid sessionId);
     int CleanupExpired();
 }
 
-public enum ConnectionTicketIssueError { None, Unauthorized, CapacityReached }
+public enum ConnectionTicketIssueError { None, Unauthorized, CapacityReached, Unavailable }
 
 public sealed record ConnectionTicket(string Value, DateTimeOffset ExpiresAt)
 {
@@ -27,19 +27,20 @@ public sealed record ConnectionTicketIssueResult(ConnectionTicketIssueError Erro
 public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
 {
     private static readonly TimeSpan TicketLifetime = TimeSpan.FromSeconds(30);
-    private readonly object _gate = new();
     private readonly Dictionary<string, TicketRecord> _byVerifier = new(StringComparer.Ordinal);
     private readonly Dictionary<ParticipantKey, string> _byParticipant = [];
     private readonly int _capacity;
     private readonly TimeProvider _timeProvider;
     private readonly ISessionManager _sessions;
+    private readonly SessionSynchronization _synchronization;
 
-    public InMemoryConnectionTicketStore(int capacity, TimeProvider timeProvider, ISessionManager sessions)
+    public InMemoryConnectionTicketStore(int capacity, TimeProvider timeProvider, ISessionManager sessions, SessionSynchronization? synchronization = null)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
         _capacity = capacity;
         _timeProvider = timeProvider;
         _sessions = sessions;
+        _synchronization = synchronization ?? (sessions as ISessionSynchronizationAccessor)?.Synchronization ?? new SessionSynchronization();
     }
 
     public int Capacity => _capacity;
@@ -48,7 +49,7 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
     {
         get
         {
-            lock (_gate)
+            lock (_synchronization.Gate)
             {
                 RemoveExpired(_timeProvider.GetUtcNow());
                 return _byVerifier.Count;
@@ -56,7 +57,7 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
         }
     }
 
-    public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant)
+    public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant, Guid? recoveryCycleId = null)
     {
         var random = RandomNumberGenerator.GetBytes(32);
         var verifierBytes = SHA256.HashData(random);
@@ -65,23 +66,40 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
             var rawTicket = EncodeBase64Url(random);
             var verifier = Convert.ToHexString(verifierBytes);
             var key = new ParticipantKey(participant.SessionId, participant.ParticipantId);
-            var now = _timeProvider.GetUtcNow();
-            var expiresAt = now + TicketLifetime;
-            lock (_gate)
+            DateTimeOffset expiresAt;
+            lock (_synchronization.Gate)
             {
+                var now = _timeProvider.GetUtcNow();
                 RemoveExpired(now);
-                // Validation and storage share the ticket lock with revocation. If a lifecycle
-                // transition races this issuance, its subsequent revoke removes this record.
                 var current = _sessions.ResolveTicketParticipant(participant.SessionId, participant.ParticipantId);
                 if (current != participant) return new(ConnectionTicketIssueError.Unauthorized);
-                if (_byParticipant.TryGetValue(key, out var previousVerifier))
-                    Remove(previousVerifier);
-                if (_byVerifier.Count >= _capacity)
-                    return new(ConnectionTicketIssueError.CapacityReached);
+                var authorization = _sessions.GetConnectionTicketAuthorization(participant, recoveryCycleId);
+                if (authorization is null) return new(ConnectionTicketIssueError.Unavailable);
 
-                var record = new TicketRecord(participant.SessionId, participant.ParticipantId, verifier, expiresAt);
+                expiresAt = now + TicketLifetime;
+                if (authorization.AuthorizationDeadline is { } authorizationDeadline && authorizationDeadline < expiresAt)
+                    expiresAt = authorizationDeadline;
+                if (expiresAt <= now) return new(ConnectionTicketIssueError.Unavailable);
+
+                var hasPrevious = _byParticipant.TryGetValue(key, out var previousVerifier);
+                if (!hasPrevious && _byVerifier.Count >= _capacity)
+                    return new(ConnectionTicketIssueError.CapacityReached);
+                if (_byVerifier.ContainsKey(verifier)) return new(ConnectionTicketIssueError.Unavailable);
+
+                var record = new TicketRecord(participant, verifier, expiresAt, authorization.RecoveryCycleId);
+                _byVerifier.EnsureCapacity(_byVerifier.Count + 1);
+                if (!hasPrevious) _byParticipant.EnsureCapacity(_byParticipant.Count + 1);
+
+                // All ordinary rejection paths have been checked and storage capacity prepared.
+                // The shared gate keeps this budget commit and the ticket replacement indivisible
+                // to other session/ticket operations.
+                if (authorization.RecoveryCycleId is { } cycleId && !_sessions.TryUseRecoveryTicketBudget(participant, cycleId))
+                    return new(ConnectionTicketIssueError.Unavailable);
+
                 _byVerifier.Add(verifier, record);
-                _byParticipant.Add(key, verifier);
+                if (hasPrevious) _byParticipant[key] = verifier;
+                else _byParticipant.Add(key, verifier);
+                if (hasPrevious) Remove(previousVerifier!);
             }
 
             return new(ConnectionTicketIssueError.None, new(rawTicket, expiresAt));
@@ -95,7 +113,7 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
 
     public int RevokeParticipant(Guid sessionId, Guid participantId)
     {
-        lock (_gate)
+        lock (_synchronization.Gate)
         {
             var key = new ParticipantKey(sessionId, participantId);
             if (!_byParticipant.TryGetValue(key, out var verifier)) return 0;
@@ -106,9 +124,9 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
 
     public int RevokeSession(Guid sessionId)
     {
-        lock (_gate)
+        lock (_synchronization.Gate)
         {
-            var verifiers = _byVerifier.Where(entry => entry.Value.SessionId == sessionId).Select(entry => entry.Key).ToArray();
+            var verifiers = _byVerifier.Where(entry => entry.Value.Participant.SessionId == sessionId).Select(entry => entry.Key).ToArray();
             foreach (var verifier in verifiers) Remove(verifier);
             return verifiers.Length;
         }
@@ -122,11 +140,16 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
         try
         {
             var verifier = Convert.ToHexString(verifierBytes);
-            lock (_gate)
+            lock (_synchronization.Gate)
             {
                 RemoveExpired(_timeProvider.GetUtcNow());
-                if (!_byVerifier.TryGetValue(verifier, out var candidate) || candidate.SessionId != sessionId)
+                if (!_byVerifier.TryGetValue(verifier, out var candidate) || candidate.Participant.SessionId != sessionId)
                     return null;
+                if (!_sessions.TryConsumeConnectionTicketAuthorization(candidate.Participant, candidate.RecoveryCycleId))
+                {
+                    Remove(verifier);
+                    return null;
+                }
                 record = candidate;
                 Remove(verifier);
             }
@@ -137,17 +160,14 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
             CryptographicOperations.ZeroMemory(verifierBytes);
         }
 
-        var current = _sessions.ResolveTicketParticipant(record!.SessionId, record.ParticipantId);
-        return current is { } participant && participant.SessionId == record.SessionId && participant.ParticipantId == record.ParticipantId
-            ? participant
-            : null;
+        return record!.Participant;
     }
 
     public int CleanupExpired()
     {
         TicketRecord[] remaining;
         int removed;
-        lock (_gate)
+        lock (_synchronization.Gate)
         {
             removed = RemoveExpired(_timeProvider.GetUtcNow());
             remaining = _byVerifier.Values.ToArray();
@@ -155,10 +175,10 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
 
         foreach (var record in remaining)
         {
-            if (_sessions.ResolveTicketParticipant(record.SessionId, record.ParticipantId) is not null) continue;
-            lock (_gate)
+            lock (_synchronization.Gate)
             {
-                if (_byVerifier.TryGetValue(record.Verifier, out var current) && current == record)
+                if (_byVerifier.TryGetValue(record.Verifier, out var current) && current == record &&
+                    !_sessions.IsConnectionTicketAuthorizationCurrent(record.Participant, record.RecoveryCycleId))
                 {
                     Remove(record.Verifier);
                     removed++;
@@ -178,7 +198,7 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
     private void Remove(string verifier)
     {
         if (!_byVerifier.Remove(verifier, out var record)) return;
-        var key = new ParticipantKey(record.SessionId, record.ParticipantId);
+        var key = new ParticipantKey(record.Participant.SessionId, record.Participant.ParticipantId);
         if (_byParticipant.TryGetValue(key, out var indexedVerifier) && indexedVerifier == verifier)
             _byParticipant.Remove(key);
     }
@@ -206,8 +226,8 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
     }
 
     private readonly record struct ParticipantKey(Guid SessionId, Guid ParticipantId);
-    private sealed record TicketRecord(Guid SessionId, Guid ParticipantId, string Verifier, DateTimeOffset ExpiresAt)
+    private sealed record TicketRecord(AuthenticatedParticipant Participant, string Verifier, DateTimeOffset ExpiresAt, Guid? RecoveryCycleId)
     {
-        public override string ToString() => $"{nameof(TicketRecord)} {{ SessionId = {SessionId}, ParticipantId = {ParticipantId}, ExpiresAt = {ExpiresAt} }}";
+        public override string ToString() => $"{nameof(TicketRecord)} {{ SessionId = {Participant.SessionId}, ParticipantId = {Participant.ParticipantId}, ExpiresAt = {ExpiresAt} }}";
     }
 }

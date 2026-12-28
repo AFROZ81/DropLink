@@ -180,7 +180,7 @@ describe("SessionRealtimeClient", () => {
       onSignaling: (event) => signalingReceived.push(event), onClosed: () => undefined });
     const connection = connections[0]!;
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
-    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" });
+    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" });
     connection.emit("SessionStateChanged", notification("SessionStateChanged", { sessionId: "44444444-4444-4444-8444-444444444444" }));
     connection.emit("PairingRequested", notification("PairingRequested"), {});
     expect(received).toHaveLength(1);
@@ -189,10 +189,10 @@ describe("SessionRealtimeClient", () => {
     const staleSignalingHandler = connection.handlers.get("OfferReceived")!;
     expect(await client.stop()).toBe(true);
     expect(connection.handlers.size).toBe(0);
-    expect(connection.offMock).toHaveBeenCalledTimes(12);
+    expect(connection.offMock).toHaveBeenCalledTimes(13);
     await client.start({ sessionId, getFreshTicket: async () => "fresh-ticket", onNotification: (event) => received.push(event), onClosed: () => undefined });
     staleHandler(notification("SessionStateChanged", { revision: 9 }));
-    staleSignalingHandler({ sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\n" });
+    staleSignalingHandler({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" });
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
     expect(received).toHaveLength(1);
     expect(signalingReceived).toHaveLength(1);
@@ -367,12 +367,12 @@ describe("SessionRealtimeClient", () => {
     const client = new SessionRealtimeClient(factoryFor(connections));
     await client.start({ sessionId, generation: 7, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
     const connection = connections[0]!;
-    const offer = { sessionId, negotiationId: pendingId, sdp: "v=0\r\n" };
+    const offer = { sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\r\n" };
     await expect(client.sendOffer(offer, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
     expect(connection.invokeMock).toHaveBeenLastCalledWith("SendOffer", offer);
     await expect(client.sendAnswer({ ...offer }, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
     expect(connection.invokeMock).toHaveBeenLastCalledWith("SendAnswer", offer);
-    const candidate = { sessionId, negotiationId: pendingId, candidate: "", sdpMid: "0", sdpMLineIndex: null };
+    const candidate = { sessionId, negotiationId: pendingId, negotiationEpoch: "1", candidate: "", sdpMid: "0", sdpMLineIndex: null };
     await expect(client.sendIceCandidate(candidate, { generation: 7 })).resolves.toEqual({ kind: "accepted" });
     expect(connection.invokeMock).toHaveBeenLastCalledWith("SendIceCandidate", candidate);
   });
@@ -382,14 +382,14 @@ describe("SessionRealtimeClient", () => {
     const client = new SessionRealtimeClient(factoryFor(connections));
     await client.start({ sessionId, generation: 1, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
     const connection = connections[0]!;
-    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "secret" }, { generation: 1 }))
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "secret" }, { generation: 1 }))
       .resolves.toEqual({ kind: "failed", reason: "local_validation", ambiguous: false });
     expect(connection.invokeMock).not.toHaveBeenCalled();
     connection.invokeMock.mockResolvedValueOnce({ succeeded: false, errorCode: "signaling_rate_limited" });
-    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 1 }))
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 1 }))
       .resolves.toEqual({ kind: "rejected", errorCode: "signaling_rate_limited" });
     connection.invokeMock.mockResolvedValueOnce({ succeeded: false, errorCode: "secret from server" });
-    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 1 }))
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 1 }))
       .resolves.toEqual({ kind: "failed", reason: "malformed_result", ambiguous: true });
   });
 
@@ -401,12 +401,12 @@ describe("SessionRealtimeClient", () => {
     await client.start({ sessionId, generation: 2, getFreshTicket: async () => "ticket", onNotification: (event) => notifications.push(event), onSignaling: (event) => signaling.push(event), onClosed: () => undefined });
     const connection = connections[0]!;
     expect([...connection.handlers.keys()]).toContain("OfferReceived");
-    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" });
-    connection.emit("OfferReceived", { sessionId: "44444444-4444-4444-8444-444444444444", negotiationId: pendingId, senderParticipantId: participantId, sdp: "v=0\r\n" });
-    connection.emit("IceCandidateReceived", { sessionId, negotiationId: pendingId, senderParticipantId: participantId, candidate: "", sdpMid: null, sdpMLineIndex: null });
+    connection.emit("OfferReceived", { sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\r\n" });
+    connection.emit("OfferReceived", { sessionId: "44444444-4444-4444-8444-444444444444", negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\r\n" });
+    connection.emit("IceCandidateReceived", { sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, candidate: "", sdpMid: null, sdpMLineIndex: null });
     connection.emit("SessionStateChanged", notification("SessionStateChanged"));
     expect(signaling).toHaveLength(1);
-    expect(signaling[0]).toMatchObject({ event: "OfferReceived", sessionId, negotiationId: pendingId, senderParticipantId: participantId });
+    expect(signaling[0]).toMatchObject({ event: "OfferReceived", sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId });
     expect(notifications).toHaveLength(1);
   });
 
@@ -419,14 +419,14 @@ describe("SessionRealtimeClient", () => {
     const connection = connections[0]!;
     let finish!: (value: unknown) => void;
     connection.invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    const timed = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 3, timeoutMs: 100 });
+    const timed = client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 3, timeoutMs: 100 });
     await vi.advanceTimersByTimeAsync(100);
     await expect(timed).resolves.toEqual({ kind: "failed", reason: "timeout", ambiguous: true });
     expect(vi.getTimerCount()).toBe(0);
     finish({ succeeded: true, errorCode: null });
     await Promise.resolve();
     expect(connection.invokeMock).toHaveBeenCalledTimes(1);
-    await expect(client.sendAnswer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 3 }))
+    await expect(client.sendAnswer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 3 }))
       .resolves.toEqual({ kind: "failed", reason: "busy", ambiguous: true });
   });
 
@@ -437,12 +437,12 @@ describe("SessionRealtimeClient", () => {
     const connection = connections[0]!;
     const cancelled = new AbortController();
     cancelled.abort();
-    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 4, signal: cancelled.signal }))
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 4, signal: cancelled.signal }))
       .resolves.toEqual({ kind: "failed", reason: "cancelled", ambiguous: false });
     expect(connection.invokeMock).not.toHaveBeenCalled();
     let finish!: (value: unknown) => void;
     connection.invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    const obsolete = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 4 });
+    const obsolete = client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 4 });
     await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
     await client.stop();
     finish({ succeeded: true, errorCode: null });
@@ -455,14 +455,14 @@ describe("SessionRealtimeClient", () => {
     await client.start({ sessionId, generation: 6, getFreshTicket: async () => "ticket", onNotification: () => undefined, onClosed: () => undefined });
     const connection = connections[0]!;
     connection.state = HubConnectionState.Disconnected;
-    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 6 }))
+    await expect(client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 6 }))
       .resolves.toEqual({ kind: "failed", reason: "disconnected", ambiguous: false });
     expect(connection.invokeMock).not.toHaveBeenCalled();
     connection.state = HubConnectionState.Connected;
     let rejectInvocation!: (reason?: unknown) => void;
     connection.invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectInvocation = reject; }));
     const controller = new AbortController();
-    const pending = client.sendOffer({ sessionId, negotiationId: pendingId, sdp: "v=0\n" }, { generation: 6, signal: controller.signal });
+    const pending = client.sendOffer({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", sdp: "v=0\n" }, { generation: 6, signal: controller.signal });
     await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
     controller.abort();
     await expect(pending).resolves.toEqual({ kind: "failed", reason: "cancelled", ambiguous: true });

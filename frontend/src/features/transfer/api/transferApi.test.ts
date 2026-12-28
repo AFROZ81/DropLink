@@ -8,7 +8,7 @@ const snapshot = { sessionId, transferId, senderParticipantId: participantId, re
   metadata: { kind: 0, declaredBytes: 0, fileName: "empty.txt", mimeHint: null, utf16CodeUnits: null, utf8PayloadBytes: null }, status: "Requested",
   createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", consentDeadline: "2026-01-01T00:01:00Z", acceptedAt: null,
   verificationDeadline: null, acknowledgementDeadline: null, reconciliationDeadline: null, receivedBytes: 0, transferRevision: 1, sessionRevision: 7,
-  terminalReason: null, receiverReportedSuccess: false, senderReportedSuccess: false };
+  terminalReason: null, negotiationEpoch: 1, readinessGeneration: 1, receiverReportedSuccess: false, senderReportedSuccess: false };
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -28,7 +28,8 @@ describe("authenticated transfer REST client", () => {
     const current = await transferApi.current(sessionId, "secret"); expect(current.transfer?.metadata.kind).toBe("File");
     const created = await transferApi.create(sessionId, "secret", create); expect(created.transfer.transferId).toBe(transferId);
     await transferApi.read(sessionId, transferId, "secret");
-    const op = { operationId: participantId, operationSequence: 1, expectedRevision: 1 };
+    const op = { operationId: participantId, operationSequence: 1, expectedRevision: 1,
+      expectedNegotiationEpoch: "3", expectedReadinessGeneration: "7" };
     await transferApi.decide(sessionId, transferId, "secret", { ...op, decision: "Accept" });
     await transferApi.start(sessionId, transferId, "secret", op);
     await transferApi.progress(sessionId, transferId, "secret", { ...op, receivedBytes: 0 });
@@ -46,7 +47,8 @@ describe("authenticated transfer REST client", () => {
     const createBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as Record<string, unknown>;
     expect(createBody).toEqual({ operationId: participantId, admissionSequence: 1, expectedSessionRevision: 6, kind: "File", declaredBytes: 0, fileName: "empty.txt" });
     const verificationBody = JSON.parse(String(fetchMock.mock.calls[6]?.[1]?.body)) as Record<string, unknown>;
-    expect(verificationBody).toEqual({ operationId: participantId, operationSequence: 1, expectedRevision: 1, receivedBytes: 0 });
+    expect(verificationBody).toEqual({ operationId: participantId, operationSequence: 1, expectedRevision: 1,
+      expectedNegotiationEpoch: 3, expectedReadinessGeneration: 7, receivedBytes: 0 });
     expect(verificationBody).not.toHaveProperty("chunkCount");
   });
   it("does not retry mutations and returns sanitized typed errors", async () => {

@@ -8,6 +8,8 @@ public sealed record PairingRejectedNotification(Guid SessionId, Guid Participan
 public sealed record PairingWithdrawnNotification(Guid SessionId, Guid ParticipantId, string State, long Revision);
 public sealed record SessionStateChangedNotification(Guid SessionId, string State, long Revision);
 public sealed record SessionTerminatedNotification(Guid SessionId, string State, long Revision);
+public sealed record TransportStateChangedNotification(Guid SessionId, long Revision, string NegotiationEpoch,
+    string ReadinessGeneration, string State, string? AuthorizedNegotiationInitiator);
 public sealed record TransferRequestedNotification(Guid SessionId, Guid TransferId, long SessionRevision,
     long TransferRevision, string Kind, long DeclaredBytes,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileName,
@@ -31,6 +33,7 @@ public interface ISessionHubClient
     Task PairingWithdrawn(PairingWithdrawnNotification notification);
     Task SessionStateChanged(SessionStateChangedNotification notification);
     Task SessionTerminated(SessionTerminatedNotification notification);
+    Task TransportStateChanged(TransportStateChangedNotification notification);
     Task TransferRequested(TransferRequestedNotification notification);
     Task TransferStateChanged(TransferStateChangedNotification notification);
     Task TransferProgress(TransferProgressNotification notification);

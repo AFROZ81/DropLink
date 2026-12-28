@@ -77,7 +77,7 @@ interface ConnectionAttempt {
 type DeadlineResult<T> = { kind: "completed"; value: T } | { kind: "failed" } | { kind: "timeout" } | { kind: "cancelled" };
 
 const lifecycleEventNames: readonly SessionRealtimeEventName[] = [
-  "PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated",
+  "PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "TransportStateChanged",
   "TransferRequested", "TransferStateChanged", "TransferProgress",
 ];
 const signalingEventNames: readonly SessionSignalingEventName[] = ["OfferReceived", "AnswerReceived", "IceCandidateReceived"];

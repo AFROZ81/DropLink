@@ -119,7 +119,7 @@ export class FileQueueOwner {
   /** Binds the exact backend identity returned by future coordinator integration. */
   confirmAdmission(itemId: string, transferId: string, binding: FileQueueBinding): boolean {
     if (!this.matches(binding) || !transferId || this.pendingAdmissionItemId !== itemId || this.activeItemId !== null ||
-        (this.status !== "Starting" && this.status !== "Uncertain" && this.status !== "Cancelled")) return false;
+        (this.status !== "Starting" && this.status !== "Paused" && this.status !== "Uncertain" && this.status !== "Cancelled")) return false;
     const item = this.findItem(itemId);
     if (!item || item.status !== "Queued") return false;
     item.status = "Active";
@@ -127,7 +127,7 @@ export class FileQueueOwner {
     this.pendingAdmissionItemId = null;
     this.uncertainItemId = null;
     this.activeItemId = itemId;
-    this.status = this.stopAdvancement ? "Cancelled" : "Running";
+    this.status = this.stopAdvancement ? "Cancelled" : this.pauseReason === "transport_interrupted" ? "Paused" : "Running";
     this.publish();
     return true;
   }
@@ -135,7 +135,7 @@ export class FileQueueOwner {
   /** A definitive non-admission pauses for an explicit retry/continue decision. */
   rejectAdmission(itemId: string, reason: FileQueuePauseReason, binding: FileQueueBinding): boolean {
     if (!this.matches(binding) || this.pendingAdmissionItemId !== itemId || this.activeItemId !== null ||
-        (this.status !== "Starting" && this.status !== "Cancelled")) return false;
+        (this.status !== "Starting" && this.status !== "Paused" && this.status !== "Cancelled")) return false;
     const item = this.findItem(itemId);
     if (!item || item.status !== "Queued") return false;
     this.pendingAdmissionItemId = null;
@@ -145,14 +145,14 @@ export class FileQueueOwner {
       this.status = "Cancelled";
     } else {
       this.status = "Paused";
-      this.pauseReason = reason;
+      if (this.pauseReason !== "transport_interrupted") this.pauseReason = reason;
     }
     this.publish();
     return true;
   }
 
   markAdmissionUncertain(itemId: string, binding: FileQueueBinding): boolean {
-    if (!this.matches(binding) || (this.status !== "Starting" && this.status !== "Cancelled") ||
+    if (!this.matches(binding) || (this.status !== "Starting" && this.status !== "Paused" && this.status !== "Cancelled") ||
         this.pendingAdmissionItemId !== itemId || this.activeItemId !== null) return false;
     this.status = "Uncertain";
     this.uncertainItemId = itemId;
@@ -174,14 +174,14 @@ export class FileQueueOwner {
       this.status = "Cancelled";
     } else {
       this.status = "Paused";
-      this.pauseReason = "admission_rejected";
+      if (this.pauseReason !== "transport_interrupted") this.pauseReason = "admission_rejected";
     }
     this.publish();
     return true;
   }
 
   markActiveUncertain(itemId: string, transferId: string, binding: FileQueueBinding): boolean {
-    if (!this.matches(binding) || (this.status !== "Running" && this.status !== "Cancelled") ||
+    if (!this.matches(binding) || (this.status !== "Running" && this.status !== "Paused" && this.status !== "Cancelled") ||
         this.activeItemId !== itemId || !this.matchesTransfer(itemId, transferId)) return false;
     this.status = "Uncertain";
     this.uncertainItemId = itemId;
@@ -191,7 +191,7 @@ export class FileQueueOwner {
 
   /** Applies only an exact, externally reconciled terminal outcome. */
   resolveActive(itemId: string, transferId: string, outcome: FileQueueOutcome, binding: FileQueueBinding): boolean {
-    if (!this.matches(binding) || !["Running", "Uncertain", "Cancelled"].includes(this.status) ||
+    if (!this.matches(binding) || !["Running", "Paused", "Uncertain", "Cancelled"].includes(this.status) ||
         this.activeItemId !== itemId || !this.matchesTransfer(itemId, transferId)) return false;
     const item = this.findItem(itemId);
     if (!item || item.status !== "Active") return false;
@@ -202,10 +202,12 @@ export class FileQueueOwner {
     this.uncertainItemId = null;
     if (this.stopAdvancement || this.status === "Cancelled") this.status = "Cancelled";
     else if (outcome === "Completed") {
-      this.status = this.items.some((candidate) => candidate.status === "Queued") ? "Running" : "Finished";
+      const hasRemaining = this.items.some((candidate) => candidate.status === "Queued");
+      this.status = hasRemaining && this.pauseReason === "transport_interrupted" ? "Paused" : hasRemaining ? "Running" : "Finished";
+      if (!hasRemaining) this.pauseReason = null;
     } else {
       this.status = "Paused";
-      this.pauseReason = outcome.toLowerCase() as FileQueuePauseReason;
+      this.pauseReason = this.pauseReason === "transport_interrupted" ? "transport_interrupted" : outcome.toLowerCase() as FileQueuePauseReason;
     }
     this.publish();
     return true;
@@ -216,6 +218,19 @@ export class FileQueueOwner {
     if (!this.items.some((item) => item.status === "Queued")) this.status = "Finished";
     else this.status = "Running";
     this.pauseReason = null;
+    this.publish();
+    return true;
+  }
+
+  /** Stops automatic queue advancement while preserving an active identity and all unsent files. */
+  pauseForTransportInterruption(binding: FileQueueBinding): boolean {
+    if (!this.matches(binding) || ["Empty", "Finished", "Cancelled", "Invalidated"].includes(this.status)) return false;
+    if (this.status === "Uncertain") {
+      this.pauseReason = "transport_interrupted";
+    } else {
+      this.status = "Paused";
+      this.pauseReason = "transport_interrupted";
+    }
     this.publish();
     return true;
   }
@@ -251,7 +266,8 @@ export class FileQueueOwner {
 
   /** Explicitly releases a fully resolved batch so this session can stage another one. */
   clearResolvedBatch(binding: FileQueueBinding): boolean {
-    if (!this.matches(binding) || (this.status !== "Finished" && this.status !== "Cancelled") ||
+    const resolvedPausedBatch = this.status === "Paused" && !this.items.some((item) => item.status === "Queued");
+    if (!this.matches(binding) || (this.status !== "Finished" && this.status !== "Cancelled" && !resolvedPausedBatch) ||
         this.activeItemId !== null || this.pendingAdmissionItemId !== null || this.uncertainItemId !== null) return false;
     this.clearReferences();
     this.items.length = 0;

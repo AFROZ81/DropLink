@@ -9,7 +9,7 @@ import { inspectBrowserCapabilities } from "../../webrtc/model/browserCapabiliti
 export function TransferPanel() {
   const { state, transferState, completedFileOwner, fileQueue, addFilesToQueue, removeQueuedFile, startFileQueue, continueFileQueue,
     cancelRemainingFiles, discardFileQueue, clearFileQueue, reconcileFileQueue, selectTransferFile, selectTransferText, requestTransfer,
-    acceptTransfer, rejectTransfer, cancelTransfer, refreshTransfer } = useSession();
+    acceptTransfer, rejectTransfer, cancelTransfer, refreshTransfer, outgoingSharingAvailable = false } = useSession();
   useSyncExternalStore(completedFileOwner?.subscribe ?? noopSubscribe, completedFileOwner?.getSnapshot ?? noCompletedFile, completedFileOwner?.getSnapshot ?? noCompletedFile);
   const [now, setNow] = useState(() => Date.now());
   const [mode, setMode] = useState<"File" | "Text" | "Link">("File");
@@ -44,13 +44,14 @@ export function TransferPanel() {
   return (
     <section aria-labelledby="transfer-heading" className="dl-transfer-card mx-auto mt-6 max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
       <h2 id="transfer-heading" className="text-xl font-semibold text-slate-950">Share content</h2>
+      {!outgoingSharingAvailable ? <p role="status" className="mt-3 text-sm text-amber-800">Sharing is paused until the approved session, peer connection, and live control channel are ready.</p> : null}
       {cancellationPending && transfer && !terminalStatus(transfer.status) ? <p role="status" className="mt-3 text-sm text-slate-700">Cancelling transfer...</p> : null}
       {transferState?.reconciling ? <p role="status" className="mt-3 text-sm text-slate-600">Checking transfer status…</p> : null}
       {transferState?.error ? <p role="alert" className="mt-3 text-sm text-red-700">{transferState.error}</p> : null}
       {!transfer || terminal ? <div className="mt-4 space-y-3">
         {terminal ? <p role="status" className="text-sm text-slate-700">{terminalMessage(transfer)}</p> : null}
         <div aria-label="Content type" className="flex flex-wrap gap-2">{(["File", "Text", "Link"] as const).map((choice) =>
-          <button key={choice} type="button" aria-pressed={mode === choice} disabled={busy || (queueOwned && choice !== "File")}
+          <button key={choice} type="button" aria-pressed={mode === choice} disabled={busy || !outgoingSharingAvailable || (queueOwned && choice !== "File")}
             title={queueOwned && choice !== "File" ? "Clear the file batch before starting a separate text or link request." : undefined}
             onClick={() => { setMode(choice); if (choice !== "File") selectTransferFile?.(null); }}
             className={`rounded-lg border px-3 py-2 text-sm font-semibold ${mode === choice ? "border-blue-700 bg-blue-50 text-blue-800" : "border-slate-300 text-slate-700"}`}>{choice}</button>)}</div>
@@ -59,18 +60,18 @@ export function TransferPanel() {
           <label className="block text-sm font-medium text-slate-700" htmlFor={contentFieldId}>{mode === "Text" ? "Text to share" : "HTTP or HTTPS link"}</label>
           {mode === "Text" ? <textarea id={contentFieldId} aria-invalid={validation?.valid === false}
             aria-describedby={validation?.valid === false ? `${contentFieldId}-help ${contentFieldId}-error` : `${contentFieldId}-help`}
-            disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} rows={6} maxLength={10_001}
+              disabled={busy || !outgoingSharingAvailable} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} rows={6} maxLength={10_001}
             className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" /> :
             <input id={contentFieldId} type="url" aria-invalid={validation?.valid === false}
               aria-describedby={validation?.valid === false ? `${contentFieldId}-help ${contentFieldId}-error` : `${contentFieldId}-help`}
-              disabled={busy} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} maxLength={10_001}
+              disabled={busy || !outgoingSharingAvailable} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} maxLength={10_001}
               className="block w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600" />}
           <p id={`${contentFieldId}-help`} className="text-xs text-slate-600">Text size: {draft.length} / 10,000 units · {new TextEncoder().encode(draft).byteLength} / 30,000 bytes</p>
           {validation?.valid === false ? <p id={`${contentFieldId}-error`} role="alert" className="text-sm text-amber-800">{validation.reason === "too_long" ? "Content exceeds the allowed size." : validation.reason === "malformed_unicode" ? "Content contains invalid Unicode." : "Enter a valid absolute HTTP or HTTPS URL."}</p> : null}
         </> : null}
         {mode !== "File" ? <>
         {transferState?.localTransportReady ? null : <p className="text-sm text-amber-800">The peer connection is not ready for a new request.</p>}
-        <button type="button" onClick={() => { if (!selectTransferText?.(mode, draft)) return; void requestTransfer?.(); }} disabled={validation?.valid !== true || !transferState?.localTransportReady || busy || queueOwned ||
+        <button type="button" onClick={() => { if (!outgoingSharingAvailable || !selectTransferText?.(mode, draft)) return; void requestTransfer?.(); }} disabled={!outgoingSharingAvailable || validation?.valid !== true || !transferState?.localTransportReady || busy || queueOwned ||
           transferState?.admissionSequence === null || transferState?.sessionRevision === null}
           className="w-full rounded-lg bg-blue-700 px-4 py-3 font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50">{busy && transferState?.mutation === "admission" ? "Requesting…" : "Request transfer"}</button>
         </> : null}
@@ -79,7 +80,7 @@ export function TransferPanel() {
         <p role="status" className="text-sm text-slate-700">Waiting for the other participant to respond to your {transfer.metadata.kind.toLowerCase()} request ({formatBytes(transfer.metadata.declaredBytes)}).</p>
         <button type="button" onClick={() => void cancelTransfer?.()} disabled={cancellationPending} className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50">{cancellationPending ? "Cancelling transfer..." : "Cancel request"}</button>
       </div> : null}
-      {incoming ? <IncomingConsent transfer={transfer} remaining={remaining ?? 0} busy={busy}
+      {incoming ? <IncomingConsent transfer={transfer} remaining={remaining ?? 0} busy={busy} transportReady={outgoingSharingAvailable && !!transferState?.localTransportReady}
         capacityAvailable={transfer.metadata.kind === "File" ? !!completedFileOwner?.canReserve(session.sessionId, transfer.transferId, transfer.metadata.declaredBytes) :
           transfer.metadata.utf16CodeUnits !== null && !!completedFileOwner?.canReserveTextLink(session.sessionId, transfer.transferId, transfer.metadata.kind, transfer.metadata.declaredBytes, transfer.metadata.utf16CodeUnits)}
         onAccept={() => void acceptTransfer?.()} onReject={() => void rejectTransfer?.()} /> : null}
@@ -92,7 +93,7 @@ export function TransferPanel() {
       {showFileQueue && queueSnapshot && fileSelectionSupported ? <FileQueuePanel snapshot={queueSnapshot} addFiles={addFilesToQueue ?? (() => ({ kind: "rejected", reason: "stale_binding" }))}
         remove={removeQueuedFile ?? (() => false)} start={startFileQueue ?? (async () => false)} continueQueue={continueFileQueue ?? (async () => false)}
         cancelRemaining={cancelRemainingFiles ?? (() => false)} discard={discardFileQueue ?? (() => false)} clear={clearFileQueue ?? (() => false)}
-        reconcile={reconcileFileQueue ?? (async () => false)} disabled={busy} activeTransferStatus={transfer?.status ?? null} /> : null}
+        reconcile={reconcileFileQueue ?? (async () => false)} disabled={busy || !outgoingSharingAvailable} activeTransferStatus={transfer?.status ?? null} /> : null}
       <button type="button" onClick={() => void refreshTransfer?.()} disabled={transferState?.reconciling} className="mt-4 rounded px-2 py-1 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50">Refresh transfer status</button>
     </section>
   );
@@ -131,14 +132,16 @@ function ActiveFileProgress({ transfer, transferState, role }: { transfer: Trans
   </div>;
 }
 
-function IncomingConsent({ transfer, remaining, busy, capacityAvailable, onAccept, onReject }: { transfer: TransferSnapshot; remaining: number; busy: boolean; capacityAvailable: boolean; onAccept(): void; onReject(): void }) {
+function IncomingConsent({ transfer, remaining, busy, transportReady, capacityAvailable, onAccept, onReject }: { transfer: TransferSnapshot; remaining: number; busy: boolean;
+  transportReady: boolean; capacityAvailable: boolean; onAccept(): void; onReject(): void }) {
   return <div className="mt-4 space-y-3 rounded-lg border border-blue-200 bg-blue-50 p-4">
     <h3 className="font-semibold text-slate-950">Incoming {transfer.metadata.kind.toLowerCase()} request</h3>
     <p className="break-words text-sm text-slate-700">{transfer.metadata.kind === "File" ? transfer.metadata.fileName ?? "File" : transfer.metadata.kind} · {formatBytes(transfer.metadata.declaredBytes)}</p>
     <p className="text-sm text-slate-700">{remaining > 0 ? `Respond within ${remaining} seconds.` : "This request may have expired. Checking with the session…"}</p>
     {!capacityAvailable ? <p role="status" className="text-sm text-amber-800">This item exceeds the space currently available. Remove previously received items or ask the sender to try a smaller item. Removing items may not make every item fit.</p> : null}
+    {!transportReady ? <p role="status" className="text-sm text-amber-800">Accepting requires the session, peer connection, and live control channel to be ready. The request remains pending while you wait.</p> : null}
     <div className="flex flex-wrap gap-3">
-      <button type="button" onClick={onAccept} disabled={busy || remaining === 0 || !capacityAvailable} className="rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-50">Accept request</button>
+      <button type="button" onClick={onAccept} disabled={busy || remaining === 0 || !capacityAvailable || !transportReady} className="rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-50">Accept request</button>
       <button type="button" onClick={onReject} disabled={busy || remaining === 0} className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 hover:bg-white disabled:opacity-50">Reject request</button>
     </div>
   </div>;
@@ -164,7 +167,9 @@ function terminalMessage(transfer: TransferSnapshot): string {
     case "Completed": return "The transfer was reported complete.";
     case "Rejected": return "The request was declined.";
     case "Cancelled": return "The transfer was cancelled.";
-    case "Failed": return "The transfer could not be completed.";
+    case "Failed": return transfer.terminalReason === "transport_interrupted"
+      ? "The connection was interrupted and this transfer did not complete. Your selected content remains available as a draft; review the connection before making a new request."
+      : "The transfer could not be completed.";
     default: return "";
   }
 }

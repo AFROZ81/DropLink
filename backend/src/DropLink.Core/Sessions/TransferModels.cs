@@ -9,7 +9,7 @@ public enum TransferOutcome { Succeeded, Failed }
 public enum TransferError
 {
     None, InvalidInput, NotFound, Unauthorized, InvalidState, Conflict, Busy, StaleRevision,
-    AdmissionSequenceStale, OperationIdConflict, Expired, CapacityReached
+    AdmissionSequenceStale, OperationIdConflict, Expired, CapacityReached, StaleTransport
 }
 
 /// <summary>Content-free metadata. File names are normalized before this value enters session state.</summary>
@@ -84,7 +84,7 @@ public sealed record TransferSnapshot(Guid SessionId, Guid TransferId, Guid Send
     DateTimeOffset ConsentDeadline, DateTimeOffset? AcceptedAt, DateTimeOffset? VerificationDeadline,
     DateTimeOffset? AcknowledgementDeadline, DateTimeOffset? ReconciliationDeadline,
     long ReceivedBytes, long TransferRevision, long SessionRevision, string? TerminalReason,
-    bool ReceiverReportedSuccess, bool SenderReportedSuccess);
+    bool ReceiverReportedSuccess, bool SenderReportedSuccess, long NegotiationEpoch = 0, long ReadinessGeneration = 0);
 
 public sealed record TransferOperationResult(TransferError Error, TransferSnapshot? Transfer = null,
     long? NextAdmissionSequence = null, bool StateChanged = false, bool Replayed = false, Guid? TransferId = null,
@@ -97,12 +97,16 @@ public sealed record TransferOperationResult(TransferError Error, TransferSnapsh
 public sealed record CreateTransferRequest(Guid OperationId, long AdmissionSequence, long ExpectedSessionRevision,
     TransferKind Kind, long DeclaredBytes, string? FileName = null, string? MimeHint = null,
     int? Utf16CodeUnits = null, int? Utf8PayloadBytes = null);
-public sealed record TransferDecisionRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, TransferDecision Decision);
-public sealed record TransferStartRequest(Guid OperationId, long OperationSequence, long ExpectedRevision);
-public sealed record TransferProgressRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, long ReceivedBytes);
-public sealed record TransferVerificationRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, long ReceivedBytes);
+public sealed record TransferDecisionRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, TransferDecision Decision,
+    long? ExpectedNegotiationEpoch = null, long? ExpectedReadinessGeneration = null);
+public sealed record TransferStartRequest(Guid OperationId, long OperationSequence, long ExpectedRevision,
+    long? ExpectedNegotiationEpoch = null, long? ExpectedReadinessGeneration = null);
+public sealed record TransferProgressRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, long ReceivedBytes,
+    long? ExpectedNegotiationEpoch = null, long? ExpectedReadinessGeneration = null);
+public sealed record TransferVerificationRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, long ReceivedBytes,
+    long? ExpectedNegotiationEpoch = null, long? ExpectedReadinessGeneration = null);
 public sealed record TransferOutcomeRequest(Guid OperationId, long OperationSequence, long ExpectedRevision, TransferOutcome Outcome, string? ReasonCode = null,
-    bool AcknowledgementConfirmed = false);
+    bool AcknowledgementConfirmed = false, long? ExpectedNegotiationEpoch = null, long? ExpectedReadinessGeneration = null);
 public sealed record TransferCancelRequest(Guid OperationId, long OperationSequence, long ExpectedRevision);
 public sealed record TransferCleanupEvent(Guid SessionId, Guid TransferId, TransferSnapshot Transfer,
     string ReasonCode, bool ReconciliationRequired = false, int CoalescedTransitionCount = 0);

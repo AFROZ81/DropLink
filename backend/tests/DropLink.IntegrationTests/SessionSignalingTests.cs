@@ -277,22 +277,290 @@ public sealed class SessionSignalingTests
     }
 
     [Fact]
+    public async Task Replacement_negotiation_is_bound_to_the_authoritative_epoch_and_rejects_previous_identifier()
+    {
+        var clock = new TestClock();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default));
+        await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+        await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+        var creatorInitialTransport = await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+        var joinerInitialTransport = await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+        Assert.Equal("Creator", creatorInitialTransport.GetProperty("authorizedNegotiationInitiator").GetString());
+        Assert.Equal(creatorInitialTransport.GetProperty("revision").GetInt64(), joinerInitialTransport.GetProperty("revision").GetInt64());
+        var initialNegotiationId = Guid.NewGuid();
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, initialNegotiationId, ValidSdp, "1")));
+        await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
+        Assert.Null(await setup.JoinerSocket.InvokeAsync("SendAnswer", Answer(setup.Joiner, initialNegotiationId, ValidSdp, "1")));
+        await setup.CreatorSocket.WaitForEventAsync("AnswerReceived");
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+        await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+        await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+        await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+        await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+        await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+        await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = current.Transport.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, loss.StatusCode);
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendIceCandidate",
+            Candidate(setup.Creator, initialNegotiationId, ValidCandidate, "0", 0, "1")));
+        var passiveCandidate = await setup.JoinerSocket.WaitForEventAsync("IceCandidateReceived");
+        Assert.Equal("1", passiveCandidate.GetProperty("negotiationEpoch").GetString());
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var passive = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(SessionTransportStatus.Unavailable, passive.Transport!.Status);
+
+        using var replacement = await RecoveryRequest(setup, setup.Joiner, new
+        {
+            requestId = Guid.NewGuid(), operation = "requestReplacementNegotiation", expectedSessionRevision = passive.Revision,
+            recoveryCycleId = cycleId, negotiationEpoch = passive.Transport.NegotiationEpoch,
+            readinessGeneration = passive.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, replacement.StatusCode);
+        var replacementNegotiationId = Guid.NewGuid();
+        Assert.Equal(SignalingErrorCodes.Unauthorized,
+            await setup.JoinerSocket.InvokeAsync("SendOffer", Offer(setup.Joiner, replacementNegotiationId, ValidSdp, "2")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, initialNegotiationId, ValidSdp, "2")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, replacementNegotiationId, ValidCandidate, "0", 0, "2")));
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, replacementNegotiationId, ValidSdp, "2")));
+        var replacementOffer = await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
+        Assert.Equal("2", replacementOffer.GetProperty("negotiationEpoch").GetString());
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendIceCandidate",
+            Candidate(setup.Creator, replacementNegotiationId, ValidCandidate, "0", 0, "2")));
+        var creatorReplacementCandidate = await setup.JoinerSocket.WaitForEventAsync("IceCandidateReceived");
+        Assert.Equal(replacementNegotiationId, creatorReplacementCandidate.GetProperty("negotiationId").GetGuid());
+        Assert.Equal("2", creatorReplacementCandidate.GetProperty("negotiationEpoch").GetString());
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.JoinerSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Joiner, replacementNegotiationId, ValidCandidate, "0", 0, "2")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, Guid.NewGuid(), ValidCandidate, "0", 0, "2")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.JoinerSocket.InvokeAsync("SendAnswer", Answer(setup.Joiner, initialNegotiationId, ValidSdp, "1")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.JoinerSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Joiner, initialNegotiationId, ValidCandidate, "0", 0, "2")));
+
+        Assert.Null(await setup.JoinerSocket.InvokeAsync("SendAnswer", Answer(setup.Joiner, replacementNegotiationId, ValidSdp, "2")));
+        var replacementAnswer = await setup.CreatorSocket.WaitForEventAsync("AnswerReceived");
+        Assert.Equal("2", replacementAnswer.GetProperty("negotiationEpoch").GetString());
+        Assert.Null(await setup.JoinerSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Joiner, replacementNegotiationId, ValidCandidate, "0", 0, "2")));
+        var joinerReplacementCandidate = await setup.CreatorSocket.WaitForEventAsync("IceCandidateReceived");
+        Assert.Equal(replacementNegotiationId, joinerReplacementCandidate.GetProperty("negotiationId").GetGuid());
+        Assert.Equal("2", joinerReplacementCandidate.GetProperty("negotiationEpoch").GetString());
+    }
+
+    [Fact]
+    public async Task Replacement_offer_and_early_creator_candidates_are_rejected_after_the_authoritative_deadline()
+    {
+        var clock = new TestClock();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default));
+        await EstablishInitialLogicalConnection(setup);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = current.Transport.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, loss.StatusCode);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var passive = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var replacement = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "requestReplacementNegotiation", expectedSessionRevision = passive.Revision,
+            recoveryCycleId = cycleId, negotiationEpoch = passive.Transport!.NegotiationEpoch,
+            readinessGeneration = passive.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, replacement.StatusCode);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        var expiredNegotiationId = Guid.NewGuid();
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, expiredNegotiationId, ValidSdp, "2")));
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, expiredNegotiationId, ValidCandidate, "0", 0, "2")));
+    }
+
+    [Fact]
+    public async Task Transport_notifications_are_targeted_current_revision_and_privacy_limited()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        var negotiationId = await EstablishInitialLogicalConnection(setup);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var response = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startSignalROnly", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var responseJson = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var expectedRevision = responseJson.RootElement.GetProperty("revision").GetInt64();
+
+        var creatorNotice = await setup.CreatorSocket.WaitForTransportRevisionAsync(expectedRevision);
+        var joinerNotice = await setup.JoinerSocket.WaitForTransportRevisionAsync(expectedRevision);
+        Assert.Equal(setup.Creator.SessionId, creatorNotice.GetProperty("sessionId").GetGuid());
+        Assert.Equal(setup.Creator.SessionId, joinerNotice.GetProperty("sessionId").GetGuid());
+        Assert.Equal("Ready", creatorNotice.GetProperty("state").GetString());
+        Assert.Equal(current.Transport.NegotiationEpoch, creatorNotice.GetProperty("negotiationEpoch").GetString());
+        Assert.Equal(current.Transport.ReadinessGeneration, creatorNotice.GetProperty("readinessGeneration").GetString());
+        Assert.Equal(expectedRevision, creatorNotice.GetProperty("revision").GetInt64());
+        Assert.Equal(creatorNotice.GetProperty("revision").GetInt64(), joinerNotice.GetProperty("revision").GetInt64());
+        Assert.Equal(JsonValueKind.Null, creatorNotice.GetProperty("authorizedNegotiationInitiator").ValueKind);
+        var names = creatorNotice.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "authorizedNegotiationInitiator", "negotiationEpoch", "readinessGeneration", "revision", "sessionId", "state" }, names);
+        Assert.DoesNotContain("credential", creatorNotice.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ticket", creatorNotice.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("participantId", creatorNotice.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendIceCandidate",
+            Candidate(setup.Creator, negotiationId, ValidCandidate, "0", 0, current.Transport.NegotiationEpoch)));
+        var passiveSignalRRecoveryCandidate = await setup.JoinerSocket.WaitForEventAsync("IceCandidateReceived");
+        Assert.Equal(current.Transport.NegotiationEpoch, passiveSignalRRecoveryCandidate.GetProperty("negotiationEpoch").GetString());
+    }
+
+    [Fact]
+    public async Task Status_read_publishes_transport_state_after_passive_recovery_deadline()
+    {
+        var clock = new TestClock();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default, disableCleanup: true));
+        await EstablishInitialLogicalConnection(setup);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = current.Transport.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        using var lossJson = JsonDocument.Parse(await loss.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        await setup.CreatorSocket.WaitForTransportRevisionAsync(lossJson.RootElement.GetProperty("revision").GetInt64());
+        await setup.JoinerSocket.WaitForTransportRevisionAsync(lossJson.RootElement.GetProperty("revision").GetInt64());
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+        using var statusRequest = Authenticated(HttpMethod.Get, $"/api/sessions/{setup.Creator.SessionId:D}", setup.Creator.Credential);
+        using var status = await setup.Client.SendAsync(statusRequest, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, status.StatusCode);
+        using var statusJson = JsonDocument.Parse(await status.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("Unavailable", statusJson.RootElement.GetProperty("transport").GetProperty("status").GetString());
+        var expectedRevision = statusJson.RootElement.GetProperty("revision").GetInt64();
+
+        var creatorNotice = await setup.CreatorSocket.WaitForTransportRevisionAsync(expectedRevision);
+        var joinerNotice = await setup.JoinerSocket.WaitForTransportRevisionAsync(expectedRevision);
+        Assert.Equal("Unavailable", creatorNotice.GetProperty("state").GetString());
+        Assert.Equal(expectedRevision, joinerNotice.GetProperty("revision").GetInt64());
+    }
+
+    [Fact]
+    public async Task Epoch_advancement_during_in_flight_signaling_preserves_original_epoch_in_delivered_payload()
+    {
+        var clock = new TestClock();
+        var delivery = new ControlledDelivery { TargetMethod = nameof(ISessionHubClient.IceCandidateReceived) };
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default, controlledDelivery: delivery));
+        var negotiationId = await EstablishInitialLogicalConnection(setup, waitForEvents: false);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = current.Transport.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, loss.StatusCode);
+
+        var delayedCandidate = setup.CreatorSocket.InvokeAsync("SendIceCandidate",
+            Candidate(setup.Creator, negotiationId, ValidCandidate, "0", 0, current.Transport.NegotiationEpoch));
+        await delivery.SendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var passive = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var replacement = await RecoveryRequest(setup, setup.Joiner, new
+        {
+            requestId = Guid.NewGuid(), operation = "requestReplacementNegotiation", expectedSessionRevision = passive.Revision,
+            recoveryCycleId = cycleId, negotiationEpoch = passive.Transport!.NegotiationEpoch,
+            readinessGeneration = passive.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, replacement.StatusCode);
+
+        var delivered = Assert.IsType<IceCandidateReceived>(delivery.Payload);
+        Assert.Equal("1", delivered.NegotiationEpoch);
+        delivery.Release.TrySetResult();
+        Assert.Equal(SignalingErrorCodes.PeerUnavailable,
+            await delayedCandidate.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task Oversized_malformed_and_invalid_candidate_payloads_are_rejected()
     {
         using var setup = await CreateApprovedPairAsync();
         var negotiationId = Guid.NewGuid();
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeAsync("SendOffer", null));
+        Assert.Equal(SignalingErrorCodes.InvalidPayload,
+            await setup.JoinerSocket.InvokeAsync("SendAnswer", new { sessionId = setup.Joiner.SessionId, negotiationId, sdp = ValidSdp }));
+        Assert.Equal(SignalingErrorCodes.InvalidPayload,
+            await setup.CreatorSocket.InvokeAsync("SendIceCandidate", new { sessionId = setup.Creator.SessionId, negotiationId, candidate = ValidCandidate, sdpMid = "0", sdpMLineIndex = 0 }));
+        Assert.Equal(SignalingErrorCodes.InvalidPayload,
+            await setup.CreatorSocket.InvokeRawAsync("SendOffer",
+                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"sdp\":\"{ValidSdp.Replace("\r", "\\r", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal)}\"}}"));
+        Assert.Equal(SignalingErrorCodes.InvalidPayload,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp, "01")));
+        Assert.Equal(SignalingErrorCodes.StaleNegotiation,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp, "2")));
         Assert.Equal(SignalingErrorCodes.PayloadTooLarge,
             await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, "v=0\r\n" + new string('x', 16 * 1024))));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, "not SDP")));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeRawAsync("SendOffer",
-                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"sdp\":\"v=0\\r\\n\\ud800\"}}"));
+                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"negotiationEpoch\":\"1\",\"sdp\":\"v=0\\r\\n\\ud800\"}}"));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeRawAsync("SendOffer",
-                $"{{\"sessionId\":123,\"negotiationId\":\"{negotiationId:D}\",\"sdp\":123}}"));
+                $"{{\"sessionId\":123,\"negotiationId\":\"{negotiationId:D}\",\"negotiationEpoch\":\"1\",\"sdp\":123}}"));
         Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp)));
 
         Assert.Equal(SignalingErrorCodes.PayloadTooLarge,
@@ -301,14 +569,14 @@ public sealed class SessionSignalingTests
             await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, negotiationId, "candidate:bad\r\n", "0", 0)));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeRawAsync("SendIceCandidate",
-                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"candidate\":\"candidate:\\ud800\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}}"));
+                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"negotiationEpoch\":\"1\",\"candidate\":\"candidate:\\ud800\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}}"));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, negotiationId, ValidCandidate, null, -1)));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, negotiationId, ValidCandidate, new string('m', 257), 0)));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeRawAsync("SendIceCandidate",
-                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"candidate\":\"{ValidCandidate}\",\"sdpMid\":\"0\",\"sdpMLineIndex\":2147483648}}"));
+                $"{{\"sessionId\":\"{setup.Creator.SessionId:D}\",\"negotiationId\":\"{negotiationId:D}\",\"negotiationEpoch\":\"1\",\"candidate\":\"{ValidCandidate}\",\"sdpMid\":\"0\",\"sdpMLineIndex\":2147483648}}"));
         Assert.Equal(SignalingErrorCodes.InvalidPayload,
             await setup.CreatorSocket.InvokeAsync("SendIceCandidate", new { sessionId = setup.Creator.SessionId, negotiationId, candidate = ValidCandidate, sdpMid = (string?)null, sdpMLineIndex = (int?)null }));
     }
@@ -497,7 +765,8 @@ public sealed class SessionSignalingTests
         SessionOptions? sessionOptions = null,
         bool pauseConnectionRegistration = false,
         ControlledDelivery? controlledDelivery = null,
-        ILoggerProvider? loggerProvider = null) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        ILoggerProvider? loggerProvider = null,
+        bool disableCleanup = false) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
     {
         builder.ConfigureLogging(logging =>
         {
@@ -506,6 +775,7 @@ public sealed class SessionSignalingTests
         });
         builder.ConfigureTestServices(services =>
         {
+            if (disableCleanup) services.RemoveAll<Microsoft.Extensions.Hosting.IHostedService>();
             services.RemoveAll<SignalRConnectionOptions>();
             services.AddSingleton(SignalRConnectionOptions.FromConfiguration(
                 new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -625,24 +895,71 @@ public sealed class SessionSignalingTests
         return await client.SendAsync(request, TestContext.Current.CancellationToken);
     }
 
-    private static Dictionary<string, object?> Offer(Participant participant, Guid negotiationId, string? sdp) => new()
+    private static Task<HttpResponseMessage> RecoveryRequest(SessionSetup setup, Participant actor, object body) =>
+        Lifecycle(setup.Client, actor, "recovery", body);
+
+    private static Task<HttpResponseMessage> RecoveryReadinessRequest(SessionSetup setup, Participant actor, object body) =>
+        Lifecycle(setup.Client, actor, "recovery/readiness", body);
+
+    private static async Task<Guid> EstablishInitialLogicalConnection(SessionSetup setup, bool waitForEvents = true)
+    {
+        // Drain approval notices before observing connection-state notifications.
+        if (waitForEvents)
+        {
+            await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+        }
+        var negotiationId = Guid.NewGuid();
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp, "1")));
+        if (waitForEvents) await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
+        Assert.Null(await setup.JoinerSocket.InvokeAsync("SendAnswer", Answer(setup.Joiner, negotiationId, ValidSdp, "1")));
+        if (waitForEvents) await setup.CreatorSocket.WaitForEventAsync("AnswerReceived");
+
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, creatorConnected.StatusCode);
+        if (waitForEvents)
+        {
+            await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+        }
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, joinerConnected.StatusCode);
+        if (waitForEvents)
+        {
+            await setup.CreatorSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("SessionStateChanged");
+            await setup.CreatorSocket.WaitForEventAsync("TransportStateChanged");
+            await setup.JoinerSocket.WaitForEventAsync("TransportStateChanged");
+        }
+        return negotiationId;
+    }
+
+    private static Dictionary<string, object?> Offer(Participant participant, Guid negotiationId, string? sdp, string negotiationEpoch = "1") => new()
     {
         ["sessionId"] = participant.SessionId,
         ["negotiationId"] = negotiationId,
+        ["negotiationEpoch"] = negotiationEpoch,
         ["sdp"] = sdp
     };
 
-    private static object Answer(Participant participant, Guid negotiationId, string? sdp) => new
+    private static object Answer(Participant participant, Guid negotiationId, string? sdp, string negotiationEpoch = "1") => new
     {
         sessionId = participant.SessionId,
         negotiationId,
+        negotiationEpoch,
         sdp
     };
 
-    private static object Candidate(Participant participant, Guid negotiationId, string? candidate, string? sdpMid, int? sdpMLineIndex) => new
+    private static object Candidate(Participant participant, Guid negotiationId, string? candidate, string? sdpMid, int? sdpMLineIndex,
+        string negotiationEpoch = "1") => new
     {
         sessionId = participant.SessionId,
         negotiationId,
+        negotiationEpoch,
         candidate,
         sdpMid,
         sdpMLineIndex
@@ -722,6 +1039,15 @@ public sealed class SessionSignalingTests
         }
 
         public Task<JsonElement> WaitForEventAsync(string target) => WaitForEventWithCancellationAsync(target, CancellationToken.None);
+
+        public async Task<JsonElement> WaitForTransportRevisionAsync(long revision)
+        {
+            while (true)
+            {
+                var notification = await WaitForEventAsync("TransportStateChanged");
+                if (notification.GetProperty("revision").GetInt64() >= revision) return notification;
+            }
+        }
 
         public Task<JsonElement> WaitForEventWithCancellationAsync(string target, CancellationToken cancellationToken) => ReadMatchingAsync(message =>
                 message.TryGetProperty("type", out var type) && type.GetInt32() == 1 &&
@@ -860,12 +1186,26 @@ public sealed class SessionSignalingTests
         public SignalingParticipantContext? ResolveSignalingContext(Guid sessionId, Guid participantId) => inner.ResolveSignalingContext(sessionId, participantId);
         public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential) => inner.ReadStatus(sessionId, participantId, credential);
         public SessionOperationResult Close(Guid sessionId, Guid participantId, string? credential, bool failed = false) => inner.Close(sessionId, participantId, credential, failed);
+        public RecoveryOperationResult StartOrJoinRecovery(Guid sessionId, Guid participantId, string? credential, long expectedRevision, RecoveryPurpose purpose) => inner.StartOrJoinRecovery(sessionId, participantId, credential, expectedRevision, purpose);
+        public SessionOperationResult ReportRecoveryTransportLoss(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => inner.ReportRecoveryTransportLoss(sessionId, participantId, credential, cycleId, epoch, generation);
+        public SessionOperationResult ReportRecoveryReadiness(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => inner.ReportRecoveryReadiness(sessionId, participantId, credential, cycleId, epoch, generation);
+        public SessionOperationResult RequestReplacementNegotiation(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => inner.RequestReplacementNegotiation(sessionId, participantId, credential, cycleId, epoch, generation);
+        public SessionOperationResult CompleteRecovery(Guid sessionId, Guid participantId, string? credential, Guid cycleId, bool exhausted) => inner.CompleteRecovery(sessionId, participantId, credential, cycleId, exhausted);
+        public SessionOperationResult ReadRecoveryState(Guid sessionId, Guid participantId, string? credential) => inner.ReadRecoveryState(sessionId, participantId, credential);
+        public bool TryUseRecoveryTicketBudget(Guid sessionId, Guid participantId, string? credential, Guid cycleId) => inner.TryUseRecoveryTicketBudget(sessionId, participantId, credential, cycleId);
+        public ConnectionTicketAuthorization? GetConnectionTicketAuthorization(AuthenticatedParticipant participant, Guid? recoveryCycleId) => inner.GetConnectionTicketAuthorization(participant, recoveryCycleId);
+        public bool IsConnectionTicketAuthorizationCurrent(AuthenticatedParticipant participant, Guid? recoveryCycleId) => inner.IsConnectionTicketAuthorizationCurrent(participant, recoveryCycleId);
+        public bool TryConsumeConnectionTicketAuthorization(AuthenticatedParticipant participant, Guid? recoveryCycleId) => inner.TryConsumeConnectionTicketAuthorization(participant, recoveryCycleId);
+        public bool TryUseRecoveryTicketBudget(AuthenticatedParticipant participant, Guid cycleId) => inner.TryUseRecoveryTicketBudget(participant, cycleId);
     }
 
     public sealed class ControlledDelivery
     {
+        public string TargetMethod { get; init; } = nameof(ISessionHubClient.OfferReceived);
+        public object? Payload { get; set; }
         public TaskCompletionSource SendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource CancellationObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class ControlledDeliveryHubContext : IHubContext<SessionHub>
@@ -896,16 +1236,20 @@ public sealed class SessionSignalingTests
         public ControlledDelivery? Delivery { get; set; }
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (args?.FirstOrDefault() is not string method || method != nameof(ISessionHubClient.OfferReceived))
+            var delivery = Delivery ?? throw new InvalidOperationException("Test delivery controller is missing.");
+            if (args?.FirstOrDefault() is not string method || method != delivery.TargetMethod)
                 return Task.CompletedTask;
-            return SendOfferAsync(args.Length > 2 && args[2] is CancellationToken token ? token : CancellationToken.None);
+            delivery.Payload = args.Length > 1 && args[1] is object?[] payload && payload.Length > 0
+                ? payload[0]
+                : args.Length > 1 ? args[1] : null;
+            return SendControlledAsync(args.Length > 2 && args[2] is CancellationToken token ? token : CancellationToken.None);
         }
 
-        private async Task SendOfferAsync(CancellationToken cancellationToken)
+        private async Task SendControlledAsync(CancellationToken cancellationToken)
         {
             var delivery = Delivery ?? throw new InvalidOperationException("Test delivery controller is missing.");
             delivery.SendStarted.TrySetResult();
-            try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+            try { await delivery.Release.Task.WaitAsync(cancellationToken); }
             catch (OperationCanceledException)
             {
                 delivery.CancellationObserved.TrySetResult();

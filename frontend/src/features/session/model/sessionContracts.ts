@@ -11,6 +11,42 @@ export const sessionStatuses = [
 export type SessionStatus = (typeof sessionStatuses)[number];
 export type ParticipantRole = "Creator" | "Joiner";
 export type ParticipantPermission = "Pending" | "Approved";
+export type SessionTransportStatus = "Unavailable" | "Negotiating" | "Ready";
+export type RecoveryPurpose = "SignalROnly" | "Transport";
+export type RecoveryCycleStatus = "Active" | "Completed" | "Exhausted";
+
+export interface SessionTransportResponse {
+  status: SessionTransportStatus;
+  negotiationEpoch: string;
+  readinessGeneration: string;
+  participantReady: boolean;
+}
+
+export interface RecoveryCycleStatusResponse {
+  cycleId: string;
+  purpose: RecoveryPurpose;
+  status: RecoveryCycleStatus;
+  startedAt: string;
+  deadlineAt: string;
+  passiveDeadlineAt: string;
+  replacementDeadlineAt: string | null;
+  replacementUsed: boolean;
+  replacementEligible: boolean;
+  participantTicketIssuancesRemaining: number;
+  cooldownUntil: string | null;
+  retryEligible: boolean;
+  authorizedNegotiationInitiator: "Creator" | null;
+}
+
+export interface RecoveryOperationResponse {
+  requestId: string;
+  sessionId: string;
+  status: SessionStatus;
+  revision: number;
+  transport: SessionTransportResponse | null;
+  recovery: RecoveryCycleStatusResponse | null;
+  replay: boolean;
+}
 
 export interface CreateSessionResponse {
   sessionId: string;
@@ -38,6 +74,9 @@ export interface SessionStatusResponse {
   createdAt: string;
   revision: number;
   pendingParticipantId: string | null;
+  transport?: SessionTransportResponse | null;
+  recovery?: RecoveryCycleStatusResponse | null;
+  recoveryRetryEligible?: boolean;
 }
 
 export interface ConnectionTicketResponse {

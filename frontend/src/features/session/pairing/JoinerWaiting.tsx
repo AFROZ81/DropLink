@@ -42,6 +42,8 @@ function signalRStatus(status: SessionState["signalR"]): string {
   switch (status) {
     case "not_started": return "Not started";
     case "connecting": return "Connecting";
+    case "recovery_in_progress": return "Connecting";
+    case "recovery_exhausted": return "Unavailable";
     case "transport_connected": return "Connected; peer connectivity is separate";
     case "disconnected": return "Disconnected";
     case "failed": return "Unavailable";

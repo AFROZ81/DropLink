@@ -1,6 +1,7 @@
 import { transferApi } from "../api/transferApi";
 import { SessionApiError } from "../../session/api/sessionApiErrors";
-import type { TransferSnapshot, TransferMutationResult, TransferReconciliation, CreateTransferRequest } from "../model/transferContracts";
+import { transportCounterToWireNumber, type TransferSnapshot, type TransferMutationResult, type TransferReconciliation, type CreateTransferRequest,
+  type TransferBinding, type TransferDecisionRequest, type BoundTransferOperationRequest } from "../model/transferContracts";
 import { isValidFileName, transferErrorCategory } from "../model/transferContracts";
 import { validateLinkContent, validateTextContent } from "../model/contentValidation";
 import { transferReducer } from "../model/transferReducer";
@@ -15,7 +16,7 @@ import { planTransferSizing, readNegotiatedMessageLimit } from "../protocol/tran
 import type { TransferControlMessage } from "../protocol/transferControlMessages";
 import type { FileQueueBinding } from "../model/fileQueueState";
 
-export interface TransferSessionBinding { generation: number; session: SessionStatusResponse; localTransportReady: boolean; }
+export interface TransferSessionBinding { generation: number; peerGeneration: number | null; session: SessionStatusResponse; localTransportReady: boolean; controlPlaneReady: boolean; }
 export type QueueFileAdmissionResult =
   | { readonly kind: "admitted"; readonly sessionId: string; readonly participantId: string; readonly generation: number;
       readonly operationId: string; readonly admissionSequence: number; readonly expectedSessionRevision: number;
@@ -117,6 +118,8 @@ export class TransferCoordinator {
   private senderExpectedChunks: number | null = null;
   private senderAcknowledgementObserved = false;
   private engineOperationController: AbortController | null = null;
+  private completionAckController: AbortController | null = null;
+  private boundPeerGeneration: number | null = null;
   private engineMutationTask: Promise<boolean> | null = null;
   private cancellationRequested = false;
   private cancellationIntent: PendingCancellation | null = null;
@@ -134,17 +137,29 @@ export class TransferCoordinator {
   get isQuiescent(): boolean { return !this.mutationActive && !this.reconcileActive && this.cancellationIntent === null && !this.disposed; }
   subscribe = (listener: TransferListener): (() => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
 
+  /** Immediately revokes local DataChannel work without disposing a retained WebRTC peer. */
+  interruptTransport(): void {
+    const binding = this.currentBinding();
+    if (!binding) return;
+    this.dispatch({ type: "localReady", generation: binding.generation, ready: false });
+    this.stopEngines();
+    this.revokeAuthorization();
+  }
+
   bind(): void {
     const binding = this.options?.getSession() ?? null;
     if (!binding || binding.session.status !== "Connected" || binding.session.permission !== "Approved") { this.reset(); return; }
     const { generation, session, localTransportReady } = binding;
     if (this.stateValue.generation !== generation || this.stateValue.sessionId !== session.sessionId || this.stateValue.participantId !== session.participantId) {
       this.reset(false);
+      this.boundPeerGeneration = binding.peerGeneration;
       this.stateValue = transferReducer(this.stateValue, { type: "bind", generation, sessionId: session.sessionId, participantId: session.participantId, localTransportReady });
       this.notify();
     } else {
+      const peerOwnershipChanged = this.boundPeerGeneration !== binding.peerGeneration;
+      this.boundPeerGeneration = binding.peerGeneration;
       this.dispatch({ type: "localReady", generation, ready: localTransportReady });
-      if (!localTransportReady) { this.stopEngines(); this.revokeAuthorization(); }
+      if (!localTransportReady || peerOwnershipChanged) { this.stopEngines(); this.revokeAuthorization(); }
     }
     this.completedOwner = this.options?.completedFiles ?? this.completedOwner;
     this.ensureMessageSubscription();
@@ -197,7 +212,8 @@ export class TransferCoordinator {
     const view = this.stateValue;
     const selected = view.selectedFile;
     const text = view.selectedText ? this.textDraft : null;
-    if (!binding || ((!selected || !this.file) && (!view.selectedText || !text)) || !binding.localTransportReady || this.mutationActive ||
+    if (!binding || ((!selected || !this.file) && (!view.selectedText || !text)) || !this.isTransportReady(binding) || !binding.localTransportReady ||
+        !binding.controlPlaneReady || this.mutationActive ||
         view.admissionSequence === null || view.sessionRevision === null || hasActiveTransfer(view.snapshot)) return false;
     const file = this.file;
     const kind = selected ? "File" : text!.kind;
@@ -223,7 +239,8 @@ export class TransferCoordinator {
     const binding = this.currentBinding();
     if (!binding || !sameQueueBinding(binding, expected)) return { kind: "stale" };
     const view = this.stateValue;
-    if (!binding.localTransportReady || view.mutation !== "none" || this.mutationActive || this.reconcileActive ||
+    if (!this.isTransportReady(binding) || !binding.localTransportReady || !binding.controlPlaneReady ||
+        view.mutation !== "none" || this.mutationActive || this.reconcileActive ||
         view.admissionSequence === null || view.sessionRevision === null) return { kind: "not-admitted", reason: "guarded" };
     if (hasActiveTransfer(view.snapshot)) return { kind: "not-admitted", reason: "contention" };
     if (!this.selectFile(file)) return { kind: "not-admitted", reason: "guarded" };
@@ -309,6 +326,13 @@ export class TransferCoordinator {
     const binding = this.currentBinding(); const transfer = this.stateValue.snapshot;
     if (!binding || !transfer || transfer.receiverParticipantId !== binding.session.participantId || transfer.status !== "Requested" ||
         Date.parse(transfer.consentDeadline) <= Date.now() || this.stateValue.operationSequence === null) return false;
+    const transport = binding.session.transport;
+    const currentTransportBinding: TransferBinding | null = decision === "Accept" && binding.localTransportReady && binding.controlPlaneReady &&
+      transport !== null && transport !== undefined && this.isTransportReady(binding) &&
+      typeof transport.negotiationEpoch === "string" && typeof transport.readinessGeneration === "string" ? {
+        expectedNegotiationEpoch: transport.negotiationEpoch, expectedReadinessGeneration: transport.readinessGeneration,
+      } : null;
+    if (decision === "Accept" && !currentTransportBinding) return false;
     if (decision === "Accept") {
       if (this.incomingReservation?.transferId === transfer.transferId && this.incomingReservation.generation === binding.generation) return false;
       const reservation = transfer.metadata.kind === "File"
@@ -318,8 +342,10 @@ export class TransferCoordinator {
       if (!reservation) return false;
       this.incomingReservation = { token: reservation, sessionId: binding.session.sessionId, transferId: transfer.transferId, generation: binding.generation };
     }
-    const request = { operationId: crypto.randomUUID(), operationSequence: this.stateValue.operationSequence,
-      expectedRevision: transfer.transferRevision, decision };
+    const request: TransferDecisionRequest = decision === "Accept"
+      ? { operationId: crypto.randomUUID(), operationSequence: this.stateValue.operationSequence, expectedRevision: transfer.transferRevision,
+        decision, ...currentTransportBinding! }
+      : { operationId: crypto.randomUUID(), operationSequence: this.stateValue.operationSequence, expectedRevision: transfer.transferRevision, decision };
     const succeeded = await this.mutate(decision === "Accept" ? "accept" : "reject", binding, async (credential, signal) =>
       transferApi.decide(binding.session.sessionId, transfer.transferId, credential, request, { signal }), transfer.transferId);
     if (decision === "Reject") this.completedOwner?.releaseReservations(binding.session.sessionId, transfer.transferId);
@@ -551,6 +577,7 @@ export class TransferCoordinator {
     this.file = null; this.fileTransferId = null; this.textDraft = null; this.textTransfer = null; this.mutationActive = false; this.reconcileActive = false; this.latestNotificationRevision = -1; this.staleRevisionRetry = -1;
     this.reconcileActive = false; this.reconcilePending = false; this.reconcilePendingForeground = false; this.pendingNotificationRevision = null; this.scheduledNotificationRevision = -1;
     this.cancellationRequested = false; this.cancellationIntent = null; this.locallyStoppedTransferKey = null;
+    this.boundPeerGeneration = null;
     this.mutationCompletion = null; this.completeMutation = null; this.engineMutationTask = null;
     this.clearRetainedStart(); this.clearReadiness(); this.currentStartMessage = null; this.revokeAuthorization();
     const generation = this.options?.getSession()?.generation ?? this.stateValue.generation + 1;
@@ -662,19 +689,22 @@ export class TransferCoordinator {
       this.stopEngines(); this.settlePriorPendingFile(previous);
     }
     const stoppedLocally = !!snapshot && this.locallyStoppedTransferKey === transferOwnershipKey(binding, snapshot.transferId);
-    if (snapshot && ["Requested", "Accepted", "Transferring", "Verifying"].includes(snapshot.status) && binding.localTransportReady && !stoppedLocally &&
+    if (snapshot && ["Requested", "Accepted", "Transferring", "Verifying"].includes(snapshot.status) && binding.localTransportReady &&
+        (snapshot.status === "Requested" || this.matchesReadyTransport(snapshot, binding)) && !stoppedLocally &&
         (snapshot.senderParticipantId === binding.session.participantId || snapshot.receiverParticipantId === binding.session.participantId)) {
       const role = snapshot.senderParticipantId === binding.session.participantId ? "sender" : "receiver";
-      const authKey = String([binding.generation, snapshot.sessionId, snapshot.transferId, binding.session.participantId, role]);
+      const authKey = String([binding.generation, binding.peerGeneration, snapshot.sessionId, snapshot.transferId, binding.session.participantId, role]);
       this.authorizationKey = authKey;
       const auth: TransferAuthorizationCapability = Object.freeze({
         sessionId: snapshot.sessionId, transferId: snapshot.transferId, generation: binding.generation,
         participantId: binding.session.participantId, role,
-        allows: (message: Parameters<TransferAuthorizationCapability["allows"]>[0]) => this.authorizationKey === authKey && this.isCurrent(binding) && this.currentBinding()?.localTransportReady === true &&
+        allows: (message: Parameters<TransferAuthorizationCapability["allows"]>[0]) => this.authorizationKey === authKey && this.isCurrent(binding) &&
+          this.currentBinding()?.localTransportReady === true && this.matchesReadyTransport(this.stateValue.snapshot, binding) &&
           (this.locallyStoppedTransferKey !== transferOwnershipKey(binding, snapshot.transferId) || message === "control:cancel") &&
           this.stateValue.snapshot?.transferId === snapshot.transferId && isMessageAllowed(this.stateValue.snapshot.status, role, message),
         isValid: () => this.authorizationKey === authKey && this.stateValue.snapshot?.transferId === snapshot.transferId &&
-          ["Requested", "Accepted", "Transferring", "Verifying"].includes(this.stateValue.snapshot.status) && this.currentBinding()?.localTransportReady === true && this.isCurrent(binding),
+          ["Requested", "Accepted", "Transferring", "Verifying"].includes(this.stateValue.snapshot.status) && this.currentBinding()?.localTransportReady === true &&
+          (this.stateValue.snapshot.status === "Requested" || this.matchesReadyTransport(this.stateValue.snapshot, binding)) && this.isCurrent(binding),
       });
       this.options?.onAuthorization?.(auth);
     }
@@ -683,7 +713,13 @@ export class TransferCoordinator {
     }
     if (snapshot && ["Completed", "Rejected", "Cancelled", "Failed"].includes(snapshot.status)) {
       if (this.locallyStoppedTransferKey === transferOwnershipKey(binding, snapshot.transferId)) this.locallyStoppedTransferKey = null;
-      this.file = null; this.fileTransferId = null; this.textDraft = null; this.textTransfer = null;
+      if (snapshot.status === "Failed" && snapshot.terminalReason === "transport_interrupted") {
+        // Preserve the user's local source as a draft. A new explicit request is required; no transfer is replayed.
+        this.fileTransferId = null;
+        this.textTransfer = null;
+      } else {
+        this.file = null; this.fileTransferId = null; this.textDraft = null; this.textTransfer = null;
+      }
       this.stopEngines();
     }
     if (snapshot && snapshot.status === "Completed") this.completedOwner?.setBackendStatus(snapshot.sessionId, snapshot.transferId, "Completed");
@@ -706,7 +742,18 @@ export class TransferCoordinator {
     const latest = this.currentBinding();
     return !!latest && this.stateValue.generation === binding.generation && this.stateValue.sessionId === binding.session.sessionId &&
       this.stateValue.participantId === binding.session.participantId && latest.generation === binding.generation &&
-      latest.session.sessionId === binding.session.sessionId && latest.session.participantId === binding.session.participantId;
+      latest.session.sessionId === binding.session.sessionId && latest.session.participantId === binding.session.participantId &&
+      latest.peerGeneration === binding.peerGeneration;
+  }
+  private isTransportReady(binding: TransferSessionBinding): boolean {
+    const transport = binding.session.transport;
+    return transport?.status === "Ready" && typeof transport.negotiationEpoch === "string" && typeof transport.readinessGeneration === "string" &&
+      transportCounterToWireNumber(transport.negotiationEpoch) !== null && transportCounterToWireNumber(transport.readinessGeneration) !== null;
+  }
+  private matchesReadyTransport(snapshot: TransferSnapshot | null, binding: TransferSessionBinding): boolean {
+    const transport = binding.session.transport;
+    return !!snapshot && transport?.status === "Ready" && snapshot.negotiationEpoch === transport.negotiationEpoch &&
+      snapshot.readinessGeneration === transport.readinessGeneration;
   }
   private dispatch(action: Parameters<typeof transferReducer>[1]): void {
     const next = transferReducer(this.stateValue, action);
@@ -1105,15 +1152,22 @@ export class TransferCoordinator {
     const port = this.options?.getDataChannel?.();
     if (!current || current.transferId !== snapshot.transferId || current.status !== "Verifying" || !port || !this.capabilityAllows("control:completion-ack")) { this.settleRetainedFile(snapshot.sessionId, snapshot.transferId, binding); return; }
     const controller = new AbortController();
+    this.completionAckController?.abort();
+    this.completionAckController = controller;
     const ack: TransferControlMessage = { v: 1, type: "completion-ack", sessionId: current.sessionId, transferId: current.transferId, chunkCount: chunks, totalBytes: bytes };
-    const ackSent = await port.sendControl(ack, controller.signal);
-    if (!ackSent.sent) { this.settleRetainedFile(snapshot.sessionId, snapshot.transferId, binding); return; }
-    const outcomeAccepted = await this.reportOutcome("Succeeded", undefined, true);
-    if (!this.isCurrent(binding)) return;
-    const outcomeSnapshot = this.stateValue.snapshot;
-    if (outcomeAccepted && outcomeSnapshot?.sessionId === snapshot.sessionId && outcomeSnapshot.transferId === snapshot.transferId &&
-        outcomeSnapshot.status === "Verifying" && outcomeSnapshot.receiverReportedSuccess) return;
-    this.settleRetainedFile(snapshot.sessionId, snapshot.transferId, binding);
+    try {
+      const ackSent = await port.sendControl(ack, controller.signal);
+      if (controller.signal.aborted || !this.isCurrent(binding)) return;
+      if (!ackSent.sent) { this.settleRetainedFile(snapshot.sessionId, snapshot.transferId, binding); return; }
+      const outcomeAccepted = await this.reportOutcome("Succeeded", undefined, true);
+      if (!this.isCurrent(binding)) return;
+      const outcomeSnapshot = this.stateValue.snapshot;
+      if (outcomeAccepted && outcomeSnapshot?.sessionId === snapshot.sessionId && outcomeSnapshot.transferId === snapshot.transferId &&
+          outcomeSnapshot.status === "Verifying" && outcomeSnapshot.receiverReportedSuccess) return;
+      this.settleRetainedFile(snapshot.sessionId, snapshot.transferId, binding);
+    } finally {
+      if (this.completionAckController === controller) this.completionAckController = null;
+    }
   }
 
   private queueProgress(bytes: number): void {
@@ -1277,10 +1331,18 @@ export class TransferCoordinator {
       if (sequence === null || !Number.isSafeInteger(sequence) || sequence < 1) return false;
       const result = await this.options.useCredential(binding.session.sessionId, binding.session.participantId, (secret) => {
         const base = { operationId: crypto.randomUUID(), operationSequence: sequence, expectedRevision: this.stateValue.snapshot?.transferRevision ?? snapshot.transferRevision };
-        if (kind === "start") return transferApi.start(snapshot.sessionId, snapshot.transferId, secret, base, { signal: controller.signal });
-        if (kind === "progress") return transferApi.progress(snapshot.sessionId, snapshot.transferId, secret, { ...base, receivedBytes: bytes ?? 0 }, { signal: controller.signal });
-        if (kind === "verifying") return transferApi.verifying(snapshot.sessionId, snapshot.transferId, secret, { ...base, receivedBytes: bytes ?? 0 }, { signal: controller.signal });
-        return transferApi.outcome(snapshot.sessionId, snapshot.transferId, secret, { ...base, outcome: outcome ?? "Failed", ...(reasonCode ? { reasonCode } : {}), acknowledgementConfirmed }, { signal: controller.signal });
+        const transferBinding = { expectedNegotiationEpoch: snapshot.negotiationEpoch, expectedReadinessGeneration: snapshot.readinessGeneration };
+        if (kind === "start") return transferApi.start(snapshot.sessionId, snapshot.transferId, secret,
+          { ...base, ...transferBinding } satisfies BoundTransferOperationRequest, { signal: controller.signal });
+        if (kind === "progress") return transferApi.progress(snapshot.sessionId, snapshot.transferId, secret,
+          { ...base, ...transferBinding, receivedBytes: bytes ?? 0 }, { signal: controller.signal });
+        if (kind === "verifying") return transferApi.verifying(snapshot.sessionId, snapshot.transferId, secret,
+          { ...base, ...transferBinding, receivedBytes: bytes ?? 0 }, { signal: controller.signal });
+        return outcome === "Succeeded" && acknowledgementConfirmed
+          ? transferApi.outcome(snapshot.sessionId, snapshot.transferId, secret,
+            { ...base, ...transferBinding, outcome, acknowledgementConfirmed: true }, { signal: controller.signal })
+          : transferApi.outcome(snapshot.sessionId, snapshot.transferId, secret,
+            { ...base, outcome: "Failed", reasonCode: reasonCode ?? "local_transfer_failed", acknowledgementConfirmed: false }, { signal: controller.signal });
       });
       if (!result || !this.isCurrent(binding) || this.stateValue.snapshot?.transferId !== snapshot.transferId) return false;
       mutationSucceeded = true;
@@ -1358,17 +1420,18 @@ export class TransferCoordinator {
   private receiverAuthorized(transferId: string): boolean {
     const snap = this.stateValue.snapshot; const binding = this.currentBinding();
     return !!snap && !!binding && this.authorizationKey !== null && snap.transferId === transferId && snap.receiverParticipantId === binding.session.participantId &&
-      snap.status === "Transferring" && this.locallyStoppedTransferKey !== transferOwnershipKey(binding, transferId) && binding.localTransportReady && this.isCurrent(binding);
+      snap.status === "Transferring" && this.locallyStoppedTransferKey !== transferOwnershipKey(binding, transferId) && binding.localTransportReady &&
+      this.matchesReadyTransport(snap, binding) && this.isCurrent(binding);
   }
   private senderAuthorized(transferId: string, binding: TransferSessionBinding): boolean {
     const snap = this.stateValue.snapshot;
     return !!snap && snap.transferId === transferId && snap.senderParticipantId === binding.session.participantId &&
       ["Accepted", "Transferring"].includes(snap.status) && this.locallyStoppedTransferKey !== transferOwnershipKey(binding, transferId) &&
-      this.authorizationKey !== null && binding.localTransportReady && this.isCurrent(binding);
+      this.authorizationKey !== null && binding.localTransportReady && this.matchesReadyTransport(snap, binding) && this.isCurrent(binding);
   }
   private receiverTransferMismatch(id: string): boolean { return this.receiver === null || this.engineTransferId !== id; }
   private stopProgressTimer(): void { if (this.progressTimer) clearTimeout(this.progressTimer); this.progressTimer = null; }
-  private stopEngines(preserveVisualValue = false): void { this.clearVisualProgress(!preserveVisualValue); this.sender?.dispose(); this.sender = null; this.receiver?.discardIncomplete(); this.receiver = null; this.engineTransferId = null; this.senderExpectedChunks = null; this.senderAcknowledgementObserved = false; this.clearRetainedStart(); this.clearReadiness(); this.currentStartMessage = null; this.clearPendingProgress(); this.engineOperationController?.abort(); }
+  private stopEngines(preserveVisualValue = false): void { this.clearVisualProgress(!preserveVisualValue); this.sender?.dispose(); this.sender = null; this.receiver?.discardIncomplete(); this.receiver = null; this.engineTransferId = null; this.senderExpectedChunks = null; this.senderAcknowledgementObserved = false; this.clearRetainedStart(); this.clearReadiness(); this.currentStartMessage = null; this.clearPendingProgress(); this.engineOperationController?.abort(); this.completionAckController?.abort(); this.completionAckController = null; }
 }
 
 function isNonterminal(snapshot: TransferSnapshot | null): snapshot is TransferSnapshot { return !!snapshot && !["Completed", "Rejected", "Cancelled", "Failed"].includes(snapshot.status); }

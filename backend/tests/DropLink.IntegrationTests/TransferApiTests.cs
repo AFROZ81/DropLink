@@ -37,6 +37,8 @@ public sealed class TransferApiTests
         Assert.False(admittedJson.RootElement.TryGetProperty("credential", out _));
         Assert.False(admittedJson.RootElement.TryGetProperty("pairingCode", out _));
         var transfer = admittedJson.RootElement.GetProperty("transfer"); var transferId = transfer.GetProperty("transferId").GetGuid();
+        var epoch = transfer.GetProperty("negotiationEpoch").GetInt64();
+        var generation = transfer.GetProperty("readinessGeneration").GetInt64();
         Assert.Equal("Requested", transfer.GetProperty("status").GetString());
         Assert.Equal(2, admittedJson.RootElement.GetProperty("nextAdmissionSequence").GetInt64());
         Assert.Equal(1, admittedJson.RootElement.GetProperty("nextOperationSequence").GetInt64());
@@ -51,14 +53,14 @@ public sealed class TransferApiTests
 
         var decisionId = Guid.NewGuid();
         using var accepted = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
-            new { operationId = decisionId, operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+            new { operationId = decisionId, operationSequence = 1, expectedRevision = 1, decision = "Accept", expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
         using var acceptedJson = JsonDocument.Parse(await accepted.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal(2, acceptedJson.RootElement.GetProperty("nextOperationSequence").GetInt64());
         Assert.True(acceptedJson.RootElement.GetProperty("replayed").ValueKind == JsonValueKind.False);
 
         using var duplicate = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
-            new { operationId = decisionId, operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+            new { operationId = decisionId, operationSequence = 1, expectedRevision = 1, decision = "Accept", expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
         using var duplicateJson = JsonDocument.Parse(await duplicate.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal(HttpStatusCode.OK, duplicate.StatusCode);
         Assert.True(duplicateJson.RootElement.GetProperty("replayed").GetBoolean());
@@ -75,10 +77,10 @@ public sealed class TransferApiTests
 
         var startId = Guid.NewGuid();
         using var started = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
-            new { operationId = startId, operationSequence = 1, expectedRevision = 2 });
+            new { operationId = startId, operationSequence = 1, expectedRevision = 2, expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
         Assert.Equal(HttpStatusCode.OK, started.StatusCode);
         using var staleStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 3 });
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 3, expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
         Assert.Equal(HttpStatusCode.Conflict, staleStart.StatusCode);
         var cancelId = Guid.NewGuid();
         using var cancelled = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/cancel", pair.CreatorCredential,
@@ -149,6 +151,45 @@ public sealed class TransferApiTests
     }
 
     [Fact]
+    public async Task Transfer_progression_requires_the_current_transport_binding()
+    {
+        using var fixture = Create(); using var client = fixture.CreateClient(ClientOptions);
+        var pair = await ConnectedPair(client);
+        using var admitted = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), admissionSequence = 1, expectedSessionRevision = pair.SessionRevision,
+                kind = "File", declaredBytes = 1, fileName = "sample.bin" });
+        using var admittedJson = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var transfer = admittedJson.RootElement.GetProperty("transfer");
+        var transferId = transfer.GetProperty("transferId").GetGuid();
+        var epoch = transfer.GetProperty("negotiationEpoch").GetInt64();
+        var generation = transfer.GetProperty("readinessGeneration").GetInt64();
+
+        using var missingBinding = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+        Assert.Equal(HttpStatusCode.Conflict, missingBinding.StatusCode);
+        Assert.Equal("stale_transfer_transport", await ReadCode(missingBinding));
+
+        using var accepted = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept",
+                expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+
+        using var staleEpoch = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2,
+                expectedNegotiationEpoch = epoch + 1, expectedReadinessGeneration = generation });
+        Assert.Equal("stale_transfer_transport", await ReadCode(staleEpoch));
+        using var staleGeneration = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2,
+                expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation + 1 });
+        Assert.Equal("stale_transfer_transport", await ReadCode(staleGeneration));
+
+        using var started = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2,
+                expectedNegotiationEpoch = epoch, expectedReadinessGeneration = generation });
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+    }
+
+    [Fact]
     public async Task All_transfer_lifecycle_endpoints_preserve_the_authoritative_transition_order()
     {
         using var factory = Create(); using var client = factory.CreateClient(ClientOptions);
@@ -159,22 +200,22 @@ public sealed class TransferApiTests
         using var createdJson = JsonDocument.Parse(await created.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         var transferId = createdJson.RootElement.GetProperty("transfer").GetProperty("transferId").GetGuid();
         using var receiverDecision = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept", expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, receiverDecision.StatusCode);
         using var senderStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2 });
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, senderStart.StatusCode);
         using var progress = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/progress", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3 });
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, progress.StatusCode);
         using var verifying = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/verifying", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 3, expectedRevision = 3, receivedBytes = 3 });
+            new { operationId = Guid.NewGuid(), operationSequence = 3, expectedRevision = 3, receivedBytes = 3, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, verifying.StatusCode);
         using var receiverOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 4, expectedRevision = 4, outcome = "Succeeded", acknowledgementConfirmed = true });
+            new { operationId = Guid.NewGuid(), operationSequence = 4, expectedRevision = 4, outcome = "Succeeded", acknowledgementConfirmed = true, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, receiverOutcome.StatusCode);
         using var senderOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 5, outcome = "Succeeded", acknowledgementConfirmed = true });
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 5, outcome = "Succeeded", acknowledgementConfirmed = true, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, senderOutcome.StatusCode);
         using var final = await Send(client, HttpMethod.Get, $"/api/sessions/{pair.SessionId}/transfers/{transferId}", pair.JoinerCredential);
         using var finalJson = JsonDocument.Parse(await final.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
@@ -202,27 +243,27 @@ public sealed class TransferApiTests
         Assert.Equal(HttpStatusCode.Unauthorized, wrongSession.StatusCode);
 
         using var receiverDecision = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/decision", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept" });
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 1, decision = "Accept", expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, receiverDecision.StatusCode);
         using var receiverStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.CreatorCredential,
             new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2 });
         Assert.Equal(HttpStatusCode.Forbidden, receiverStart.StatusCode);
 
         using var senderStart = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/start", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2 });
+            new { operationId = Guid.NewGuid(), operationSequence = 1, expectedRevision = 2, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, senderStart.StatusCode);
         using var senderProgress = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/progress", pair.JoinerCredential,
             new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3 });
         Assert.Equal(HttpStatusCode.Forbidden, senderProgress.StatusCode);
 
         using var receiverProgress = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/progress", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3 });
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 3, receivedBytes = 3, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, receiverProgress.StatusCode);
         using var verifying = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/verifying", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 3, expectedRevision = 3, receivedBytes = 3 });
+            new { operationId = Guid.NewGuid(), operationSequence = 3, expectedRevision = 3, receivedBytes = 3, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, verifying.StatusCode);
         using var receiverOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.CreatorCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 4, expectedRevision = 4, outcome = "Succeeded", acknowledgementConfirmed = true });
+            new { operationId = Guid.NewGuid(), operationSequence = 4, expectedRevision = 4, outcome = "Succeeded", acknowledgementConfirmed = true, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, receiverOutcome.StatusCode);
         using var verifyingSnapshot = await Send(client, HttpMethod.Get, $"/api/sessions/{pair.SessionId}/transfers/{transferId}", pair.JoinerCredential);
         using var verifyingJson = JsonDocument.Parse(await verifyingSnapshot.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
@@ -231,7 +272,7 @@ public sealed class TransferApiTests
         Assert.False(verifyingJson.RootElement.GetProperty("transfer").GetProperty("senderReportedSuccess").GetBoolean());
 
         using var senderOutcome = await SendJson(client, HttpMethod.Post, $"/api/sessions/{pair.SessionId}/transfers/{transferId}/outcome", pair.JoinerCredential,
-            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 5, outcome = "Succeeded", acknowledgementConfirmed = true });
+            new { operationId = Guid.NewGuid(), operationSequence = 2, expectedRevision = 5, outcome = "Succeeded", acknowledgementConfirmed = true, expectedNegotiationEpoch = 1, expectedReadinessGeneration = 1 });
         Assert.Equal(HttpStatusCode.OK, senderOutcome.StatusCode);
         using var final = await Send(client, HttpMethod.Get, $"/api/sessions/{pair.SessionId}/transfers/{transferId}", pair.CreatorCredential);
         using var finalJson = JsonDocument.Parse(await final.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));

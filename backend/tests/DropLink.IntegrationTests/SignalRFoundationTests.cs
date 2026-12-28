@@ -103,9 +103,12 @@ public sealed class SignalRFoundationTests
     public void Strict_json_converters_are_scoped_to_signaling_request_fields()
     {
         AssertConverter<SdpOfferRequest>(nameof(SdpOfferRequest.SessionId), typeof(StrictSignalRGuidJsonConverter));
+        AssertConverter<SdpOfferRequest>(nameof(SdpOfferRequest.NegotiationEpoch), typeof(StrictSignalRStringJsonConverter));
         AssertConverter<SdpOfferRequest>(nameof(SdpOfferRequest.Sdp), typeof(StrictSignalRStringJsonConverter));
         AssertConverter<SdpAnswerRequest>(nameof(SdpAnswerRequest.NegotiationId), typeof(StrictSignalRGuidJsonConverter));
+        AssertConverter<SdpAnswerRequest>(nameof(SdpAnswerRequest.NegotiationEpoch), typeof(StrictSignalRStringJsonConverter));
         AssertConverter<IceCandidateRequest>(nameof(IceCandidateRequest.Candidate), typeof(StrictSignalRStringJsonConverter));
+        AssertConverter<IceCandidateRequest>(nameof(IceCandidateRequest.NegotiationEpoch), typeof(StrictSignalRStringJsonConverter));
         AssertConverter<IceCandidateRequest>(nameof(IceCandidateRequest.SdpMLineIndex), typeof(StrictSignalRNullableInt32JsonConverter));
     }
 

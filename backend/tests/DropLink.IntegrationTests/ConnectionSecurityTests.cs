@@ -188,6 +188,266 @@ public sealed class ConnectionSecurityTests
     }
 
     [Fact]
+    public void Failed_replacement_preserves_previous_ticket_when_capacity_is_full()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var first = CreateParticipant(manager);
+        var second = CreateParticipant(manager);
+        var tickets = new InMemoryConnectionTicketStore(1, clock, manager);
+        var previous = tickets.Issue(manager.Authenticate(first.SessionId, first.Credential)!).Ticket!;
+        Assert.Equal(ConnectionTicketIssueError.CapacityReached,
+            tickets.Issue(manager.Authenticate(second.SessionId, second.Credential)!).Error);
+        Assert.Equal(first.ParticipantId, tickets.Consume(first.SessionId, previous.Value)?.ParticipantId);
+    }
+
+    [Fact]
+    public async Task Concurrent_ticket_issuance_and_consumption_remain_serialized()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var participant = CreateParticipant(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        var identity = manager.Authenticate(participant.SessionId, participant.Credential)!;
+
+        var outcomes = await Task.WhenAll(Enumerable.Range(0, 32).Select(ignoredIndex => Task.Run(() =>
+        {
+            var issued = tickets.Issue(identity);
+            if (!issued.Succeeded) return false;
+            // Replacement may win before this consumer; either serialized outcome is valid.
+            tickets.Consume(participant.SessionId, issued.Ticket!.Value);
+            return true;
+        }, TestContext.Current.CancellationToken)));
+
+        Assert.All(outcomes, Assert.True);
+        Assert.Equal(0, tickets.ActiveCount);
+    }
+
+    [Fact]
+    public async Task Concurrent_ticket_issuance_and_session_close_never_authorize_after_close()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var participant = CreateParticipant(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        var identity = manager.Authenticate(participant.SessionId, participant.Credential)!;
+
+        var issueTask = Task.Run(() => tickets.Issue(identity), TestContext.Current.CancellationToken);
+        var closeTask = Task.Run(() => manager.Close(participant.SessionId, participant.ParticipantId, participant.Credential), TestContext.Current.CancellationToken);
+        var issued = await issueTask;
+        await closeTask;
+        Assert.True(issued.Succeeded || issued.Error == ConnectionTicketIssueError.Unauthorized);
+        if (issued.Succeeded) Assert.Null(tickets.Consume(participant.SessionId, issued.Ticket!.Value));
+        Assert.True(manager.ReadStatus(participant.SessionId, participant.ParticipantId, participant.Credential).Error is SessionError.NotFound or SessionError.Unauthorized);
+    }
+
+    [Fact]
+    public void Recovery_ticket_issuance_is_bounded_per_participant_and_does_not_refresh_inactivity()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, joiner) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(4, clock, manager);
+        var creatorIdentity = manager.Authenticate(creator.SessionId, creator.Credential)!;
+        var firstInitial = tickets.Issue(creatorIdentity).Ticket!;
+        Assert.Equal(creator.ParticipantId, tickets.Consume(creator.SessionId, firstInitial.Value)?.ParticipantId);
+        var before = manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+
+        Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(creatorIdentity).Error);
+        var recovery = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        ConnectionTicket? lastIssued = null;
+        for (var i = 0; i < 6; i++)
+        {
+            var issued = tickets.Issue(creatorIdentity, recovery);
+            Assert.True(issued.Succeeded);
+            if (i == 0) continue; // Simulate the first successful response being lost to the caller.
+            if (lastIssued is not null) Assert.Null(tickets.Consume(creator.SessionId, lastIssued.Value));
+            lastIssued = issued.Ticket;
+        }
+
+        Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(creatorIdentity, recovery).Error);
+        var after = manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+        Assert.Equal(0, after.Recovery!.CreatorTicketIssuancesRemaining);
+        Assert.Equal(7, after.Revision - before.Revision); // One cycle start plus six committed ticket issuances.
+        Assert.Equal(before.LastActivityAt, after.LastActivityAt);
+        Assert.Equal(SessionStatus.Connected, after.Status);
+        Assert.Equal(SessionTransportStatus.Ready, after.Transport!.Status);
+        Assert.Equal(creator.ParticipantId, tickets.Consume(creator.SessionId, lastIssued!.Value)?.ParticipantId);
+        Assert.Equal(before.LastActivityAt, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.LastActivityAt);
+        Assert.Equal(6, manager.ReadRecoveryState(creator.SessionId, joiner.ParticipantId, joiner.Credential).Session!.Recovery!.JoinerTicketIssuancesRemaining);
+        Assert.NotEqual(Guid.Empty, recovery);
+    }
+
+    [Fact]
+    public void Recovery_ticket_budgets_are_independent_and_failed_capacity_does_not_consume_budget()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, joiner) = CreateConnectedParticipants(manager);
+        var other = CreateParticipant(manager);
+        var tickets = new InMemoryConnectionTicketStore(1, clock, manager);
+        var otherTicket = tickets.Issue(manager.Authenticate(other.SessionId, other.Credential)!).Ticket!;
+        var recovery = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+
+        Assert.Equal(ConnectionTicketIssueError.CapacityReached, tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, recovery).Error);
+        var state = manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+        Assert.Equal(6, state.Recovery!.CreatorTicketIssuancesRemaining);
+
+        var replacement = new InMemoryConnectionTicketStore(2, clock, manager);
+        Assert.True(replacement.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, recovery).Succeeded);
+        Assert.True(replacement.Issue(manager.Authenticate(joiner.SessionId, joiner.Credential)!, recovery).Succeeded);
+        state = manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!;
+        Assert.Equal(5, state.Recovery!.CreatorTicketIssuancesRemaining);
+        Assert.Equal(5, state.Recovery.JoinerTicketIssuancesRemaining);
+        Assert.Equal(other.ParticipantId, tickets.Consume(other.SessionId, otherTicket.Value)?.ParticipantId);
+    }
+
+    [Fact]
+    public void Recovery_ticket_is_bound_to_active_cycle_and_expires_at_cycle_deadline()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        var firstCycle = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var firstTicket = tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, firstCycle).Ticket!;
+        Assert.True(manager.CompleteRecovery(creator.SessionId, creator.ParticipantId, creator.Credential, firstCycle, exhausted: false).Succeeded);
+        Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, firstCycle).Error);
+        Assert.Equal(1, tickets.CleanupExpired());
+        Assert.Null(tickets.Consume(creator.SessionId, firstTicket.Value));
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var secondCycle = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        Assert.NotEqual(firstCycle, secondCycle);
+        clock.Advance(TimeSpan.FromSeconds(100));
+        var expiring = tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, secondCycle).Ticket!;
+        Assert.Equal(clock.GetUtcNow() + TimeSpan.FromSeconds(20), expiring.ExpiresAt);
+        clock.Advance(TimeSpan.FromSeconds(20));
+        Assert.Null(tickets.Consume(creator.SessionId, expiring.Value));
+        Assert.Equal(RecoveryCycleStatus.Exhausted, manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Recovery!.Status);
+    }
+
+    [Fact]
+    public async Task Concurrent_recovery_ticket_issuance_never_exceeds_six_commits()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(8, clock, manager);
+        var cycleId = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 24).Select(_ => Task.Run(() =>
+        {
+            var issued = tickets.Issue(identity, cycleId);
+            var consumedParticipantId = issued.Ticket is { } ticket
+                ? tickets.Consume(creator.SessionId, ticket.Value)?.ParticipantId
+                : null;
+            return (issued.Succeeded, ConsumedParticipantId: consumedParticipantId);
+        }, TestContext.Current.CancellationToken)));
+
+        Assert.Equal(6, results.Count(result => result.Succeeded));
+        Assert.All(results.Where(result => result.ConsumedParticipantId is not null), result => Assert.Equal(creator.ParticipantId, result.ConsumedParticipantId));
+        Assert.Equal(0, manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Recovery!.CreatorTicketIssuancesRemaining);
+    }
+
+    [Fact]
+    public async Task Concurrent_recovery_issuance_and_exhaustion_never_consumes_a_ticket_after_exhaustion()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(4, clock, manager);
+        var cycleId = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
+
+        var issue = Task.Run(() => tickets.Issue(identity), TestContext.Current.CancellationToken);
+        var exhaust = Task.Run(() => manager.CompleteRecovery(creator.SessionId, creator.ParticipantId, creator.Credential, cycleId, exhausted: true), TestContext.Current.CancellationToken);
+        var issued = await issue;
+        Assert.True((await exhaust).Succeeded);
+
+        if (issued.Succeeded) Assert.Null(tickets.Consume(creator.SessionId, issued.Ticket!.Value));
+        Assert.Equal(SessionStatus.Connected, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Status);
+        Assert.Equal(RecoveryCycleStatus.Exhausted, manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Recovery!.Status);
+    }
+
+    [Fact]
+    public async Task Concurrent_recovery_issuance_and_session_close_fail_safely()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
+
+        var issue = Task.Run(() => tickets.Issue(identity), TestContext.Current.CancellationToken);
+        var close = Task.Run(() => manager.Close(creator.SessionId, creator.ParticipantId, creator.Credential), TestContext.Current.CancellationToken);
+        var issued = await issue;
+        Assert.True((await close).Succeeded);
+
+        Assert.True(issued.Succeeded || issued.Error is ConnectionTicketIssueError.Unavailable or ConnectionTicketIssueError.Unauthorized);
+        if (issued.Succeeded) Assert.Null(tickets.Consume(creator.SessionId, issued.Ticket!.Value));
+        Assert.Equal(SessionError.NotFound, manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
+    }
+
+    [Fact]
+    public async Task Recovery_issuance_at_session_expiry_does_not_consume_budget()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
+        clock.Advance(TimeSpan.FromMinutes(15));
+
+        var issue = Task.Run(() => tickets.Issue(identity), TestContext.Current.CancellationToken);
+        var cleanup = Task.Run(manager.CleanupExpiredSessions, TestContext.Current.CancellationToken);
+        var result = await issue;
+        await cleanup;
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, tickets.ActiveCount);
+        Assert.Equal(SessionError.NotFound, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
+    }
+
+    [Fact]
+    public void Initial_connecting_ticket_remains_valid_only_for_initial_establishment()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var creator = CreateParticipant(manager);
+        var joinResult = manager.Join(creator.PairingCode);
+        var joinerCredential = joinResult.IssuedCredential!;
+        var joiner = new ParticipantData(joinerCredential.SessionId, joinerCredential.ParticipantId, joinerCredential.Credential, creator.PairingCode);
+        Assert.True(manager.Approve(creator.SessionId, creator.ParticipantId, joiner.ParticipantId, creator.Credential, true).Succeeded);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        var initial = tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!).Ticket!;
+        Assert.Equal(creator.ParticipantId, tickets.Consume(creator.SessionId, initial.Value)?.ParticipantId);
+
+        var unusedInitial = tickets.Issue(manager.Authenticate(joiner.SessionId, joiner.Credential)!).Ticket!;
+        Assert.True(manager.Connect(creator.SessionId, creator.ParticipantId, creator.Credential).Succeeded);
+        Assert.True(manager.Connect(joiner.SessionId, joiner.ParticipantId, joiner.Credential).Succeeded);
+        Assert.Equal(joiner.ParticipantId, tickets.Consume(joiner.SessionId, unusedInitial.Value)?.ParticipantId);
+        Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(manager.Authenticate(joiner.SessionId, joiner.Credential)!).Error);
+    }
+
+    [Fact]
+    public void Unconsumed_initial_ticket_cannot_bypass_a_started_recovery_cycle()
+    {
+        var clock = new TestClock();
+        var manager = CreateManager(clock);
+        var (creator, _) = CreateConnectedParticipants(manager);
+        var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
+        var initial = tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!).Ticket!;
+        StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+
+        Assert.Null(tickets.Consume(creator.SessionId, initial.Value));
+        Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!).Error);
+    }
+
+    [Fact]
     public void Connection_registry_is_bounded_duplicate_safe_and_protects_against_stale_disconnects()
     {
         var registry = new ParticipantConnectionRegistry(1);
@@ -312,6 +572,26 @@ public sealed class ConnectionSecurityTests
         var result = manager.Create();
         return new(result.Session!.SessionId, result.IssuedCredential!.ParticipantId,
             result.IssuedCredential.Credential, result.PairingCode!);
+    }
+
+    private static (ParticipantData Creator, ParticipantData Joiner) CreateConnectedParticipants(InMemorySessionManager manager)
+    {
+        var creator = CreateParticipant(manager);
+        var joined = manager.Join(creator.PairingCode);
+        var joinerCredential = joined.IssuedCredential!;
+        var joiner = new ParticipantData(joinerCredential.SessionId, joinerCredential.ParticipantId, joinerCredential.Credential, creator.PairingCode);
+        Assert.True(manager.Approve(creator.SessionId, creator.ParticipantId, joiner.ParticipantId, creator.Credential, true).Succeeded);
+        Assert.True(manager.Connect(creator.SessionId, creator.ParticipantId, creator.Credential).Succeeded);
+        Assert.True(manager.Connect(joiner.SessionId, joiner.ParticipantId, joiner.Credential).Succeeded);
+        return (creator, joiner);
+    }
+
+    private static Guid StartRecovery(InMemorySessionManager manager, ParticipantData participant, RecoveryPurpose purpose)
+    {
+        var current = manager.ReadStatus(participant.SessionId, participant.ParticipantId, participant.Credential).Session!;
+        var result = manager.StartOrJoinRecovery(participant.SessionId, participant.ParticipantId, participant.Credential, current.Revision, purpose);
+        Assert.True(result.Succeeded);
+        return Guid.Parse(result.Session!.Recovery!.CycleId);
     }
 
     private sealed record ParticipantData(Guid SessionId, Guid ParticipantId, string Credential, string PairingCode);

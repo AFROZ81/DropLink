@@ -48,6 +48,8 @@ export interface SessionContextValue {
   withdraw(): Promise<boolean>;
   close(): Promise<boolean>;
   reconnectRealtime(): Promise<boolean>;
+  retryConnection?(): Promise<boolean>;
+  outgoingSharingAvailable?: boolean;
   /** Optional only to keep isolated component hook mocks minimal; SessionProvider always supplies these. */
   subscribeSignaling?(consumer: SessionSignalingConsumer): () => void;
   sendSignalingOffer?(request: SdpOfferRequest, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<SignalingInvocationOutcome>;

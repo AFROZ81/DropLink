@@ -1,13 +1,29 @@
 namespace DropLink.Core.Sessions;
 
 public enum SessionStatus { WaitingForPeer, AwaitingApproval, Connecting, Connected, Closed, Expired, Failed }
+public enum SessionTransportStatus { Unavailable, Negotiating, Ready }
+public enum RecoveryPurpose { SignalROnly, Transport }
+public enum RecoveryCycleStatus { Active, Completed, Exhausted }
+public enum RecoveryOperationKind { StartSignalROnly, StartTransport, RequestReplacementNegotiation, ReportTransportLoss, ReportReadiness }
 public enum ParticipantRole { Creator, Joiner }
 public enum ParticipantPermission { Pending, Approved }
 public enum SessionError { None, InvalidInput, NotFound, CapacityReached, CodeUnavailable, Unauthorized, InvalidState, Expired, Conflict }
 public sealed record ParticipantSnapshot(Guid ParticipantId, ParticipantRole Role, ParticipantPermission Permission);
 public sealed record AuthenticatedParticipant(Guid SessionId, Guid ParticipantId, ParticipantRole Role, ParticipantPermission Permission);
-public sealed record SignalingParticipantContext(Guid SessionId, SessionStatus Status, DateTimeOffset? ConnectionDeadline, DateTimeOffset SignalingDeadline, AuthenticatedParticipant Sender, AuthenticatedParticipant Recipient);
-public sealed record SessionSnapshot(Guid SessionId, SessionStatus Status, DateTimeOffset CreatedAt, DateTimeOffset PairingCodeExpiresAt, DateTimeOffset LastActivityAt, ParticipantSnapshot Creator, ParticipantSnapshot? Joiner, DateTimeOffset? ApprovalDeadline, DateTimeOffset? ConnectionDeadline, long Revision = 0);
+public sealed record SignalingParticipantContext(Guid SessionId, SessionStatus Status, DateTimeOffset? ConnectionDeadline,
+    DateTimeOffset SignalingDeadline, AuthenticatedParticipant Sender, AuthenticatedParticipant Recipient,
+    long Revision, long NegotiationEpoch, long ReadinessGeneration, SessionTransportStatus TransportStatus,
+    ParticipantRole? AuthorizedNegotiationInitiator, DateTimeOffset? NegotiationDeadline);
+public sealed record SessionTransportSnapshot(SessionTransportStatus Status, string NegotiationEpoch, string ReadinessGeneration, bool CreatorReady, bool JoinerReady);
+public sealed record RecoveryCycleSnapshot(string CycleId, RecoveryPurpose Purpose, RecoveryCycleStatus Status, DateTimeOffset StartedAt, DateTimeOffset DeadlineAt, DateTimeOffset PassiveDeadlineAt, DateTimeOffset? ReplacementDeadlineAt, bool ReplacementUsed, int CreatorTicketIssuancesRemaining, int JoinerTicketIssuancesRemaining, DateTimeOffset? CooldownUntil);
+public sealed record ConnectionTicketAuthorization(Guid? RecoveryCycleId, DateTimeOffset? AuthorizationDeadline);
+public sealed record RecoveryOperationCommand(Guid RequestId, RecoveryOperationKind Kind, long ExpectedRevision, Guid? RecoveryCycleId, long? NegotiationEpoch, long? ReadinessGeneration);
+public sealed record SessionSnapshot(Guid SessionId, SessionStatus Status, DateTimeOffset CreatedAt, DateTimeOffset PairingCodeExpiresAt, DateTimeOffset LastActivityAt, ParticipantSnapshot Creator, ParticipantSnapshot? Joiner, DateTimeOffset? ApprovalDeadline, DateTimeOffset? ConnectionDeadline, long Revision = 0, SessionTransportSnapshot? Transport = null, RecoveryCycleSnapshot? Recovery = null, bool RecoveryRetryEligible = false);
+public sealed record RecoveryOperationResult(SessionError Error, SessionSnapshot? Session = null, bool CycleCreated = false,
+    bool Replay = false, bool RequestIdConflict = false, bool TransportStateChanged = false)
+{
+    public bool Succeeded => Error == SessionError.None;
+}
 public sealed record SessionCleanupEvent(SessionSnapshot Session, Guid? RemovedParticipantId, string Reason);
 public sealed record IssuedParticipantCredential(Guid SessionId, Guid ParticipantId, string Credential, SessionSnapshot Session)
 {

@@ -1,6 +1,6 @@
 import { SESSION_REQUEST_TIMEOUT_MS, parseRetryAfter } from "../../session/api/sessionApi";
 import { isSessionApiErrorCode, SessionApiError } from "../../session/api/sessionApiErrors";
-import { parseTransferMutation, parseTransferReconciliation, type CreateTransferRequest, type TransferDecisionRequest, type TransferOperationRequest, type TransferOutcomeRequest, type TransferProgressRequest, type TransferReconciliation, type TransferMutationResult } from "../model/transferContracts";
+import { parseTransferMutation, parseTransferReconciliation, transportCounterToWireNumber, type CreateTransferRequest, type TransferDecisionRequest, type BoundTransferOperationRequest, type TransferOperationRequest, type TransferOutcomeRequest, type TransferProgressRequest, type TransferReconciliation, type TransferMutationResult } from "../model/transferContracts";
 
 export interface TransferRequestOptions { signal?: AbortSignal; }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -18,7 +18,7 @@ export const transferApi = {
   decide(sessionId: string, transferId: string, credential: string, request: TransferDecisionRequest, options?: TransferRequestOptions): Promise<TransferMutationResult> {
     return mutate("POST", path(sessionId, transferId, "decision"), credential, request, sessionId, transferId, [200], options);
   },
-  start(sessionId: string, transferId: string, credential: string, request: TransferOperationRequest, options?: TransferRequestOptions): Promise<TransferMutationResult> {
+  start(sessionId: string, transferId: string, credential: string, request: BoundTransferOperationRequest, options?: TransferRequestOptions): Promise<TransferMutationResult> {
     return mutate("POST", path(sessionId, transferId, "start"), credential, request, sessionId, transferId, [200], options);
   },
   progress(sessionId: string, transferId: string, credential: string, request: TransferProgressRequest, options?: TransferRequestOptions): Promise<TransferMutationResult> {
@@ -47,10 +47,22 @@ async function read(url: string, credential: string, sessionId: string, transfer
 }
 async function mutate(method: "POST", url: string, credential: string, body: object, sessionId: string, transferId: string | undefined,
   statuses: readonly number[], options?: TransferRequestOptions): Promise<TransferMutationResult> {
-  const value = await request(url, method, credential, body, options, statuses);
+  const value = await request(url, method, credential, serializeTransportBinding(body), options, statuses);
   const parsed = parseTransferMutation(value, sessionId, transferId);
   if (!parsed) throw new SessionApiError("unexpected_response");
   return parsed;
+}
+
+function serializeTransportBinding(body: object): object {
+  const value = body as Record<string, unknown>;
+  const epoch = value.expectedNegotiationEpoch;
+  const generation = value.expectedReadinessGeneration;
+  if (epoch === undefined && generation === undefined) return body;
+  if (typeof epoch !== "string" || typeof generation !== "string") throw new SessionApiError("invalid_request");
+  const expectedNegotiationEpoch = transportCounterToWireNumber(epoch);
+  const expectedReadinessGeneration = transportCounterToWireNumber(generation);
+  if (expectedNegotiationEpoch === null || expectedReadinessGeneration === null) throw new SessionApiError("invalid_request");
+  return { ...value, expectedNegotiationEpoch, expectedReadinessGeneration };
 }
 async function request(url: string, method: string, credential: string, body: object | undefined,
   options?: TransferRequestOptions, expectedStatuses?: readonly number[]): Promise<unknown> {

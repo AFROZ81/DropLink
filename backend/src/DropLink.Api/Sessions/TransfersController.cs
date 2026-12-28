@@ -73,7 +73,8 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
         if (request is null || !TryActor(id, out var participantId, out var credential) || !TryDecision(request.Decision, out var decision))
             return ProblemResult(StatusCodes.Status400BadRequest, "invalid_transfer_request");
         return await MutationAsync(sessions.DecideTransfer(id, participantId, credential, transferId,
-            new TransferDecisionRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, decision)));
+            new TransferDecisionRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, decision,
+                request.ExpectedNegotiationEpoch, request.ExpectedReadinessGeneration)));
     }
 
     [HttpPost("{transferId:guid}/start")]
@@ -82,7 +83,8 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
     {
         if (request is null || !TryActor(id, out var participantId, out var credential)) return ProblemResult(StatusCodes.Status400BadRequest, "invalid_transfer_request");
         return await MutationAsync(sessions.StartTransfer(id, participantId, credential, transferId,
-            new TransferStartRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision)));
+            new TransferStartRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision,
+                request.ExpectedNegotiationEpoch, request.ExpectedReadinessGeneration)));
     }
 
     [HttpPost("{transferId:guid}/progress")]
@@ -91,7 +93,8 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
     {
         if (request is null || !TryActor(id, out var participantId, out var credential)) return ProblemResult(StatusCodes.Status400BadRequest, "invalid_transfer_request");
         return await MutationAsync(sessions.ReportTransferProgress(id, participantId, credential, transferId,
-            new TransferProgressRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, request.ReceivedBytes)), progress: true);
+            new TransferProgressRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, request.ReceivedBytes,
+                request.ExpectedNegotiationEpoch, request.ExpectedReadinessGeneration)), progress: true);
     }
 
     [HttpPost("{transferId:guid}/verifying")]
@@ -100,7 +103,8 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
     {
         if (request is null || !TryActor(id, out var participantId, out var credential)) return ProblemResult(StatusCodes.Status400BadRequest, "invalid_transfer_request");
         return await MutationAsync(sessions.BeginTransferVerification(id, participantId, credential, transferId,
-            new TransferVerificationRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, request.ReceivedBytes)));
+            new TransferVerificationRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, request.ReceivedBytes,
+                request.ExpectedNegotiationEpoch, request.ExpectedReadinessGeneration)));
     }
 
     [HttpPost("{transferId:guid}/outcome")]
@@ -111,7 +115,7 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
             return ProblemResult(StatusCodes.Status400BadRequest, "invalid_transfer_request");
         return await MutationAsync(sessions.ReportTransferOutcome(id, participantId, credential, transferId,
             new TransferOutcomeRequest(request.OperationId, request.OperationSequence, request.ExpectedRevision, outcome,
-                request.ReasonCode, request.AcknowledgementConfirmed)));
+                request.ReasonCode, request.AcknowledgementConfirmed, request.ExpectedNegotiationEpoch, request.ExpectedReadinessGeneration)));
     }
 
     [HttpPost("{transferId:guid}/cancel")]
@@ -178,6 +182,7 @@ public sealed class TransfersController(ISessionManager sessions, SessionNotific
             TransferError.AdmissionSequenceStale => (StatusCodes.Status409Conflict, "stale_admission_sequence"),
             TransferError.OperationIdConflict => (StatusCodes.Status409Conflict, "transfer_operation_conflict"),
             TransferError.Expired => (StatusCodes.Status409Conflict, "transfer_expired"),
+            TransferError.StaleTransport => (StatusCodes.Status409Conflict, "stale_transfer_transport"),
             _ => (StatusCodes.Status400BadRequest, "transfer_operation_rejected")
         };
         return ProblemResult(status, code);

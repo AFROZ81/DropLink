@@ -17,11 +17,14 @@ public sealed class SessionSignalingRelay(
     private const int MaximumCandidateBytes = 2 * 1024;
     private const int MaximumMidBytes = 256;
     private const int MaximumCallsPerMinute = 120;
+    private const int MaximumRecentNegotiationIdsPerSession = 64;
     private static readonly TimeSpan RateWindow = TimeSpan.FromMinutes(1);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     private readonly object _gate = new();
     private readonly Dictionary<Guid, NegotiationState> _negotiations = [];
+    private readonly Dictionary<Guid, Queue<Guid>> _recentNegotiationIds = [];
+    private readonly Dictionary<Guid, HashSet<Guid>> _recentNegotiationIdSets = [];
     private readonly Dictionary<ParticipantKey, Queue<DateTimeOffset>> _calls = [];
     private readonly int _maximumSessions = options.MaximumConnections / 2;
 
@@ -36,12 +39,15 @@ public sealed class SessionSignalingRelay(
         SdpOfferRequest? request,
         CancellationToken cancellationToken)
     {
-        var authorization = Authorize(identity, connectionId);
+        var authorization = Authorize(identity, connectionId, allowConnected: true);
         ValidateSessionAndNegotiation(identity, request?.SessionId, request?.NegotiationId);
+        ValidateNegotiationEpoch(request?.NegotiationEpoch, authorization.Context);
         EnsureRole(authorization.Context.Sender.Role, ParticipantRole.Creator);
         var sdp = ValidateSdp(request?.Sdp);
+        EnsureContextCurrent(authorization.Context);
         var reservation = BeginOffer(authorization.Context, request!.NegotiationId);
         var completed = false;
+        var deliveryCompleted = false;
         try
         {
             await SendAsync(
@@ -49,10 +55,12 @@ public sealed class SessionSignalingRelay(
                 "OfferReceived",
                 (target, cancellationToken) => target.SendCoreAsync(
                     nameof(ISessionHubClient.OfferReceived),
-                    [new SdpOfferReceived(identity.SessionId, request.NegotiationId, identity.ParticipantId, sdp)],
+                    [new SdpOfferReceived(identity.SessionId, request.NegotiationId, request.NegotiationEpoch!, identity.ParticipantId, sdp)],
                     cancellationToken),
-                cancellationToken);
+                cancellationToken,
+                () => deliveryCompleted = true);
 
+            EnsureContextCurrent(authorization.Context);
             lock (_gate)
             {
                 if (!_negotiations.TryGetValue(identity.SessionId, out var current) ||
@@ -65,7 +73,7 @@ public sealed class SessionSignalingRelay(
         }
         finally
         {
-            if (!completed) ReleaseOffer(identity.SessionId, reservation);
+            if (!completed) ReleaseOffer(identity.SessionId, reservation, releaseNegotiationId: !deliveryCompleted);
         }
     }
 
@@ -75,10 +83,12 @@ public sealed class SessionSignalingRelay(
         SdpAnswerRequest? request,
         CancellationToken cancellationToken)
     {
-        var authorization = Authorize(identity, connectionId);
+        var authorization = Authorize(identity, connectionId, allowConnected: true);
         ValidateSessionAndNegotiation(identity, request?.SessionId, request?.NegotiationId);
+        ValidateNegotiationEpoch(request?.NegotiationEpoch, authorization.Context);
         EnsureRole(authorization.Context.Sender.Role, ParticipantRole.Joiner);
         var sdp = ValidateSdp(request?.Sdp);
+        EnsureContextCurrent(authorization.Context);
         var reservation = BeginAnswer(authorization.Context, request!.NegotiationId);
         var completed = false;
         try
@@ -88,10 +98,11 @@ public sealed class SessionSignalingRelay(
                 "AnswerReceived",
                 (target, sendCancellation) => target.SendCoreAsync(
                     nameof(ISessionHubClient.AnswerReceived),
-                    [new SdpAnswerReceived(identity.SessionId, request.NegotiationId, identity.ParticipantId, sdp)],
+                    [new SdpAnswerReceived(identity.SessionId, request.NegotiationId, request.NegotiationEpoch!, identity.ParticipantId, sdp)],
                     sendCancellation),
                 cancellationToken);
 
+            EnsureContextCurrent(authorization.Context);
             lock (_gate)
             {
                 if (!_negotiations.TryGetValue(identity.SessionId, out var current) ||
@@ -116,7 +127,9 @@ public sealed class SessionSignalingRelay(
     {
         var authorization = Authorize(identity, connectionId, allowConnected: true);
         ValidateSessionAndNegotiation(identity, request?.SessionId, request?.NegotiationId);
+        ValidateNegotiationEpoch(request?.NegotiationEpoch, authorization.Context);
         var candidate = ValidateCandidate(request);
+        EnsureContextCurrent(authorization.Context);
         EnsureNegotiationActive(authorization.Context, request!.NegotiationId);
 
         await SendAsync(
@@ -124,7 +137,7 @@ public sealed class SessionSignalingRelay(
             "IceCandidateReceived",
             (target, sendCancellation) => target.SendCoreAsync(
                 nameof(ISessionHubClient.IceCandidateReceived),
-                [new IceCandidateReceived(identity.SessionId, request.NegotiationId, identity.ParticipantId, candidate, request.SdpMid, request.SdpMLineIndex)],
+                [new IceCandidateReceived(identity.SessionId, request.NegotiationId, request.NegotiationEpoch!, identity.ParticipantId, candidate, request.SdpMid, request.SdpMLineIndex)],
                 sendCancellation),
             cancellationToken);
     }
@@ -139,6 +152,8 @@ public sealed class SessionSignalingRelay(
         lock (_gate)
         {
             _negotiations.Remove(sessionId);
+            _recentNegotiationIds.Remove(sessionId);
+            _recentNegotiationIdSets.Remove(sessionId);
             foreach (var key in _calls.Keys.Where(key => key.SessionId == sessionId).ToArray())
                 _calls.Remove(key);
         }
@@ -150,7 +165,7 @@ public sealed class SessionSignalingRelay(
         lock (_gate) _negotiations.TryGetValue(sessionId, out state);
         if (state is null) return;
         var context = sessions.ResolveSignalingContext(sessionId, state.CreatorParticipantId);
-        if (context is null || context.Status != SessionStatus.Connected || !state.AnswerAccepted)
+        if (context is null || context.Status != SessionStatus.Connected || context.NegotiationEpoch != state.NegotiationEpoch || !state.AnswerAccepted)
         {
             RemoveNegotiation(sessionId, state);
             return;
@@ -199,6 +214,8 @@ public sealed class SessionSignalingRelay(
             throw SignalFailure(SignalingErrorCodes.InvalidState);
         if (context.Status == SessionStatus.Connecting && context.ConnectionDeadline is { } deadline && timeProvider.GetUtcNow() >= deadline)
             throw SignalFailure(SignalingErrorCodes.InvalidState);
+        if (context.Status == SessionStatus.Connected && context.TransportStatus == SessionTransportStatus.Unavailable)
+            throw SignalFailure(SignalingErrorCodes.InvalidState);
         if (context.SignalingDeadline <= timeProvider.GetUtcNow())
             throw SignalFailure(SignalingErrorCodes.InvalidState);
 
@@ -212,7 +229,8 @@ public sealed class SessionSignalingRelay(
         AuthorizedPeer peer,
         string eventName,
         Func<IClientProxy, CancellationToken, Task> send,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onDelivered = null)
     {
         if (!IsCurrent(peer)) throw SignalFailure(SignalingErrorCodes.PeerUnavailable);
         using var deliveryCancellation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -224,6 +242,7 @@ public sealed class SessionSignalingRelay(
         {
             deliveryCancellation.Token.ThrowIfCancellationRequested();
             await send(client, deliveryCancellation.Token);
+            onDelivered?.Invoke();
             deliveryCancellation.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -248,7 +267,7 @@ public sealed class SessionSignalingRelay(
     private bool IsCurrent(AuthorizedPeer original)
     {
         var current = sessions.ResolveSignalingContext(original.Context.SessionId, original.Context.Sender.ParticipantId);
-        if (current != original.Context || current is null) return false;
+        if (current is null || !SameSignalingAuthority(current, original.Context)) return false;
         return connections.TryGet(current.SessionId, current.Sender.ParticipantId, out var sender) &&
                sender?.ConnectionId == original.SenderConnection.ConnectionId &&
                connections.TryGet(current.SessionId, current.Recipient.ParticipantId, out var recipient) &&
@@ -288,19 +307,29 @@ public sealed class SessionSignalingRelay(
     private NegotiationState BeginOffer(SignalingParticipantContext context, Guid negotiationId)
     {
         RefreshNegotiations();
+        EnsureContextCurrent(context);
         lock (_gate)
         {
-            if (context.Status != SessionStatus.Connecting)
+            var initialNegotiation = context.Status == SessionStatus.Connecting && context.TransportStatus == SessionTransportStatus.Negotiating;
+            var replacementNegotiation = context.Status == SessionStatus.Connected &&
+                context.TransportStatus == SessionTransportStatus.Negotiating &&
+                context.AuthorizedNegotiationInitiator == ParticipantRole.Creator &&
+                context.NegotiationDeadline is { } replacementDeadline && replacementDeadline > timeProvider.GetUtcNow();
+            if (!initialNegotiation && !replacementNegotiation)
                 throw SignalFailure(SignalingErrorCodes.InvalidState);
             if (_negotiations.TryGetValue(context.SessionId, out var existing))
             {
-                if (existing.NegotiationId == negotiationId) throw SignalFailure(SignalingErrorCodes.DuplicateOffer);
+                if (existing.NegotiationId == negotiationId && existing.NegotiationEpoch == context.NegotiationEpoch)
+                    throw SignalFailure(SignalingErrorCodes.DuplicateOffer);
                 throw SignalFailure(SignalingErrorCodes.NegotiationConflict);
             }
             if (_negotiations.Count >= _maximumSessions) throw SignalFailure(SignalingErrorCodes.CapacityReached);
-            if (context.ConnectionDeadline is not { } deadline || deadline <= timeProvider.GetUtcNow())
+            var deadline = initialNegotiation ? context.ConnectionDeadline : context.NegotiationDeadline;
+            if (deadline is not { } currentDeadline || currentDeadline <= timeProvider.GetUtcNow())
                 throw SignalFailure(SignalingErrorCodes.InvalidState);
-            var state = new NegotiationState(negotiationId, context.Sender.ParticipantId, context.Recipient.ParticipantId, deadline)
+            if (!TryRememberNegotiationId(context.SessionId, negotiationId))
+                throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
+            var state = new NegotiationState(negotiationId, context.NegotiationEpoch, context.Sender.ParticipantId, context.Recipient.ParticipantId, currentDeadline)
             {
                 OfferInFlight = true
             };
@@ -311,11 +340,18 @@ public sealed class SessionSignalingRelay(
 
     private NegotiationState BeginAnswer(SignalingParticipantContext context, Guid negotiationId)
     {
+        EnsureContextCurrent(context);
         lock (_gate)
         {
-            if (context.Status != SessionStatus.Connecting)
+            var initialNegotiation = context.Status == SessionStatus.Connecting && context.TransportStatus == SessionTransportStatus.Negotiating;
+            var replacementNegotiation = context.Status == SessionStatus.Connected &&
+                context.TransportStatus == SessionTransportStatus.Negotiating &&
+                context.AuthorizedNegotiationInitiator == ParticipantRole.Creator &&
+                context.NegotiationDeadline is { } replacementDeadline && replacementDeadline > timeProvider.GetUtcNow();
+            if (!initialNegotiation && !replacementNegotiation)
                 throw SignalFailure(SignalingErrorCodes.InvalidState);
-            if (!_negotiations.TryGetValue(context.SessionId, out var state) || state.NegotiationId != negotiationId)
+            if (!_negotiations.TryGetValue(context.SessionId, out var state) || state.NegotiationId != negotiationId ||
+                state.NegotiationEpoch != context.NegotiationEpoch)
                 throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
             if (state.CreatorParticipantId != context.Recipient.ParticipantId ||
                 state.JoinerParticipantId != context.Sender.ParticipantId)
@@ -331,15 +367,22 @@ public sealed class SessionSignalingRelay(
 
     private void EnsureNegotiationActive(SignalingParticipantContext context, Guid negotiationId)
     {
+        EnsureContextCurrent(context);
         lock (_gate)
         {
-            if (!_negotiations.TryGetValue(context.SessionId, out var state) || state.NegotiationId != negotiationId)
+            if (!_negotiations.TryGetValue(context.SessionId, out var state) || state.NegotiationId != negotiationId ||
+                state.NegotiationEpoch != context.NegotiationEpoch)
                 throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
             if (!((state.CreatorParticipantId == context.Sender.ParticipantId && state.JoinerParticipantId == context.Recipient.ParticipantId) ||
                   (state.CreatorParticipantId == context.Recipient.ParticipantId && state.JoinerParticipantId == context.Sender.ParticipantId)))
                 throw SignalFailure(SignalingErrorCodes.Unauthorized);
+            var replacementCreatorMaySendBeforeAnswer = context.Status == SessionStatus.Connected && !state.AnswerAccepted &&
+                state.CreatorParticipantId == context.Sender.ParticipantId && context.Sender.Role == ParticipantRole.Creator &&
+                context.TransportStatus == SessionTransportStatus.Negotiating &&
+                context.AuthorizedNegotiationInitiator == ParticipantRole.Creator &&
+                context.NegotiationDeadline is { } replacementDeadline && replacementDeadline > timeProvider.GetUtcNow();
             if (!state.OfferAccepted ||
-                (context.Status == SessionStatus.Connected && !state.AnswerAccepted) ||
+                (context.Status == SessionStatus.Connected && !state.AnswerAccepted && !replacementCreatorMaySendBeforeAnswer) ||
                 context.SignalingDeadline <= timeProvider.GetUtcNow())
                 throw SignalFailure(SignalingErrorCodes.InvalidState);
             if (context.Status == SessionStatus.Connected)
@@ -362,7 +405,9 @@ public sealed class SessionSignalingRelay(
             lock (_gate)
             {
                 if (!_negotiations.TryGetValue(entry.SessionId, out var current) || !ReferenceEquals(current, entry.State)) continue;
-                if (context is null || (context.Status == SessionStatus.Connected && !current.AnswerAccepted))
+                if (context is null || context.NegotiationEpoch != current.NegotiationEpoch ||
+                    (context.Status == SessionStatus.Connected &&
+                     (!current.AnswerAccepted || context.TransportStatus == SessionTransportStatus.Unavailable)))
                 {
                     _negotiations.Remove(entry.SessionId);
                     continue;
@@ -380,11 +425,45 @@ public sealed class SessionSignalingRelay(
                 _negotiations.Remove(sessionId);
     }
 
-    private void ReleaseOffer(Guid sessionId, NegotiationState state)
+    private void ReleaseOffer(Guid sessionId, NegotiationState state, bool releaseNegotiationId)
     {
         lock (_gate)
+        {
             if (_negotiations.TryGetValue(sessionId, out var current) && ReferenceEquals(current, state) && current.OfferInFlight)
                 _negotiations.Remove(sessionId);
+            if (releaseNegotiationId) ForgetNegotiationId(sessionId, state.NegotiationId);
+        }
+    }
+
+    private bool TryRememberNegotiationId(Guid sessionId, Guid negotiationId)
+    {
+        if (!_recentNegotiationIds.TryGetValue(sessionId, out var ids))
+        {
+            if (_recentNegotiationIds.Count >= _maximumSessions) return false;
+            ids = new Queue<Guid>();
+            _recentNegotiationIds.Add(sessionId, ids);
+            _recentNegotiationIdSets.Add(sessionId, []);
+        }
+        var used = _recentNegotiationIdSets[sessionId];
+        if (!used.Add(negotiationId)) return false;
+        if (ids.Count >= MaximumRecentNegotiationIdsPerSession)
+            used.Remove(ids.Dequeue());
+        ids.Enqueue(negotiationId);
+        return true;
+    }
+
+    private void ForgetNegotiationId(Guid sessionId, Guid negotiationId)
+    {
+        if (!_recentNegotiationIds.TryGetValue(sessionId, out var ids) || !_recentNegotiationIdSets.TryGetValue(sessionId, out var used) ||
+            !used.Remove(negotiationId)) return;
+        var retained = ids.Where(id => id != negotiationId).ToArray();
+        ids.Clear();
+        foreach (var id in retained) ids.Enqueue(id);
+        if (ids.Count == 0)
+        {
+            _recentNegotiationIds.Remove(sessionId);
+            _recentNegotiationIdSets.Remove(sessionId);
+        }
     }
 
     private static void ValidateSessionAndNegotiation(SignalingParticipantIdentity identity, Guid? sessionId, Guid? negotiationId)
@@ -393,6 +472,31 @@ public sealed class SessionSignalingRelay(
         if (sessionId != identity.SessionId) throw SignalFailure(SignalingErrorCodes.Unauthorized);
         if (negotiationId is null || negotiationId == Guid.Empty) throw SignalFailure(SignalingErrorCodes.InvalidPayload);
     }
+
+    private static void ValidateNegotiationEpoch(string? value, SignalingParticipantContext context)
+    {
+        if (value is null || !long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var epoch) ||
+            epoch is <= 0 or > 9_007_199_254_740_991 ||
+            !string.Equals(epoch.ToString(CultureInfo.InvariantCulture), value, StringComparison.Ordinal))
+            throw SignalFailure(SignalingErrorCodes.InvalidPayload);
+        if (epoch != context.NegotiationEpoch)
+            throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
+    }
+
+    private void EnsureContextCurrent(SignalingParticipantContext context)
+    {
+        if (!SameSignalingAuthority(sessions.ResolveSignalingContext(context.SessionId, context.Sender.ParticipantId), context))
+            throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
+    }
+
+    private static bool SameSignalingAuthority(SignalingParticipantContext? current, SignalingParticipantContext expected) =>
+        current is not null && current.SessionId == expected.SessionId && current.Status == expected.Status &&
+        current.ConnectionDeadline == expected.ConnectionDeadline && current.SignalingDeadline == expected.SignalingDeadline &&
+        current.Sender == expected.Sender && current.Recipient == expected.Recipient &&
+        current.NegotiationEpoch == expected.NegotiationEpoch && current.ReadinessGeneration == expected.ReadinessGeneration &&
+        current.TransportStatus == expected.TransportStatus &&
+        current.AuthorizedNegotiationInitiator == expected.AuthorizedNegotiationInitiator &&
+        current.NegotiationDeadline == expected.NegotiationDeadline;
 
     private static string ValidateSdp(string? sdp)
     {
@@ -474,9 +578,10 @@ public sealed class SessionSignalingRelay(
 
     private sealed record NegotiationEntry(Guid SessionId, NegotiationState State);
 
-    private sealed class NegotiationState(Guid negotiationId, Guid creatorParticipantId, Guid joinerParticipantId, DateTimeOffset expiresAt)
+    private sealed class NegotiationState(Guid negotiationId, long negotiationEpoch, Guid creatorParticipantId, Guid joinerParticipantId, DateTimeOffset expiresAt)
     {
         public Guid NegotiationId { get; } = negotiationId;
+        public long NegotiationEpoch { get; } = negotiationEpoch;
         public Guid CreatorParticipantId { get; } = creatorParticipantId;
         public Guid JoinerParticipantId { get; } = joinerParticipantId;
         public DateTimeOffset ExpiresAt { get; set; } = expiresAt;

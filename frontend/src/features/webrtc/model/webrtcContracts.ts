@@ -18,7 +18,14 @@ export interface WebRtcSessionIdentity {
   sessionId: string;
   participantId: string;
   role: "Creator" | "Joiner";
+  /** Logical session lifetime; independent from peerGeneration. */
   generation: number;
+  /** Monotonic native peer lifetime within the logical session. */
+  peerGeneration: number;
+  /** Backend-authoritative epoch captured for this negotiation. */
+  negotiationEpoch: string;
+  /** Backend-authoritative readiness generation captured for this peer. */
+  readinessGeneration: string;
   /** Provider-owned token scoped to this exact session generation. */
   ownershipScope: object;
 }
@@ -29,12 +36,25 @@ export interface WebRtcSessionAuthorization {
   status: string;
   permission: string;
   signalRReady: boolean;
+  /** Present only after the recovery coordinator validates replacement authorization. */
+  replacement?: {
+    cycleId: string;
+    revision: number;
+    epoch: string;
+    readinessGeneration: string;
+    replacementDeadlineAt: string;
+    overallDeadlineAt: string;
+  };
 }
 
 export interface WebRtcControllerCallbacks {
   onStatus(status: WebRtcLocalStatus): void;
+  /** Announces the single controller-owned SDP identity before its corresponding signaling is sent or applied. */
+  onNegotiationStarted?(negotiationId: string, epoch: string): void;
   onDataChannelStatus?(status: WebRtcDataChannelStatus): void;
   onReadiness?(ready: boolean): void;
+  /** Established transport loss only; consumers must reconcile backend readiness separately. */
+  onEstablishedInterruption?(reason: "connection_failed" | "ice_failed" | "data_channel_failed" | "grace_expired"): void;
 }
 
 export interface WebRtcMonotonicClock {
@@ -52,7 +72,7 @@ export interface CreateWebRtcSessionControllerOptions {
   identity: WebRtcSessionIdentity;
   authorization: WebRtcSessionAuthorization;
   /** First monotonic observation of authoritative Connecting for this generation. */
-  connectingObservedAt: number;
+  connectingObservedAt?: number;
   callbacks: WebRtcControllerCallbacks;
   clock?: WebRtcMonotonicClock;
   signal?: AbortSignal;
@@ -62,6 +82,7 @@ export interface CreateWebRtcSessionControllerOptions {
 
 export type WebRtcNegotiationFailure =
   | "already_started"
+  | "not_authorized"
   | "signaling_unavailable"
   | "secure_random_unavailable"
   | "invalid_negotiation_id"

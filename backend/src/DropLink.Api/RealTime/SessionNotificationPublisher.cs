@@ -32,6 +32,7 @@ public sealed class SessionNotificationPublisher(
         await NotifyActiveAsync(session, approvedParticipantId, nameof(ISessionHubClient.PairingApproved),
             new PairingApprovedNotification(session.SessionId, approvedParticipantId, session.Status.ToString(), session.Revision));
         await NotifyActiveAsync(session, approvedParticipantId, nameof(ISessionHubClient.SessionStateChanged), state);
+        await TransportStateChangedAsync(session);
     }
 
     public async Task PairingRejectedAsync(SessionSnapshot session, Guid rejectedParticipantId, string reason)
@@ -57,6 +58,27 @@ public sealed class SessionNotificationPublisher(
         var notification = StateNotification(session);
         foreach (var participantId in ParticipantIds(session))
             await NotifyActiveAsync(session, participantId, nameof(ISessionHubClient.SessionStateChanged), notification);
+        await TransportStateChangedAsync(session);
+    }
+
+    public async Task TransportStateChangedAsync(SessionSnapshot session)
+    {
+        if (session.Status is SessionStatus.Closed or SessionStatus.Expired or SessionStatus.Failed || session.Transport is not { } transport) return;
+        if (transport.Status == SessionTransportStatus.Ready)
+            signaling.MarkConnected(session.SessionId);
+        var now = _timeProvider.GetUtcNow();
+        var authorizedInitiator = session.Status == SessionStatus.Connecting && transport.Status == SessionTransportStatus.Negotiating
+            ? ParticipantRole.Creator.ToString()
+            : session.Recovery is
+            { Purpose: RecoveryPurpose.Transport, Status: RecoveryCycleStatus.Active, ReplacementUsed: true,
+              ReplacementDeadlineAt: { } replacementDeadline } && now < replacementDeadline &&
+            transport.Status == SessionTransportStatus.Negotiating
+                ? ParticipantRole.Creator.ToString()
+                : null;
+        var notification = new TransportStateChangedNotification(session.SessionId, session.Revision,
+            transport.NegotiationEpoch, transport.ReadinessGeneration, transport.Status.ToString(), authorizedInitiator);
+        foreach (var participantId in ParticipantIds(session))
+            await NotifyTransportActiveAsync(session, participantId, notification);
     }
 
     public async Task SessionTerminatedAsync(SessionSnapshot session)
@@ -81,7 +103,11 @@ public sealed class SessionNotificationPublisher(
         if (transition.Session.Status is SessionStatus.Closed or SessionStatus.Expired or SessionStatus.Failed)
             await SessionTerminatedAsync(transition.Session);
         else
+        {
             await NotifyActiveAsync(transition.Session, transition.Session.Creator.ParticipantId, nameof(ISessionHubClient.SessionStateChanged), StateNotification(transition.Session));
+            if (transition.Reason == "recovery_transport_deadline")
+                await TransportStateChangedAsync(transition.Session);
+        }
     }
 
     public async Task TransferRequestedAsync(TransferSnapshot transfer)
@@ -227,6 +253,28 @@ public sealed class SessionNotificationPublisher(
             return;
 
         await SendSafelyAsync(connection, eventName, payload);
+    }
+
+    private async Task NotifyTransportActiveAsync(SessionSnapshot snapshot, Guid participantId,
+        TransportStateChangedNotification notification)
+    {
+        var context = sessions.ResolveSignalingContext(snapshot.SessionId, participantId);
+        if (context is null || context.Sender.Permission != ParticipantPermission.Approved ||
+            context.Revision != notification.Revision || context.NegotiationEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture) != notification.NegotiationEpoch ||
+            context.ReadinessGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture) != notification.ReadinessGeneration ||
+            context.TransportStatus.ToString() != notification.State ||
+            (context.AuthorizedNegotiationInitiator?.ToString() != notification.AuthorizedNegotiationInitiator))
+            return;
+        if (!connections.TryGet(snapshot.SessionId, participantId, out var connection) || connection is null)
+            return;
+
+        // Recheck authority and the exact connection binding before network delivery. A newer
+        // transport revision supersedes this notification; clients can also reconcile via REST.
+        if (sessions.ResolveSignalingContext(snapshot.SessionId, participantId) != context ||
+            !connections.TryGet(snapshot.SessionId, participantId, out var currentConnection) ||
+            currentConnection?.ConnectionId != connection.ConnectionId)
+            return;
+        await SendSafelyAsync(connection, nameof(ISessionHubClient.TransportStateChanged), notification);
     }
 
     private async Task NotifyTransferParticipantAsync(TransferSnapshot transfer, Guid participantId,

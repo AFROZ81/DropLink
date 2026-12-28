@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionCredentialOwner } from "../../session/credentials/sessionCredentialOwner";
+import type { SessionStatusResponse } from "../../session/model/sessionContracts";
 import { parseSessionTransferNotification } from "../../session/realtime/sessionRealtimeContracts";
 import { TransferCoordinator, type TransferAuthorizationCapability } from "./transferCoordinator";
 import type { DataChannelTransportMessage } from "../transport/dataChannelTransport";
@@ -13,12 +14,12 @@ const transferId = "22222222-2222-4222-8222-222222222222";
 const participantId = "33333333-3333-4333-8333-333333333333";
 const otherId = "44444444-4444-4444-8444-444444444444";
 const status = { sessionId, participantId, role: "Creator" as const, permission: "Approved" as const, status: "Connected" as const,
-  createdAt: "2026-01-01T00:00:00Z", revision: 8, pendingParticipantId: null };
+  createdAt: "2026-01-01T00:00:00Z", revision: 8, pendingParticipantId: null, transport: { status: "Ready" as const, negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } };
 const snapshot = { sessionId, transferId, senderParticipantId: participantId, receiverParticipantId: otherId,
   metadata: { kind: 0, declaredBytes: 0, fileName: "empty.bin", mimeHint: null, utf16CodeUnits: null, utf8PayloadBytes: null }, status: "Requested",
   createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", consentDeadline: "2099-01-01T00:00:00Z", acceptedAt: null,
   verificationDeadline: null, acknowledgementDeadline: null, reconciliationDeadline: null, receivedBytes: 0, transferRevision: 1, sessionRevision: 9,
-  terminalReason: null, receiverReportedSuccess: false, senderReportedSuccess: false };
+  terminalReason: null, negotiationEpoch: 1, readinessGeneration: 1, receiverReportedSuccess: false, senderReportedSuccess: false };
 const reconciliation = (transfer: unknown = null) => ({ transfer, nextAdmissionSequence: 1, nextOperationSequence: 1, sessionRevision: 8 });
 const response = (value: unknown, statusCode = 200) => new Response(JSON.stringify(value), { status: statusCode, headers: { "Content-Type": "application/json" } });
 function retainSynthetic(owner: CompletedFileOwner, transferId: string, fileName: string) {
@@ -38,7 +39,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind();
     await vi.waitFor(() => expect(coordinator.getSnapshot().sessionRevision).toBe(8));
     const binding: FileQueueBinding = { sessionId, participantId, generation: 1 };
@@ -83,7 +84,7 @@ describe("TransferCoordinator", () => {
     };
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       onAuthorization: (value) => { capability = value; },
       getDataChannel: () => ({ limit: 16_440,
         subscribe: (listener) => { receiveMessage = listener; return () => { receiveMessage = null; }; },
@@ -135,7 +136,7 @@ describe("TransferCoordinator", () => {
     const sendControl = vi.fn(async () => ({ sent: true as const }));
     const sendFrame = vi.fn(async () => ({ sent: true as const }));
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     const result = await coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
@@ -162,7 +163,7 @@ describe("TransferCoordinator", () => {
       .mockResolvedValueOnce(response(reconciliation()));
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     const pending = coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
@@ -193,7 +194,7 @@ describe("TransferCoordinator", () => {
     const sendControl = vi.fn(async () => ({ sent: true as const }));
     const sendFrame = vi.fn(async () => ({ sent: true as const }));
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     const result = await coordinator.requestFileTransferWithIdentity(selected, { sessionId, participantId, generation: 1 });
@@ -225,7 +226,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: { ...status, participantId: participant, role }, localTransportReady: true }),
+      getSession: () => ({ generation: 1, session: { ...status, participantId: participant, role }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn() });
     coordinator.bind();
     await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
@@ -268,7 +269,7 @@ describe("TransferCoordinator", () => {
     const onAuthorization = vi.fn();
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(), onAuthorization });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(), onAuthorization });
     coordinator.bind();
     await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Accepted"));
     const capability = onAuthorization.mock.calls.at(-1)?.[0];
@@ -301,7 +302,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const sessionRevisionRead = vi.fn();
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: sessionRevisionRead });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: sessionRevisionRead });
     coordinator.bind(); await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(coordinator.getSnapshot().sessionRevision).toBe(8));
 
@@ -323,7 +324,7 @@ describe("TransferCoordinator", () => {
       .mockImplementation(unavailable);
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(coordinator.getSnapshot().sessionRevision).toBe(8));
     coordinator.onNotification(9, transferId, false);
@@ -344,7 +345,7 @@ describe("TransferCoordinator", () => {
       .mockResolvedValueOnce(response({ transfer: created, nextAdmissionSequence: 3, nextOperationSequence: 1, sessionRevision: 10, replayed: false }, 201));
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     coordinator.selectFile(new File([], "retry.bin"));
     expect(await coordinator.requestTransfer()).toBe(false);
@@ -364,7 +365,7 @@ describe("TransferCoordinator", () => {
       .mockResolvedValueOnce(response({ transfer: active, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9 }));
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     coordinator.selectFile(new File([], "busy.bin"));
     expect(await coordinator.requestTransfer()).toBe(false);
@@ -373,7 +374,7 @@ describe("TransferCoordinator", () => {
   });
 
   it("keeps admission to three required transfer REST calls without session-status feedback reads", async () => {
-    let binding: { generation: number; session: typeof status; localTransportReady: boolean } | null = { generation: 4, session: status, localTransportReady: false };
+    let binding: { generation: number; session: typeof status; peerGeneration: number | null; controlPlaneReady: boolean; localTransportReady: boolean } | null = { generation: 4, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: false };
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response(reconciliation())); vi.stubGlobal("fetch", fetchMock);
     const sessionRevisionRead = vi.fn();
@@ -383,7 +384,7 @@ describe("TransferCoordinator", () => {
     const file = new File([], "empty.bin", { type: "application/octet-stream" });
     coordinator.selectFile(file);
     expect(await coordinator.requestTransfer()).toBe(false);
-    binding = { ...binding, localTransportReady: true };
+    binding = { ...binding, peerGeneration: null, controlPlaneReady: true, localTransportReady: true };
     coordinator.bind(); await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     fetchMock.mockResolvedValueOnce(response({ transfer: snapshot, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201));
     expect(await coordinator.requestTransfer()).toBe(true);
@@ -402,7 +403,7 @@ describe("TransferCoordinator", () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response(reconciliation(incoming))); vi.stubGlobal("fetch", fetchMock);
     const onAuthorization = vi.fn();
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 1, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), onAuthorization, completedFiles: completed });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.transferId).toBe(transferId));
     expect(onAuthorization).toHaveBeenCalledOnce();
@@ -411,6 +412,8 @@ describe("TransferCoordinator", () => {
     expect(pendingCapability.allows("binary")).toBe(false);
     fetchMock.mockResolvedValueOnce(response({ transfer: { ...incoming, status: "Accepted", sessionRevision: 10 }, nextAdmissionSequence: 1, nextOperationSequence: 2, sessionRevision: 10, replayed: false }));
     expect(await coordinator.accept()).toBe(true);
+    const acceptedBody = JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)) as Record<string, unknown>;
+    expect(acceptedBody).toMatchObject({ decision: "Accept", expectedNegotiationEpoch: 1, expectedReadinessGeneration: 1 });
     expect(completed.getSnapshot().reservedCount).toBe(1);
     const capability = onAuthorization.mock.calls.at(-1)?.[0];
     expect(capability).toMatchObject({ transferId, participantId: otherId, role: "receiver" });
@@ -422,6 +425,134 @@ describe("TransferCoordinator", () => {
     expect(capability?.isValid()).toBe(false);
     expect(onAuthorization).toHaveBeenLastCalledWith(null);
     coordinator.dispose(); completed.dispose();
+  });
+
+  it("requires current authoritative Ready state and live control-plane readiness before outgoing admission", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response(reconciliation())); vi.stubGlobal("fetch", fetchMock);
+    let controlPlaneReady = false;
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: 9, controlPlaneReady, localTransportReady: true }), onSessionRevision: vi.fn() });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    coordinator.selectFile(new File([], "guarded.bin"));
+    expect(await coordinator.requestTransfer()).toBe(false);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+
+    controlPlaneReady = true;
+    const unavailable = { ...status, transport: { ...status.transport!, status: "Unavailable" as const, readinessGeneration: "2", participantReady: false } };
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: unavailable, peerGeneration: 9, controlPlaneReady, localTransportReady: true }), onSessionRevision: vi.fn() });
+    coordinator.bind();
+    expect(await coordinator.requestTransfer()).toBe(false);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    coordinator.dispose();
+  });
+
+  it("revokes old transfer authorization across interruption and does not resume an old transport binding", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const accepted = { ...snapshot, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z" };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation(accepted)))
+      .mockResolvedValueOnce(response(reconciliation(accepted)));
+    vi.stubGlobal("fetch", fetchMock);
+    let session = status;
+    const notifications: Array<TransferAuthorizationCapability | null> = [];
+    const sendControl = vi.fn(async () => ({ sent: true as const }));
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session, peerGeneration: 4, controlPlaneReady: true, localTransportReady: true }),
+      onSessionRevision: vi.fn(), onAuthorization: (value) => notifications.push(value),
+      getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame: async () => ({ sent: true as const }) }) });
+    coordinator.bind(); await vi.waitFor(() => expect(notifications.at(-1)?.isValid()).toBe(true));
+    const oldAuthorization = notifications.at(-1);
+    coordinator.interruptTransport();
+    expect(oldAuthorization?.isValid()).toBe(false);
+    expect(notifications.at(-1)).toBeNull();
+    expect(coordinator.getSnapshot().localTransportReady).toBe(false);
+
+    session = { ...status, revision: 9, transport: { status: "Ready", negotiationEpoch: "2", readinessGeneration: "2", participantReady: true } };
+    coordinator.bind(); await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Accepted");
+    expect(notifications.at(-1)).toBeNull();
+    expect(sendControl).not.toHaveBeenCalled();
+    coordinator.dispose();
+  });
+
+  it("continues an active DataChannel transfer through SignalR-only interruption while REST and Ready transport remain available", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const file = new File([new Uint8Array([7, 8, 9])], "signalr-only.bin", { type: "application/octet-stream" });
+    const requested = { ...snapshot, transferId: queuedTransferId,
+      metadata: { ...snapshot.metadata, declaredBytes: file.size, fileName: file.name, mimeHint: file.type }, sessionRevision: 9 };
+    type MutableTransfer = Omit<typeof requested, "acceptedAt" | "status"> & { acceptedAt: string | null; status: string };
+    let live: MutableTransfer | null = null;
+    let operationSequence = 1;
+    let controlPlaneReady = true;
+    const receiver = { current: null as ((message: DataChannelTransportMessage) => void) | null };
+    let coordinator: TransferCoordinator | null = null;
+    const frames: Uint8Array[] = [];
+    const controls: TransferControlMessage[] = [];
+    let statusReads = 0;
+    let readsAtSignalRLoss = 0;
+    let releaseFrame!: () => void;
+    const frameGate = new Promise<void>((resolve) => { releaseFrame = resolve; });
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") {
+        statusReads += 1;
+        return response({ transfer: live, nextAdmissionSequence: live ? 2 : 1,
+          nextOperationSequence: operationSequence, sessionRevision: live?.sessionRevision ?? 8 });
+      }
+      if (path.endsWith("/transfers")) {
+        live = requested;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: 9, replayed: false }, 201);
+      }
+      if (path.endsWith("/start")) {
+        live = { ...live!, status: "Transferring", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 3, sessionRevision: 11 };
+        operationSequence += 1;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: 11, replayed: false });
+      }
+      throw new Error(`unexpected endpoint: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: 4, controlPlaneReady, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (listener) => { receiver.current = listener; return () => { receiver.current = null; }; },
+        sendControl: async (message) => {
+          controls.push(message);
+          return { sent: true };
+        },
+        sendFrame: async (frame) => {
+          frames.push(frame.payload);
+          if (frames.length === 1) {
+            controlPlaneReady = false;
+            readsAtSignalRLoss = statusReads;
+            coordinator?.bind();
+            await frameGate;
+          }
+          return { sent: true };
+        } }) });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator!.getSnapshot().admissionSequence).toBe(1));
+    const admitted = await coordinator.requestFileTransferWithIdentity(file, { sessionId, participantId, generation: 1 });
+    expect(admitted).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    live = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(controls.some((message) => message.type === "start")).toBe(true));
+    receiver.current?.({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } });
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    expect(controlPlaneReady).toBe(false);
+    expect(status.transport).toMatchObject({ status: "Ready", negotiationEpoch: "1", readinessGeneration: "1" });
+    releaseFrame();
+    await vi.waitFor(() => expect(controls.some((message) => message.type === "end")).toBe(true));
+    await vi.waitFor(() => expect(statusReads).toBeGreaterThan(readsAtSignalRLoss));
+    expect(coordinator.getSnapshot().snapshot).toMatchObject({ status: "Transferring", receivedBytes: 0,
+      negotiationEpoch: "1", readinessGeneration: "1" });
+    expect(frames.flatMap((frame) => [...frame])).toEqual([7, 8, 9]);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/start"))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") === "GET").length).toBeGreaterThan(1);
+    coordinator.dispose();
   });
 
   it.each([
@@ -440,7 +571,7 @@ describe("TransferCoordinator", () => {
     const capabilityRef: { current: TransferAuthorizationCapability | null } = { current: null };
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 7, session: { ...status, participantId: participant, role }, localTransportReady: true }),
+      getSession: () => ({ generation: 7, session: { ...status, participantId: participant, role }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), onAuthorization: (value) => { capabilityRef.current = value; }, getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined,
         sendControl, sendFrame: async () => ({ sent: true as const }) }) });
     coordinator.bind();
@@ -473,7 +604,7 @@ describe("TransferCoordinator", () => {
     const sendControl = vi.fn(() => blockedControl);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame: async () => ({ sent: true as const }) }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
     expect(await coordinator.cancel()).toBe(true);
@@ -493,7 +624,7 @@ describe("TransferCoordinator", () => {
     const receiverRef: { current: ((message: DataChannelTransportMessage) => void) | null } = { current: null };
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 5, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 5, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { receiverRef.current = listener; return () => { receiverRef.current = null; }; },
         sendControl: async () => ({ sent: true as const }), sendFrame: async () => ({ sent: true as const }) }) });
     coordinator.bind();
@@ -515,7 +646,7 @@ describe("TransferCoordinator", () => {
 
   it("settles pending cancellation safely when its session generation is replaced", async () => {
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
-    let binding: { generation: number; session: typeof status; localTransportReady: boolean } = { generation: 1, session: status, localTransportReady: true };
+    let binding: { generation: number; session: typeof status; peerGeneration: number | null; controlPlaneReady: boolean; localTransportReady: boolean } = { generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true };
     let rejectRead!: (error: Error) => void;
     const pendingRead = new Promise<Response>((_resolve, reject) => { rejectRead = reject; });
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
@@ -536,7 +667,7 @@ describe("TransferCoordinator", () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
     const replacementSessionId = "55555555-5555-4555-8555-555555555555";
-    binding = { generation: 2, session: { ...status, sessionId: replacementSessionId }, localTransportReady: true };
+    binding = { generation: 2, session: { ...status, sessionId: replacementSessionId }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true };
     coordinator.bind();
     await expect(cancellation).resolves.toBe(false);
     expect(coordinator.getSnapshot().sessionId).toBe(replacementSessionId);
@@ -578,7 +709,7 @@ describe("TransferCoordinator", () => {
     const sendFrame = vi.fn(async () => ({ sent: true as const }));
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 3, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 3, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl, sendFrame }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     coordinator.selectFile(new File([new Uint8Array([1])], "one.bin"));
@@ -610,7 +741,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const issued: TransferAuthorizationCapability[] = [];
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(), onAuthorization: (value) => { if (value) issued.push(value); } });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(), onAuthorization: (value) => { if (value) issued.push(value); } });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Accepted"));
     expect(issued.at(-1)?.allows("control:start")).toBe(false);
     await coordinator.reconcileCurrent(); expect(coordinator.getSnapshot().snapshot?.status).toBe("Transferring");
@@ -650,7 +781,7 @@ describe("TransferCoordinator", () => {
       throw new Error("unexpected endpoint");
     }); vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinatorRef.current = coordinator; coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 3, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 3, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed, getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { current = listener; return () => { current = null; }; },
         sendControl: async (message) => { sentControls.push(message); return { sent: true }; }, sendFrame: async () => ({ sent: true }) }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested")); expect(await coordinator.accept()).toBe(true);
@@ -722,7 +853,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440,
         subscribe: (next) => { listener.current = next; return () => { if (listener.current === next) listener.current = null; }; },
         sendControl: async (message) => { sentControls.push(message); return { sent: true }; },
@@ -799,7 +930,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440,
         subscribe: (next) => { listener.current = next; return () => { if (listener.current === next) listener.current = null; }; },
         sendControl: async (message) => { sentControls.push(message); return { sent: true }; },
@@ -846,6 +977,92 @@ describe("TransferCoordinator", () => {
     coordinator.dispose();
   });
 
+  it("reconciles bounded bilateral verification after interruption using the original transfer binding", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const requested = { ...snapshot, transferId: queuedTransferId, metadata: { ...snapshot.metadata, declaredBytes: 0, fileName: "empty.bin" }, sessionRevision: 9 };
+    type MutableTransfer = Omit<typeof requested, "acceptedAt" | "status" | "reconciliationDeadline"> &
+      { acceptedAt: string | null; status: string; reconciliationDeadline: string | null };
+    let live: MutableTransfer | null = null;
+    let operationSequence = 1;
+    let session: SessionStatusResponse = status;
+    let localTransportReady = true;
+    const receiver = { current: null as ((message: DataChannelTransportMessage) => void) | null };
+    let rejectOutcomeResponse!: (error: Error) => void;
+    let outcomeObservedResolve!: () => void;
+    const outcomeObserved = new Promise<void>((resolve) => { outcomeObservedResolve = resolve; });
+    let statusReads = 0;
+    const outcomeBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") {
+        statusReads += 1;
+        return response({ transfer: live, nextAdmissionSequence: live ? 2 : 1,
+          nextOperationSequence: operationSequence, sessionRevision: live?.sessionRevision ?? 8 });
+      }
+      if (path.endsWith("/transfers")) {
+        live = requested;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: 9, replayed: false }, 201);
+      }
+      if (path.endsWith("/start")) {
+        live = { ...live!, status: "Transferring", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 3, sessionRevision: 11 };
+        operationSequence += 1;
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operationSequence, sessionRevision: live.sessionRevision, replayed: false });
+      }
+      if (path.endsWith("/outcome")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        outcomeBodies.push(body);
+        expect(body).toMatchObject({ outcome: "Succeeded", acknowledgementConfirmed: true,
+          expectedNegotiationEpoch: 1, expectedReadinessGeneration: 1 });
+        if (!live?.receiverReportedSuccess) throw new Error("backend must already have the other participant's success report");
+        live = { ...live, status: "Completed", senderReportedSuccess: true, transferRevision: live.transferRevision + 1,
+          sessionRevision: live.sessionRevision + 1 };
+        operationSequence += 1;
+        outcomeObservedResolve();
+        return new Promise<Response>((_resolve, reject) => { rejectOutcomeResponse = reject; });
+      }
+      throw new Error(`unexpected endpoint: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session, peerGeneration: 7, controlPlaneReady: true, localTransportReady }), onSessionRevision: vi.fn(),
+      getDataChannel: () => ({ limit: 16_440,
+        subscribe: (listener) => { receiver.current = listener; return () => { receiver.current = null; }; },
+        sendControl: async () => ({ sent: true }), sendFrame: async () => ({ sent: true }) }) });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    const admitted = await coordinator.requestFileTransferWithIdentity(new File([], "empty.bin"), { sessionId, participantId, generation: 1 });
+    expect(admitted).toMatchObject({ kind: "admitted", transferId: queuedTransferId });
+    live = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2, sessionRevision: 10 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Transferring"));
+    expect(receiver.current).not.toBeNull();
+
+    live = { ...live!, status: "Verifying", receiverReportedSuccess: true, receivedBytes: 0, transferRevision: 4,
+      reconciliationDeadline: "2099-01-01T00:00:00Z", sessionRevision: 12 };
+    await coordinator.reconcileCurrent();
+    expect(coordinator.getSnapshot().snapshot).toMatchObject({ status: "Verifying", receiverReportedSuccess: true, senderReportedSuccess: false,
+      negotiationEpoch: "1", readinessGeneration: "1" });
+    receiver.current?.({ kind: "control", message: { v: 1, type: "completion-ack", sessionId, transferId: queuedTransferId, chunkCount: 0, totalBytes: 0 } });
+    await outcomeObserved;
+    expect(coordinator.getSnapshot().snapshot?.status).toBe("Verifying");
+    const readsBeforeInterruption = statusReads;
+
+    coordinator.interruptTransport();
+    localTransportReady = false;
+    session = { ...status, revision: 13, transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false } };
+    coordinator.bind();
+    rejectOutcomeResponse(new TypeError("simulated lost response after backend commit"));
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed"));
+
+    expect(coordinator.getSnapshot().snapshot).toMatchObject({ status: "Completed", receiverReportedSuccess: true, senderReportedSuccess: true,
+      negotiationEpoch: "1", readinessGeneration: "1" });
+    expect(outcomeBodies).toHaveLength(1);
+    expect(statusReads).toBe(readsBeforeInterruption + 1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/outcome"))).toHaveLength(1);
+    coordinator.dispose();
+  });
+
   it("prevents late messages from affecting terminal or replacement transfers", async () => {
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
     const oldTransferId = "55555555-5555-4555-8555-555555555555";
@@ -862,7 +1079,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({
       useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440,
         subscribe: (next) => { const index = listenerIndex++; listeners[index] = next; return () => undefined; },
         sendControl: async () => ({ sent: true }), sendFrame: async () => ({ sent: true }) }),
@@ -915,7 +1132,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const sent: TransferControlMessage[] = [];
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 17, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 17, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed, getDataChannel: () => ({ limit: 16_440,
         subscribe: (listener) => { receiver.current = listener; return () => { receiver.current = null; }; },
         sendControl: async (message) => { sent.push(message); return { sent: true }; }, sendFrame: async () => ({ sent: true }) }) });
@@ -964,7 +1181,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const sent: TransferControlMessage[] = [];
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 17, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 17, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed, getDataChannel: () => ({ limit: 16_440,
         subscribe: (listener) => { receiver.current = listener; return () => { receiver.current = null; }; },
         sendControl: async (message) => { sent.push(message); return message.type === "completion-ack"
@@ -1037,7 +1254,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 112, session: { ...status, participantId: receiverId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 112, session: { ...status, participantId: receiverId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed,
       getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { receive = listener; return () => { receive = null; }; },
         sendControl: async () => ({ sent: true }), sendFrame: async () => ({ sent: true }) }) });
@@ -1102,7 +1319,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 113, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 113, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed,
       getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { receive = listener; return () => { receive = null; }; }, sendControl: async () => ({ sent: true }), sendFrame: async () => ({ sent: true }) }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
@@ -1153,7 +1370,7 @@ describe("TransferCoordinator", () => {
       return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: operation, sessionRevision: live.sessionRevision, replayed: false });
     });
     vi.stubGlobal("fetch", fetchMock);
-    const sessionBinding = () => ({ generation: 114, session: { ...status, participantId: otherId, role: "Joiner" as const }, localTransportReady: true });
+    const sessionBinding = () => ({ generation: 114, session: { ...status, participantId: otherId, role: "Joiner" as const }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true });
     const port = { limit: 16_440, subscribe: (listener: (message: DataChannelTransportMessage) => void) => { subscribers.add(listener); return () => subscribers.delete(listener); },
       sendControl: async () => ({ sent: true as const }), sendFrame: async () => ({ sent: true as const }) };
     const makeCoordinator = () => {
@@ -1213,7 +1430,7 @@ describe("TransferCoordinator", () => {
     const reversedCompleted = new CompletedFileOwner();
     const reversed = new TransferCoordinator();
     reversed.setOptions({ useCredential: (s, p, cb) => creatorOwner.use(s, p, cb),
-      getSession: () => ({ generation: 114, session: { ...status, participantId, role: "Creator" }, localTransportReady: true }),
+      getSession: () => ({ generation: 114, session: { ...status, participantId, role: "Creator" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: reversedCompleted, getDataChannel: () => port });
     reversed.bind(); await vi.waitFor(() => expect(reversed.getSnapshot().snapshot?.transferId).toBe(reversedTransferId));
     deliver(JSON.stringify({ v: 1, type: "start", sessionId, transferId: reversedTransferId, kind: "file", expectedBytes: 10, chunkPayloadSize: 1 }));
@@ -1241,7 +1458,7 @@ describe("TransferCoordinator", () => {
     const sent: TransferControlMessage[] = [];
     const coordinator = new TransferCoordinator(); coordinator.setOptions({
       useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 7, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 7, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(),
       completedFiles: completed,
       getDataChannel: () => ({ limit: 16_440,
@@ -1289,7 +1506,7 @@ describe("TransferCoordinator", () => {
     };
     let receiveMessage: ((message: DataChannelTransportMessage) => void) | null = null;
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => credentialOwner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       onAuthorization: (value) => { capability = value; }, getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { receiveMessage = listener; return () => { receiveMessage = null; }; },
         sendControl: async (message) => { controls.push(message.type); const permitted = capability?.allows(allowedControl(message)) ?? false;
           if (permitted && message.type === "start") setTimeout(() => receiveMessage?.({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId } }), 0);
@@ -1341,7 +1558,7 @@ describe("TransferCoordinator", () => {
     const file = new File([new Uint8Array([7])], "one.bin");
     const read = vi.spyOn(file, "slice");
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: (listener) => { receiver.receive = listener; return () => { receiver.receive = null; }; },
         sendControl, sendFrame: async () => ({ sent: true }) }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
@@ -1370,7 +1587,7 @@ describe("TransferCoordinator", () => {
     const incoming = { ...snapshot, senderParticipantId: participantId, receiverParticipantId: otherId };
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response(reconciliation(incoming))); vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 1, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
     expect(await coordinator.accept()).toBe(false); expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -1388,7 +1605,7 @@ describe("TransferCoordinator", () => {
       return Promise.resolve(response({ code: "temporarily_unavailable" }, 503));
     }); vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 55, session: { ...status, participantId: otherId, role: "Joiner" }, localTransportReady: true }),
+      getSession: () => ({ generation: 55, session: { ...status, participantId: otherId, role: "Joiner" }, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }),
       onSessionRevision: vi.fn(), completedFiles: completed });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Requested"));
     const firstAttempt = coordinator.accept();
@@ -1411,7 +1628,7 @@ describe("TransferCoordinator", () => {
       : Promise.resolve(response(reconciliation())));
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     coordinator.selectFile(new File([], "empty.bin"));
     const first = coordinator.requestTransfer();
@@ -1434,7 +1651,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => credentials.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     expect(coordinator.selectText("Text", text)).toBe(true);
     expect(coordinator.getSnapshot().selectedText).not.toHaveProperty("value");
@@ -1443,6 +1660,37 @@ describe("TransferCoordinator", () => {
     expect(requestBody).toMatchObject({ kind: "Text", declaredBytes: byteCount, utf16CodeUnits: text.length, utf8PayloadBytes: byteCount });
     expect(JSON.stringify(requestBody)).not.toContain(text);
     expect(coordinator.getSnapshot().selectedText).toEqual({ kind: "Text", utf16CodeUnits: text.length, utf8PayloadBytes: byteCount });
+    coordinator.dispose();
+  });
+
+  it("retains interrupted text as a draft without replay and requires a new explicit request", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    const textTransferId = "66666666-6666-4666-8666-666666666666";
+    const nextTransferId = "77777777-7777-4777-8777-777777777777";
+    const textMetadata = { kind: 1, declaredBytes: 5, fileName: null, mimeHint: null, utf16CodeUnits: 5, utf8PayloadBytes: 5 };
+    const requested = { ...snapshot, transferId: textTransferId, metadata: textMetadata, status: "Requested", sessionRevision: 9 };
+    const interrupted = { ...requested, status: "Failed", terminalReason: "transport_interrupted", transferRevision: 2, sessionRevision: 10 };
+    const nextRequest = { ...requested, transferId: nextTransferId, sessionRevision: 11 };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(reconciliation()))
+      .mockResolvedValueOnce(response({ transfer: requested, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201))
+      .mockResolvedValueOnce(response({ transfer: interrupted, nextAdmissionSequence: 2, nextOperationSequence: 2, sessionRevision: 10 }))
+      .mockResolvedValueOnce(response({ transfer: nextRequest, nextAdmissionSequence: 3, nextOperationSequence: 1, sessionRevision: 11, replayed: false }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: 1, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
+    coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
+    expect(coordinator.selectText("Text", "draft")).toBe(true);
+    expect(await coordinator.requestTransfer()).toBe(true);
+    await coordinator.reconcileCurrent();
+    expect(coordinator.getSnapshot()).toMatchObject({ snapshot: { status: "Failed", terminalReason: "transport_interrupted" },
+      selectedText: { kind: "Text", utf16CodeUnits: 5, utf8PayloadBytes: 5 } });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+    expect(await coordinator.requestTransfer()).toBe(true);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
+    expect(coordinator.getSnapshot().snapshot?.transferId).toBe(nextTransferId);
     coordinator.dispose();
   });
 
@@ -1462,7 +1710,7 @@ describe("TransferCoordinator", () => {
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => credentials.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn(),
+      getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(),
       getDataChannel: () => ({ limit: 16_440, subscribe: () => () => undefined, sendControl: async () => ({ sent: true as const }), sendFrame: async () => ({ sent: true as const }) }) });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     coordinator.selectText("Text", text);
@@ -1480,7 +1728,7 @@ describe("TransferCoordinator", () => {
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
     const pending: { resolve?: (response: Response) => void } = {};
     const fetchMock = vi.fn<typeof fetch>(() => new Promise((resolve) => { pending.resolve = resolve; })); vi.stubGlobal("fetch", fetchMock);
-    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb), getSession: () => ({ generation: 1, session: status, localTransportReady: true }), onSessionRevision: vi.fn() });
+    const coordinator = new TransferCoordinator(); coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb), getSession: () => ({ generation: 1, session: status, peerGeneration: null, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
     coordinator.bind(); coordinator.reset();
     pending.resolve?.(response(reconciliation()));
     await Promise.resolve();

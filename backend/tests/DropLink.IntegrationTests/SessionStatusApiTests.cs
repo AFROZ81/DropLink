@@ -81,7 +81,7 @@ public sealed class SessionStatusApiTests
     }
 
     [Fact]
-    public void Controller_generated_authentication_failure_sets_bearer_challenge()
+    public async Task Controller_generated_authentication_failure_sets_bearer_challenge()
     {
         var manager = new InMemorySessionManager(SessionOptions.Default, new TestClock(), new Codes(), new CryptographicCredentialService());
         var controller = new SessionsController(manager, new InMemoryConnectionTicketStore(2000, new TestClock(), manager))
@@ -89,7 +89,8 @@ public sealed class SessionStatusApiTests
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
         };
 
-        var result = Assert.IsType<ObjectResult>(controller.GetStatus(Guid.NewGuid()).Result);
+        var action = await controller.GetStatus(Guid.NewGuid());
+        var result = Assert.IsType<ObjectResult>(action.Result);
         Assert.Equal(StatusCodes.Status401Unauthorized, result.StatusCode);
         Assert.Equal("Bearer", controller.Response.Headers.WWWAuthenticate.ToString());
         var problem = Assert.IsType<ProblemDetails>(result.Value);

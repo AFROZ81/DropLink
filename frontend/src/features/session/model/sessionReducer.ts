@@ -1,6 +1,6 @@
 import type { CreateSessionResponse, JoinSessionResponse, SessionStatusResponse } from "./sessionContracts";
 import type { SessionApiErrorKind } from "../api/sessionApiErrors";
-import { createInitialSessionState, isTerminalStatus, sameAuthoritativeSnapshot, type PendingOperation, type SessionOperation, type SessionOutcome, type SessionRealtimeFailure, type SessionRealtimeStatus, type SessionState, type SessionWebRtcStatus } from "./sessionState";
+import { createInitialSessionState, isTerminalStatus, sameAuthoritativeSnapshot, type PendingOperation, type SessionOperation, type SessionOutcome, type SessionRealtimeFailure, type SessionRealtimeRecoveryResult, type SessionRealtimeStatus, type SessionState, type SessionWebRtcStatus } from "./sessionState";
 
 export type SessionAction =
   | { type: "operationStarted"; generation: number; operation: PendingOperation }
@@ -12,7 +12,7 @@ export type SessionAction =
   | { type: "authorizationLost"; generation: number; operationId: number }
   | { type: "withdrawn"; generation: number; operationId: number }
   | { type: "realtimeSnapshotReceived"; generation: number; snapshot: SessionStatusResponse }
-  | { type: "realtimeStatusChanged"; generation: number; sessionId: string; participantId: string; status: SessionRealtimeStatus; failure?: SessionRealtimeFailure | null }
+  | { type: "realtimeStatusChanged"; generation: number; sessionId: string; participantId: string; status: SessionRealtimeStatus; failure?: SessionRealtimeFailure | null; recoveryResult?: SessionRealtimeRecoveryResult | null }
   | { type: "webRtcStatusChanged"; generation: number; sessionId: string; participantId: string; status: SessionWebRtcStatus }
   | { type: "sessionInvalidated"; generation: number; error: SessionApiErrorKind | null; outcome?: SessionOutcome | null }
   | { type: "credentialsCleared"; generation: number; preserveTerminal: boolean; outcome?: SessionOutcome | null }
@@ -47,6 +47,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
           pairingCodeExpiresAt: action.source === "create" ? action.response.expiresAt : null,
           reconciliationRequired: true,
           terminalStatus: null,
+          transport: null,
+          recovery: null,
+          recoveryRetryEligible: false,
         },
       };
     }
@@ -58,17 +61,18 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return applySnapshot(state, action.snapshot);
     case "realtimeStatusChanged":
       if (state.session?.sessionId !== action.sessionId || state.session.participantId !== action.participantId || isTerminalStatus(state.session.status)) return state;
-      return { ...state, signalR: action.status, signalRFailure: action.failure ?? null };
+      return { ...state, signalR: action.status, signalRFailure: action.failure ?? null,
+        signalRRecoveryResult: action.recoveryResult === undefined ? state.signalRRecoveryResult : action.recoveryResult };
     case "webRtcStatusChanged":
       if (state.session?.sessionId !== action.sessionId || state.session.participantId !== action.participantId || isTerminalStatus(state.session.status)) return state;
       return { ...state, webRtc: action.status };
     case "sessionInvalidated":
       return { ...state, session: null, pendingOperations: [], error: action.error, errorStatus: null, retryAfterMs: null, errorOperation: null,
         outcome: action.outcome ?? (action.error === "authentication_or_authorization" ? "authorization_lost" : action.error === "session_unavailable" ? "session_unavailable" : null),
-        signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
+        signalR: "not_started", signalRFailure: null, signalRRecoveryResult: null, webRtc: "not_started" };
     case "authorizationLost":
       if (!state.pendingOperations.some((item) => item.id === action.operationId)) return state;
-      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: "authentication_or_authorization", errorStatus: 401, retryAfterMs: null, errorOperation: null, outcome: "authorization_lost", signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
+      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: "authentication_or_authorization", errorStatus: 401, retryAfterMs: null, errorOperation: null, outcome: "authorization_lost", signalR: "not_started", signalRFailure: null, signalRRecoveryResult: null, webRtc: "not_started" };
     case "operationFailed": {
       const failedOperation = state.pendingOperations.find((item) => item.id === action.operationId);
       if (!failedOperation) return state;
@@ -77,7 +81,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     }
     case "withdrawn":
       if (!state.pendingOperations.some((item) => item.id === action.operationId)) return state;
-      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: null, errorStatus: null, retryAfterMs: null, errorOperation: null, outcome: "request_withdrawn", signalR: "not_started", signalRFailure: null, webRtc: "not_started" };
+      return { ...state, session: null, pendingOperations: state.pendingOperations.filter((item) => item.id !== action.operationId), error: null, errorStatus: null, retryAfterMs: null, errorOperation: null, outcome: "request_withdrawn", signalR: "not_started", signalRFailure: null, signalRRecoveryResult: null, webRtc: "not_started" };
     case "credentialsCleared":
       return {
         ...state,
@@ -92,6 +96,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         outcome: action.outcome ?? state.outcome,
         signalR: "not_started",
         signalRFailure: null,
+        signalRRecoveryResult: null,
         webRtc: action.preserveTerminal ? "terminated" : "not_started",
       };
     case "outcomeDismissed":
@@ -106,7 +111,11 @@ function applySnapshot(state: SessionState, incoming: SessionStatusResponse): Se
   if (current.revision !== null && incoming.revision === current.revision) {
     const existing = projectionAsSnapshot(current);
     if (existing && !sameAuthoritativeSnapshot(existing, incoming)) return { ...state, error: "conflicting_snapshot" };
-    return state;
+    // Ticket issuance accounting and retry eligibility can change without a session revision.
+    const recovery = incoming.recovery ?? null;
+    const recoveryRetryEligible = incoming.recoveryRetryEligible ?? false;
+    if (JSON.stringify(current.recovery ?? null) === JSON.stringify(recovery) && current.recoveryRetryEligible === recoveryRetryEligible) return state;
+    return { ...state, session: { ...current, recovery, recoveryRetryEligible } };
   }
   const terminal = isTerminalStatus(incoming.status) ? incoming.status : null;
   const codeIsValid = incoming.status === "WaitingForPeer" || incoming.status === "AwaitingApproval";
@@ -124,6 +133,9 @@ function applySnapshot(state: SessionState, incoming: SessionStatusResponse): Se
       revision: incoming.revision,
       pendingParticipantId: incoming.pendingParticipantId,
       createdAt: incoming.createdAt,
+      transport: incoming.transport ?? null,
+      recovery: incoming.recovery ?? null,
+      recoveryRetryEligible: incoming.recoveryRetryEligible ?? false,
       pairingCode: codeIsValid ? current.pairingCode : null,
       pairingCodeExpiresAt: codeIsValid ? current.pairingCodeExpiresAt : null,
       reconciliationRequired: false,
@@ -147,6 +159,9 @@ function projectionAsSnapshot(session: NonNullable<SessionState["session"]>): Se
     createdAt: session.createdAt,
     revision: session.revision,
     pendingParticipantId: session.pendingParticipantId,
+    transport: session.transport ?? null,
+    recovery: session.recovery ?? null,
+    recoveryRetryEligible: session.recoveryRetryEligible ?? false,
   };
 }
 

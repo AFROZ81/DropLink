@@ -264,6 +264,18 @@ describe("FileQueueOwner", () => {
     expect(owner.getSnapshot().items.map((item) => item.status)).toEqual(["Completed", "Failed"]);
   });
 
+  it("allows explicit clearing after the interrupted active item is resolved and no files remain queued", () => {
+    const owner = new FileQueueOwner(binding);
+    const [itemId] = add(owner, file("interrupted.bin"));
+    owner.beginAdmission(binding);
+    owner.confirmAdmission(itemId!, "interrupted-transfer", binding);
+    owner.pauseForTransportInterruption(binding);
+    owner.resolveActive(itemId!, "interrupted-transfer", "Failed", binding);
+    expect(owner.getSnapshot()).toMatchObject({ status: "Paused", queuedCount: 0, activeItemId: null, uncertainItemId: null });
+    expect(owner.clearResolvedBatch(binding)).toBe(true);
+    expect(owner.getSnapshot()).toMatchObject({ status: "Empty", itemCount: 0 });
+  });
+
   it("keeps the batch size bound through completion and permits another batch only after explicit clear", () => {
     const owner = new FileQueueOwner(binding);
     const finishedFile = file("finished.bin", 104_857_600, "", 500);

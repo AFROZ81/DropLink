@@ -6,23 +6,27 @@ namespace DropLink.Api.RealTime;
 public sealed record SdpOfferRequest(
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid SessionId,
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid NegotiationId,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? NegotiationEpoch,
     [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? Sdp);
 public sealed record SdpAnswerRequest(
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid SessionId,
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid NegotiationId,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? NegotiationEpoch,
     [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? Sdp);
 public sealed record IceCandidateRequest(
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid SessionId,
     [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid NegotiationId,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? NegotiationEpoch,
     [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? Candidate,
     [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? SdpMid,
     [property: JsonConverter(typeof(StrictSignalRNullableInt32JsonConverter))] int? SdpMLineIndex);
 
-public sealed record SdpOfferReceived(Guid SessionId, Guid NegotiationId, Guid SenderParticipantId, string Sdp);
-public sealed record SdpAnswerReceived(Guid SessionId, Guid NegotiationId, Guid SenderParticipantId, string Sdp);
+public sealed record SdpOfferReceived(Guid SessionId, Guid NegotiationId, string NegotiationEpoch, Guid SenderParticipantId, string Sdp);
+public sealed record SdpAnswerReceived(Guid SessionId, Guid NegotiationId, string NegotiationEpoch, Guid SenderParticipantId, string Sdp);
 public sealed record IceCandidateReceived(
     Guid SessionId,
     Guid NegotiationId,
+    string NegotiationEpoch,
     Guid SenderParticipantId,
     string Candidate,
     string? SdpMid,

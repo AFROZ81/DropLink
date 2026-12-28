@@ -10,6 +10,7 @@ import type {
   WebRtcNegotiationBudget,
   WebRtcNegotiationFailure,
   WebRtcNegotiationResult,
+  WebRtcSessionAuthorization,
   WebRtcSessionIdentity,
   WebRtcSignalingBoundary,
 } from "../model/webrtcContracts";
@@ -63,6 +64,7 @@ export class WebRtcSessionController {
   private readonly budgetValue: WebRtcNegotiationBudget;
   private readonly onStatus: (status: WebRtcLocalStatus) => void;
   private readonly callbacks: CreateWebRtcSessionControllerOptions["callbacks"];
+  private readonly replacementAuthorization: WebRtcSessionAuthorization["replacement"] | null;
   private readonly clock: WebRtcMonotonicClock;
   private readonly abortSignal?: AbortSignal;
   private statusValue: WebRtcLocalStatus = "new";
@@ -82,6 +84,7 @@ export class WebRtcSessionController {
   private localReady = false;
   private establishmentCompleted = false;
   private interruptionDeadline: number | null = null;
+  private interruptionReported = false;
   private iceCandidateHandler: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   private negotiationAttempted = false;
   private negotiationId: string | null = null;
@@ -119,11 +122,12 @@ export class WebRtcSessionController {
     this.connection = connection;
     this.onStatus = options.callbacks.onStatus;
     this.callbacks = options.callbacks;
+    this.replacementAuthorization = options.authorization.replacement ? { ...options.authorization.replacement } : null;
     this.clock = clock;
     this.abortSignal = options.signal;
     this.optionsCreateNegotiationId = options.createNegotiationId;
     this.ownerKey = options.identity.ownershipScope;
-    this.budgetValue = createBudget(options.connectingObservedAt, clock);
+    this.budgetValue = createBudget(options.connectingObservedAt ?? clock.now(), clock);
     this.connectionChanged = () => this.publishState();
     this.iceChanged = () => this.publishState();
     this.abort = () => this.dispose();
@@ -135,16 +139,28 @@ export class WebRtcSessionController {
     factory: WebRtcPeerConnectionFactory = { create: createPeerConnection },
   ): WebRtcControllerCreationResult {
     if (!isValidIdentity(options.identity)) return { created: false, failure: "invalid_identity" };
-    if (options.authorization.status !== "Connecting" || options.authorization.permission !== "Approved" || !options.authorization.signalRReady)
+    if (options.authorization.permission !== "Approved") return { created: false, failure: "not_authorized" };
+    if (!options.authorization.replacement && (options.authorization.status !== "Connecting" || !options.authorization.signalRReady))
       return { created: false, failure: "not_authorized" };
     if (options.signal?.aborted) return { created: false, failure: "cancelled" };
 
     const clock = options.clock ?? defaultClock;
     const now = clock.now();
-    if (!Number.isFinite(now) || !Number.isFinite(options.connectingObservedAt) ||
-        options.connectingObservedAt < 0 || options.connectingObservedAt > now ||
-        now - options.connectingObservedAt >= WEBRTC_LOCAL_NEGOTIATION_BUDGET_MS)
-      return { created: false, failure: "budget_expired" };
+    if (!Number.isFinite(now)) return { created: false, failure: "budget_expired" };
+    if (options.authorization.replacement) {
+      const replacement = options.authorization.replacement;
+      if (options.authorization.status !== "Connected" || replacement.epoch !== options.identity.negotiationEpoch ||
+          replacement.readinessGeneration !== options.identity.readinessGeneration || !guidPattern.test(replacement.cycleId) ||
+          !Number.isSafeInteger(replacement.revision) || replacement.revision < 0 ||
+          !Number.isFinite(Date.parse(replacement.replacementDeadlineAt)) || !Number.isFinite(Date.parse(replacement.overallDeadlineAt)) ||
+          Date.now() >= Date.parse(replacement.replacementDeadlineAt) || Date.now() >= Date.parse(replacement.overallDeadlineAt))
+        return { created: false, failure: "not_authorized" };
+    } else {
+      if (options.authorization.status !== "Connecting" || !Number.isFinite(options.connectingObservedAt) ||
+          options.connectingObservedAt! < 0 || options.connectingObservedAt! > now ||
+          now - options.connectingObservedAt! >= WEBRTC_LOCAL_NEGOTIATION_BUDGET_MS)
+        return { created: false, failure: "budget_expired" };
+    }
 
     if (activeOwners.has(options.identity.ownershipScope) || retiredOwners.has(options.identity.ownershipScope)) return { created: false, failure: "already_owned" };
     const result = factory.create();
@@ -170,6 +186,15 @@ export class WebRtcSessionController {
   get isLocallyReady(): boolean { return this.localReady && this.isCurrent(); }
   get budget(): WebRtcNegotiationBudget { return this.budgetValue; }
   get isDisposed(): boolean { return this.disposed; }
+
+  /** Called only after matching authoritative bilateral Ready confirms passive recovery. */
+  acknowledgeAuthoritativeRecovery(epoch: string, readinessGeneration: string): boolean {
+    if (this.disposed || !this.establishmentCompleted || !this.isCurrent() || epoch !== this.identityValue.negotiationEpoch || !isCanonicalCounter(readinessGeneration)) return false;
+    this.clearInterruptionDeadline();
+    this.identityValue.readinessGeneration = readinessGeneration;
+    this.interruptionReported = false;
+    return true;
+  }
 
   /** Non-render transfer boundary; callers must still enforce authoritative admission and consent. */
   subscribeTransferMessages(listener: (message: DataChannelTransportMessage) => void): () => void {
@@ -218,6 +243,22 @@ export class WebRtcSessionController {
 
   /** Starts the one role-specific initial exchange after the provider has established ownership. */
   startInitialNegotiation(signaling: WebRtcSignalingBoundary): Promise<WebRtcNegotiationResult> {
+    if (this.replacementAuthorization) return Promise.resolve({ succeeded: false, failure: "not_authorized" });
+    return this.startNegotiation(signaling, "initial");
+  }
+
+  /** Starts one Creator-offer/Joiner-answer exchange for this controller's backend-authorized replacement epoch. */
+  startAuthorizedReplacementNegotiation(signaling: WebRtcSignalingBoundary): Promise<WebRtcNegotiationResult> {
+    const replacement = this.replacementAuthorization;
+    if (!replacement || replacement.epoch !== this.identityValue.negotiationEpoch ||
+        replacement.readinessGeneration !== this.identityValue.readinessGeneration ||
+        !Number.isFinite(Date.parse(replacement.replacementDeadlineAt)) || !Number.isFinite(Date.parse(replacement.overallDeadlineAt)) ||
+        Date.now() >= Date.parse(replacement.replacementDeadlineAt) || Date.now() >= Date.parse(replacement.overallDeadlineAt))
+      return Promise.resolve({ succeeded: false, failure: "not_authorized" });
+    return this.startNegotiation(signaling, "replacement");
+  }
+
+  private startNegotiation(signaling: WebRtcSignalingBoundary, mode: "initial" | "replacement"): Promise<WebRtcNegotiationResult> {
     if (this.negotiationPromise) return this.negotiationPromise;
     if (this.negotiationAttempted) return Promise.resolve({ succeeded: false, failure: "already_started" });
     this.negotiationAttempted = true;
@@ -237,7 +278,10 @@ export class WebRtcSessionController {
     }
 
     this.negotiationPromise = new Promise((resolve) => { this.resolveNegotiation = resolve; });
-    const remaining = this.budgetValue.remainingMs();
+    const replacementRemaining = mode === "replacement" && this.replacementAuthorization
+      ? Math.min(Date.parse(this.replacementAuthorization.replacementDeadlineAt), Date.parse(this.replacementAuthorization.overallDeadlineAt)) - Date.now()
+      : Number.POSITIVE_INFINITY;
+    const remaining = Math.min(this.budgetValue.remainingMs(), replacementRemaining);
     if (remaining <= 0) {
       this.failNegotiation("deadline_exceeded");
       return this.negotiationPromise;
@@ -252,6 +296,7 @@ export class WebRtcSessionController {
         return this.negotiationPromise;
       }
       this.negotiationId = generated;
+      this.notifyNegotiationStarted(generated);
     }
 
     const consumer: SessionSignalingConsumer = {
@@ -335,6 +380,7 @@ export class WebRtcSessionController {
       const offerRequest = validateSessionSignalingRequest("SendOffer", {
         sessionId: this.identityValue.sessionId,
         negotiationId: this.negotiationId,
+        negotiationEpoch: this.identityValue.negotiationEpoch,
         sdp: offer.sdp,
       }, this.identityValue.sessionId);
       if (!offerRequest) this.stopWith("browser_operation_failed");
@@ -344,24 +390,33 @@ export class WebRtcSessionController {
       const finalRequest = validateSessionSignalingRequest("SendOffer", {
         sessionId: this.identityValue.sessionId,
         negotiationId: this.negotiationId,
+        negotiationEpoch: this.identityValue.negotiationEpoch,
         sdp: localSdp,
       }, this.identityValue.sessionId);
       if (!finalRequest) this.stopWith("browser_operation_failed");
 
       this.requireCurrent();
       const outcome = await this.signalingOperation(() => sendOffer(finalRequest, this.invokeOptions()));
-      if (outcome.kind !== "accepted") {
+      const ambiguousReplacementOffer = !!this.replacementAuthorization && outcome.kind === "failed" && outcome.ambiguous;
+      if (outcome.kind !== "accepted" && !ambiguousReplacementOffer) {
         this.failNegotiation(outcome.kind === "failed" && outcome.ambiguous ? "relay_outcome_ambiguous" : "relay_rejected");
         return;
       }
-      this.answerRelayAccepted = true;
-      this.outboundCandidatesAccepted = true;
-      await this.flushOutboundCandidates();
-      if (this.receivedAnswer) this.resolveAnswer(this.receivedAnswer);
+      if (!ambiguousReplacementOffer) {
+        this.answerRelayAccepted = true;
+        this.outboundCandidatesAccepted = true;
+        await this.flushOutboundCandidates();
+      }
       const answer = await this.raceOperation(this.waitForAnswer(), "browser_operation_failed");
       const parsedAnswer = validateSessionSignalingRequest("SendAnswer", answer, this.identityValue.sessionId);
       if (!parsedAnswer || answer.negotiationId !== this.negotiationId || !this.isExpectedRemote(answer.senderParticipantId))
         this.stopWith("invalid_or_conflicting_signal");
+      // A matching answer proves the ambiguously acknowledged offer reached the authorized peer.
+      if (ambiguousReplacementOffer) {
+        this.answerRelayAccepted = true;
+        this.outboundCandidatesAccepted = true;
+        await this.flushOutboundCandidates();
+      }
       await this.nativeOperation(() => this.connection.setRemoteDescription({ type: "answer", sdp: parsedAnswer.sdp }));
       this.remoteDescriptionApplied = true;
       await this.flushInboundCandidates();
@@ -392,6 +447,7 @@ export class WebRtcSessionController {
       const request = validateSessionSignalingRequest("SendAnswer", {
         sessionId: this.identityValue.sessionId,
         negotiationId: this.negotiationId,
+        negotiationEpoch: this.identityValue.negotiationEpoch,
         sdp: localSdp,
       }, this.identityValue.sessionId);
       if (!request) this.stopWith("browser_operation_failed");
@@ -463,7 +519,7 @@ export class WebRtcSessionController {
   }
 
   private receiveAnswer(answer: AnswerReceived): void {
-    if (answer.negotiationId !== this.negotiationId || !this.isExpectedRemote(answer.senderParticipantId)) {
+    if (answer.negotiationId !== this.negotiationId || answer.negotiationEpoch !== this.identityValue.negotiationEpoch || !this.isExpectedRemote(answer.senderParticipantId)) {
       this.failNegotiation("invalid_or_conflicting_signal");
       return;
     }
@@ -486,13 +542,14 @@ export class WebRtcSessionController {
       this.failNegotiation("invalid_or_conflicting_signal");
       return;
     }
-    if (!isGuid(offer.negotiationId) || offer.negotiationId === zeroGuid ||
+    if (!isGuid(offer.negotiationId) || offer.negotiationId === zeroGuid || offer.negotiationEpoch !== this.identityValue.negotiationEpoch ||
         (this.pendingCandidateNegotiationId !== null && this.pendingCandidateNegotiationId !== offer.negotiationId) ||
         !this.establishRemoteSender(offer.senderParticipantId)) {
       this.failNegotiation("invalid_or_conflicting_signal");
       return;
     }
     this.negotiationId = offer.negotiationId;
+    this.notifyNegotiationStarted(offer.negotiationId);
     this.pendingCandidateNegotiationId = offer.negotiationId;
     this.receivedOffer = { ...offer };
     void this.runJoiner(sendAnswer, this.receivedOffer);
@@ -505,6 +562,11 @@ export class WebRtcSessionController {
     return true;
   }
 
+  private notifyNegotiationStarted(negotiationId: string): void {
+    try { this.callbacks.onNegotiationStarted?.(negotiationId, this.identityValue.negotiationEpoch); }
+    catch { this.stopWith("obsolete"); }
+  }
+
   private isExpectedRemote(senderParticipantId: string): boolean {
     return senderParticipantId !== this.identityValue.participantId &&
       this.establishRemoteSender(senderParticipantId);
@@ -512,7 +574,7 @@ export class WebRtcSessionController {
 
   private receiveCandidate(candidate: IceCandidateReceived): void {
     if (candidate.senderParticipantId === this.identityValue.participantId ||
-        !isGuid(candidate.negotiationId) || candidate.negotiationId === zeroGuid) {
+        !isGuid(candidate.negotiationId) || candidate.negotiationId === zeroGuid || candidate.negotiationEpoch !== this.identityValue.negotiationEpoch) {
       this.failNegotiation("invalid_or_conflicting_signal");
       return;
     }
@@ -532,6 +594,7 @@ export class WebRtcSessionController {
     const request = validateSessionSignalingRequest("SendIceCandidate", {
       sessionId: candidate.sessionId,
       negotiationId: candidate.negotiationId,
+      negotiationEpoch: candidate.negotiationEpoch,
       candidate: candidate.candidate,
       sdpMid: candidate.sdpMid,
       sdpMLineIndex: candidate.sdpMLineIndex,
@@ -556,6 +619,7 @@ export class WebRtcSessionController {
     const request = validateSessionSignalingRequest("SendIceCandidate", {
       sessionId: this.identityValue.sessionId,
       negotiationId: this.negotiationId,
+      negotiationEpoch: this.identityValue.negotiationEpoch,
       candidate: candidate.candidate,
       sdpMid: candidate.sdpMid,
       sdpMLineIndex: candidate.sdpMLineIndex,
@@ -571,7 +635,7 @@ export class WebRtcSessionController {
   }
 
   private createCandidateEntry(request: IceCandidateRequest, senderParticipantId: string): CandidateQueueEntry | null {
-    const identity = JSON.stringify([request.negotiationId, senderParticipantId, request.candidate, request.sdpMid, request.sdpMLineIndex]);
+    const identity = JSON.stringify([request.negotiationId, request.negotiationEpoch, senderParticipantId, request.candidate, request.sdpMid, request.sdpMLineIndex]);
     const identities = senderParticipantId === this.identityValue.participantId
       ? this.outboundCandidateIdentities : this.inboundCandidateIdentities;
     const order = senderParticipantId === this.identityValue.participantId
@@ -846,7 +910,7 @@ export class WebRtcSessionController {
       if (channel !== this.dataChannel || this.disposed) return;
       this.dataChannelStatusValue = "error";
       try { this.callbacks.onDataChannelStatus?.("error"); } catch { /* Observers cannot block cleanup. */ }
-      this.failNegotiation("browser_operation_failed");
+      if (!this.handleEstablishedTransportFailure("data_channel_failed")) this.failNegotiation("browser_operation_failed");
     };
     channel.addEventListener("statechange", this.dataChannelStateHandler);
     channel.addEventListener("open", this.dataChannelStateHandler);
@@ -866,7 +930,7 @@ export class WebRtcSessionController {
     }
     if (mapped === "closing" || mapped === "closed") {
       this.evaluateReadiness();
-      this.failNegotiation("browser_operation_failed");
+      if (!this.handleEstablishedTransportFailure("data_channel_failed")) this.failNegotiation("browser_operation_failed");
       return;
     }
     this.evaluateReadiness();
@@ -915,6 +979,7 @@ export class WebRtcSessionController {
 
   private startInterruptionDeadline(): void {
     if (!this.establishmentCompleted || this.interruptionDeadline !== null || this.disposed) return;
+    if (this.callbacks.onEstablishedInterruption) this.reportEstablishedInterruption("connection_failed");
     this.interruptionDeadline = this.clock.now() + WEBRTC_LOCAL_INTERRUPTION_GRACE_MS;
     this.interruptionTimer = setTimeout(() => this.expireInterruption(), WEBRTC_LOCAL_INTERRUPTION_GRACE_MS);
   }
@@ -935,7 +1000,27 @@ export class WebRtcSessionController {
     }
     this.interruptionDeadline = null;
     this.interruptionTimer = null;
-    this.failNegotiation("deadline_exceeded");
+    this.reportEstablishedInterruption("grace_expired");
+  }
+
+  private reportEstablishedInterruption(reason: "connection_failed" | "ice_failed" | "data_channel_failed" | "grace_expired"): void {
+    if (this.disposed || !this.establishmentCompleted || !this.isCurrent()) return;
+    if (!this.callbacks.onEstablishedInterruption) {
+      this.failNegotiation(reason === "grace_expired" ? "deadline_exceeded" : "browser_operation_failed");
+      return;
+    }
+    if (this.interruptionReported) return;
+    this.interruptionReported = true;
+    this.localReady = false;
+    this.transferAuthorization = null;
+    try { this.callbacks.onReadiness?.(false); } catch { /* Observers cannot affect native lifecycle. */ }
+    try { this.callbacks.onEstablishedInterruption?.(reason); } catch { /* Observers cannot affect native lifecycle. */ }
+  }
+
+  private handleEstablishedTransportFailure(reason: "connection_failed" | "ice_failed" | "data_channel_failed"): boolean {
+    if (this.disposed || !this.establishmentCompleted || !this.isCurrent() || !this.callbacks.onEstablishedInterruption) return false;
+    this.reportEstablishedInterruption(reason);
+    return true;
   }
 
   private publishState(): void {
@@ -947,6 +1032,10 @@ export class WebRtcSessionController {
     }
     this.statusValue = status;
     if (status === "temporarily_disconnected") this.startInterruptionDeadline();
+    if (status === "failed" && this.establishmentCompleted) {
+      this.reportEstablishedInterruption(this.connection.iceConnectionState === "failed" ? "ice_failed" : "connection_failed");
+      return;
+    }
     try { this.onStatus(status); } catch { /* A render-state observer cannot affect the peer connection. */ }
     this.evaluateReadiness();
     if (status === "failed") this.dispose("failed");
@@ -970,12 +1059,12 @@ function closeChannel(channel: RTCDataChannel): void {
 }
 
 function sameOffer(left: OfferReceived, right: OfferReceived): boolean {
-  return left.sessionId === right.sessionId && left.negotiationId === right.negotiationId &&
+  return left.sessionId === right.sessionId && left.negotiationId === right.negotiationId && left.negotiationEpoch === right.negotiationEpoch &&
     left.senderParticipantId === right.senderParticipantId && left.sdp === right.sdp;
 }
 
 function sameAnswer(left: AnswerReceived, right: AnswerReceived): boolean {
-  return left.sessionId === right.sessionId && left.negotiationId === right.negotiationId &&
+  return left.sessionId === right.sessionId && left.negotiationId === right.negotiationId && left.negotiationEpoch === right.negotiationEpoch &&
     left.senderParticipantId === right.senderParticipantId && left.sdp === right.sdp;
 }
 
@@ -992,8 +1081,14 @@ function isGuid(value: string): boolean { return guidPattern.test(value); }
 function isValidIdentity(identity: WebRtcSessionIdentity): boolean {
   return isGuid(identity.sessionId) && isGuid(identity.participantId) &&
     Number.isSafeInteger(identity.generation) && identity.generation >= 0 &&
+    Number.isSafeInteger(identity.peerGeneration) && identity.peerGeneration >= 0 &&
+    isCanonicalCounter(identity.negotiationEpoch) && isCanonicalCounter(identity.readinessGeneration) &&
     typeof identity.ownershipScope === "object" && identity.ownershipScope !== null &&
     (identity.role === "Creator" || identity.role === "Joiner");
+}
+
+function isCanonicalCounter(value: string): boolean {
+  try { return /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= BigInt(Number.MAX_SAFE_INTEGER); } catch { return false; }
 }
 
 function mapNativeState(connection: RTCPeerConnectionState, ice: RTCIceConnectionState): WebRtcLocalStatus {

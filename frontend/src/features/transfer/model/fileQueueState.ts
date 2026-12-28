@@ -7,7 +7,7 @@ export const FILE_QUEUE_LIMITS = Object.freeze({
 export type FileQueueBatchStatus = "Empty" | "Ready" | "Starting" | "Running" | "Paused" | "Uncertain" | "Finished" | "Cancelled" | "Invalidated";
 export type FileQueueItemStatus = "Queued" | "Active" | "Completed" | "Rejected" | "Cancelled" | "Failed" | "Skipped";
 export type FileQueueOutcome = "Completed" | "Rejected" | "Cancelled" | "Failed";
-export type FileQueuePauseReason = "admission_rejected" | "contention" | "capacity_exhausted" | "transport_unavailable" | "rejected" | "cancelled" | "failed";
+export type FileQueuePauseReason = "admission_rejected" | "contention" | "capacity_exhausted" | "transport_unavailable" | "transport_interrupted" | "rejected" | "cancelled" | "failed";
 
 /** Identity is private to one exact session generation; it is not a credential. */
 export interface FileQueueBinding {

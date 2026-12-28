@@ -148,7 +148,7 @@ Keep existing React state ownership and feature boundaries. Rebuild presentation
 | File/text/link sharing | Preserve type selection, validation, request/admission, receiver consent and cancellation. |
 | Progress/finalization | Preserve actual sender/receiver progress, phase, verification and terminal semantics. |
 | Received-content collection | Preserve explicit download/copy/remove controls and ownership; keep links inert. |
-| Recovery/interruption | Use safe existing reasons, no automatic retries, reconnects, renegotiation or session restoration. |
+| Recovery/interruption (historical K.7 presentation scope) | K.7 did not add retries, reconnects, renegotiation or session restoration. Later D.5/D.6 work added bounded provider-level recovery and an explicit retry action; there is no automatic recovery restart after exhaustion. Full-page reload does not restore a session, and transfer resumption/replay remains unsupported. |
 | Offline | Explain the verified unavailable condition; do not imply peer sharing works offline. |
 
 ## 11. Responsive behavior
@@ -309,3 +309,7 @@ Remaining limitations: the JavaScript bundle warning; formal accessibility and a
 ## 29. Phase 12 offline navigation correction
 
 The M.7.3.2 correction permits the two approved same-origin application document routes to reach the network-first navigation handler despite native `credentials: include`. It does not broaden eligibility for non-navigation requests and does not cache navigation network responses. The fallback lookup is awaited and safely returns the existing precached offline document, or `Response.error()` if the entry is missing or Cache Storage access fails. The offline retry action is a native same-origin root link; this avoids an inline event handler but does not establish deployed CSP enforcement. The expanded worker suite uses a controlled VM and the actual worker source. The developer confirmed browser acceptance for both offline failure cases, retry navigation, application recovery, core sharing and cache isolation. Browser/version details and production hosting verification remain unavailable; see [Security and Testing](15-Security-and-Testing.md).
+
+## D.6 session recovery presentation
+
+The session status surface distinguishes logical session validity, authoritative transport readiness, local peer readiness, and SignalR availability. Retry connection is explicit and shown only when the approved session snapshot reports an active Transport cycle or backend retry eligibility. Terminal state takes precedence. Foreground browser restoration reconciles through SessionProvider and does not itself claim connectivity. Sharing controls and receiver acceptance require authoritative Ready, the current locally ready peer, and available SignalR control communication. D.7 stops active channel work on interruption, retains unsent queue files and local drafts, and exposes exact-transfer reconciliation. A failed interrupted transfer is not retried. Remaining files stay paused until authoritative active-transfer settlement and explicit Continue; no transfer is automatically submitted, resumed, or replayed. Previously retained received content remains under its existing owner and cleanup rules.

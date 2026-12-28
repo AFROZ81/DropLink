@@ -1,4 +1,5 @@
 import { sessionStatuses, type SessionStatus } from "../model/sessionContracts";
+import { isCanonicalSessionCounter } from "../model/recoveryContracts";
 
 export type SessionRealtimeEventName =
   | "PairingRequested"
@@ -7,6 +8,7 @@ export type SessionRealtimeEventName =
   | "PairingWithdrawn"
   | "SessionStateChanged"
   | "SessionTerminated"
+  | "TransportStateChanged"
   | "TransferRequested" | "TransferStateChanged" | "TransferProgress";
 
 export type SessionSignalingEventName = "OfferReceived" | "AnswerReceived" | "IceCandidateReceived";
@@ -15,18 +17,21 @@ export type SessionRealtimeHubEventName = SessionRealtimeEventName | SessionSign
 export interface SdpOfferRequest {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   sdp: string;
 }
 
 export interface SdpAnswerRequest {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   sdp: string;
 }
 
 export interface IceCandidateRequest {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   candidate: string;
   sdpMid: string | null;
   sdpMLineIndex: number | null;
@@ -37,6 +42,7 @@ export type SessionSignalingRequest = SdpOfferRequest | SdpAnswerRequest | IceCa
 export interface OfferReceived {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   senderParticipantId: string;
   sdp: string;
 }
@@ -44,6 +50,7 @@ export interface OfferReceived {
 export interface AnswerReceived {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   senderParticipantId: string;
   sdp: string;
 }
@@ -51,6 +58,7 @@ export interface AnswerReceived {
 export interface IceCandidateReceived {
   sessionId: string;
   negotiationId: string;
+  negotiationEpoch: string;
   senderParticipantId: string;
   candidate: string;
   sdpMid: string | null;
@@ -61,6 +69,15 @@ export type SessionSignalingEvent =
   | ({ event: "OfferReceived" } & OfferReceived)
   | ({ event: "AnswerReceived" } & AnswerReceived)
   | ({ event: "IceCandidateReceived" } & IceCandidateReceived);
+
+export interface TransportStateChangedNotification {
+  sessionId: string;
+  revision: number;
+  negotiationEpoch: string;
+  readinessGeneration: string;
+  state: "Unavailable" | "Negotiating" | "Ready";
+  authorizedNegotiationInitiator: "Creator" | null;
+}
 
 export const signalingErrorCodes = [
   "signaling_unauthorized",
@@ -92,12 +109,12 @@ export function parseSessionSignalingEvent(
   value: unknown,
   expectedSessionId: string,
 ): SessionSignalingEvent | null {
-  if (!isRecord(value) || !isGuid(value.sessionId) || !isGuid(value.negotiationId) || !isGuid(value.senderParticipantId)) return null;
+  if (!isRecord(value) || !isGuid(value.sessionId) || !isGuid(value.negotiationId) || !isGuid(value.senderParticipantId) || !isCanonicalSessionCounter(value.negotiationEpoch)) return null;
   if (value.sessionId !== expectedSessionId) return null;
 
   if (event === "OfferReceived" || event === "AnswerReceived") {
     if (typeof value.sdp !== "string" || !isValidSdp(value.sdp)) return null;
-    const common = { sessionId: value.sessionId, negotiationId: value.negotiationId, senderParticipantId: value.senderParticipantId, sdp: value.sdp };
+    const common = { sessionId: value.sessionId, negotiationId: value.negotiationId, negotiationEpoch: value.negotiationEpoch, senderParticipantId: value.senderParticipantId, sdp: value.sdp };
     const normalized = event === "OfferReceived" ? { event, ...common } : { event, ...common };
     return isWithinSignalRFrameLimit(event === "OfferReceived" ? "SendOffer" : "SendAnswer", common) ? normalized : null;
   }
@@ -110,6 +127,7 @@ export function parseSessionSignalingEvent(
     event,
     sessionId: value.sessionId,
     negotiationId: value.negotiationId,
+    negotiationEpoch: value.negotiationEpoch,
     senderParticipantId: value.senderParticipantId,
     candidate: value.candidate,
     sdpMid: value.sdpMid,
@@ -137,10 +155,10 @@ export function validateSessionSignalingRequest(
   value: unknown,
   expectedSessionId: string,
 ): SessionSignalingRequest | null {
-  if (!isRecord(value) || value.sessionId !== expectedSessionId || !isGuid(value.sessionId) || !isGuid(value.negotiationId)) return null;
+  if (!isRecord(value) || value.sessionId !== expectedSessionId || !isGuid(value.sessionId) || !isGuid(value.negotiationId) || !isCanonicalSessionCounter(value.negotiationEpoch)) return null;
   if (method === "SendOffer" || method === "SendAnswer") {
     if (typeof value.sdp !== "string" || !isValidSdp(value.sdp)) return null;
-    const normalized = { sessionId: value.sessionId, negotiationId: value.negotiationId, sdp: value.sdp };
+    const normalized = { sessionId: value.sessionId, negotiationId: value.negotiationId, negotiationEpoch: value.negotiationEpoch, sdp: value.sdp };
     return isWithinSignalRFrameLimit(method, normalized) ? normalized : null;
   }
   if (typeof value.candidate !== "string" || !isValidCandidatePayload(value.candidate) ||
@@ -149,6 +167,7 @@ export function validateSessionSignalingRequest(
   const normalized = {
     sessionId: value.sessionId,
     negotiationId: value.negotiationId,
+    negotiationEpoch: value.negotiationEpoch,
     candidate: value.candidate,
     sdpMid: value.sdpMid,
     sdpMLineIndex: value.sdpMLineIndex,
@@ -244,7 +263,8 @@ export type SessionRealtimeNotification =
   | (RealtimeEnvelope & { event: "PairingRejected"; participantId: string; reason: "creator_rejected" | "approval_expired"; state: SessionStatus })
   | (RealtimeEnvelope & { event: "PairingWithdrawn"; participantId: string; state: SessionStatus })
   | (RealtimeEnvelope & { event: "SessionStateChanged"; state: SessionStatus })
-  | (RealtimeEnvelope & { event: "SessionTerminated"; state: "Closed" | "Expired" | "Failed" });
+  | (RealtimeEnvelope & { event: "SessionTerminated"; state: "Closed" | "Expired" | "Failed" })
+  | ({ event: "TransportStateChanged" } & TransportStateChangedNotification);
 
 export type SessionTransferNotification =
   | { event: "TransferRequested"; sessionId: string; transferId: string; sessionRevision: number; transferRevision: number; kind: "File" | "Text" | "Link"; declaredBytes: number; fileName?: string | null; mimeHint?: string | null; utf16CodeUnits?: number | null; utf8PayloadBytes?: number | null }
@@ -329,6 +349,13 @@ export function parseSessionRealtimeNotification(
       return isStatus(value.state) ? { event, ...envelope, state: value.state } : null;
     case "SessionTerminated":
       return isTerminalStatus(value.state) ? { event, ...envelope, state: value.state } : null;
+    case "TransportStateChanged":
+      return isCanonicalSessionCounter(value.negotiationEpoch) && isCanonicalSessionCounter(value.readinessGeneration) &&
+        (value.state === "Unavailable" || value.state === "Negotiating" || value.state === "Ready") &&
+        (value.authorizedNegotiationInitiator === null || value.authorizedNegotiationInitiator === "Creator")
+        ? { event, ...envelope, negotiationEpoch: value.negotiationEpoch, readinessGeneration: value.readinessGeneration,
+            state: value.state, authorizedNegotiationInitiator: value.authorizedNegotiationInitiator }
+        : null;
     case "TransferRequested": case "TransferStateChanged": case "TransferProgress":
       return null;
   }

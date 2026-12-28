@@ -58,12 +58,13 @@ function applySnapshot(state: TransferState, result: TransferReconciliation, pre
   if (snapshot && state.snapshot && state.snapshot.sessionId === snapshot.sessionId &&
       snapshot.sessionRevision < state.snapshot.sessionRevision) snapshot = state.snapshot;
   const terminal = snapshot !== null && ["Completed", "Rejected", "Cancelled", "Failed"].includes(snapshot.status);
+  const interruptedDraft = snapshot?.status === "Failed" && snapshot.terminalReason === "transport_interrupted";
   const replaced = snapshot !== null && (state.snapshot === null || snapshot.transferId !== state.snapshot.transferId);
   const localProgress = terminal || !snapshot || replaced || state.localProgress?.transferId !== snapshot.transferId ? null : state.localProgress;
   const next: TransferState = { ...state, snapshot, admissionSequence: result.nextAdmissionSequence, operationSequence: result.nextOperationSequence,
     sessionRevision: result.sessionRevision ?? snapshot?.sessionRevision ?? state.sessionRevision, mutation: "none", reconciling: false,
-    selectedFile: terminal || (replaced && !preserveSelectedFile) ? null : state.selectedFile,
-    selectedText: terminal || (replaced && !preserveSelectedFile) ? null : state.selectedText, localProgress,
+    selectedFile: (terminal && !interruptedDraft) || (replaced && !preserveSelectedFile) ? null : state.selectedFile,
+    selectedText: (terminal && !interruptedDraft) || (replaced && !preserveSelectedFile) ? null : state.selectedText, localProgress,
     error: preserveError ? state.error : null, diagnostic: preserveError ? state.diagnostic : null, retryAfterMs: preserveError ? state.retryAfterMs : null };
   return equivalentState(state, next) ? state : next;
 }
@@ -96,6 +97,7 @@ function sameSnapshot(left: TransferState["snapshot"], right: TransferState["sna
     left.acknowledgementDeadline === right.acknowledgementDeadline && left.reconciliationDeadline === right.reconciliationDeadline && left.receivedBytes === right.receivedBytes &&
     left.transferRevision === right.transferRevision && left.sessionRevision === right.sessionRevision && left.terminalReason === right.terminalReason &&
     left.receiverReportedSuccess === right.receiverReportedSuccess && left.senderReportedSuccess === right.senderReportedSuccess &&
+    left.negotiationEpoch === right.negotiationEpoch && left.readinessGeneration === right.readinessGeneration &&
     left.metadata.kind === right.metadata.kind && left.metadata.declaredBytes === right.metadata.declaredBytes && left.metadata.fileName === right.metadata.fileName &&
     left.metadata.mimeHint === right.metadata.mimeHint && left.metadata.utf16CodeUnits === right.metadata.utf16CodeUnits && left.metadata.utf8PayloadBytes === right.metadata.utf8PayloadBytes;
 }

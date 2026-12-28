@@ -91,6 +91,11 @@ export class SequentialFileQueue {
     return this.beginExplicitAdmission("continue");
   }
 
+  pauseForTransportInterruption(): boolean {
+    const owner = this.currentOwner(); const binding = this.currentBinding();
+    return !!owner && !!binding && owner.pauseForTransportInterruption(binding);
+  }
+
   cancelRemaining(): boolean {
     const owner = this.currentOwner(); const binding = this.currentBinding();
     return !!owner && !!binding && owner.cancelRemaining(binding);

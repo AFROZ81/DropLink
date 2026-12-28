@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { SessionState } from "../model/sessionState";
-import type { SessionStatus } from "../model/sessionContracts";
+import type { RecoveryCycleStatusResponse, SessionStatus } from "../model/sessionContracts";
 import { useSession } from "../state/useSession";
 import { sessionErrorMessage } from "./sessionErrorMessage";
 
@@ -12,22 +12,28 @@ const statusCopy = {
   Failed: { title: "Session ended", detail: "This session could not continue. Start a new session to try again." },
 } as const;
 
-export function SessionStatusPanel({ state }: { state: SessionState }) {
+export function SessionStatusPanel({ state, onRetryConnection }: { state: SessionState; onRetryConnection?: () => Promise<boolean> }) {
   const { refreshStatus, reconnectRealtime, close, reset } = useSession();
   const session = state.session;
-  const [working, setWorking] = useState<"refresh" | "reconnect" | "close" | null>(null);
+  const [working, setWorking] = useState<"refresh" | "reconnect" | "retry" | "close" | null>(null);
   const terminal = session?.terminalStatus ?? null;
   const needsLocalRecovery = !terminal && (state.webRtc === "temporarily_interrupted" || state.webRtc === "failed" || state.webRtc === "terminated");
   const canCloseSession = session?.permission === "Approved";
   const canEndHealthySession = session?.status === "Connected" && canCloseSession && state.webRtc === "connected";
-  const copy = statusCopyFor(session?.status ?? null, state.webRtc);
+  const transportReady = session?.transport?.status === "Ready";
+  const sharingReady = session?.status === "Connected" && session.permission === "Approved" && !session.reconciliationRequired &&
+    transportReady && state.webRtc === "connected" && state.signalR === "transport_connected";
+  const copy = statusCopyFor(session?.status ?? null, state.webRtc, state.signalR, transportReady, sharingReady, session?.recovery?.status ?? null);
 
-  async function run(kind: "refresh" | "reconnect" | "close") {
+  const retryAvailable = session?.status === "Connected" && session.permission === "Approved" && !session.reconciliationRequired &&
+    (session.recovery?.status === "Active" && session.recovery.purpose === "Transport" || session.recoveryRetryEligible === true);
+  async function run(kind: "refresh" | "reconnect" | "retry" | "close") {
     if (working) return;
     setWorking(kind);
     try {
       if (kind === "refresh") await refreshStatus();
       else if (kind === "reconnect") await reconnectRealtime();
+      else if (kind === "retry") await onRetryConnection?.();
       else await close();
     }
     finally { setWorking(null); }
@@ -54,6 +60,9 @@ export function SessionStatusPanel({ state }: { state: SessionState }) {
           <p className="mt-3 text-sm leading-6 text-amber-900">Live updates are unavailable. This does not confirm peer connectivity or invalidate the session.</p>
           <button type="button" onClick={() => void run("reconnect")} disabled={working !== null} className="mt-4 min-h-11 rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-60">{working === "reconnect" ? "Reconnecting…" : "Reconnect live updates"}</button>
         </> : null}
+        {needsLocalRecovery && retryAvailable ? <button type="button" onClick={() => void run("retry")} disabled={working !== null}
+          className="mt-4 min-h-11 rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-60">
+          {working === "retry" ? "Retrying connection…" : "Retry connection"}</button> : null}
         <button type="button" onClick={() => void run("refresh")} disabled={working !== null || state.pendingOperations.length > 0} className="ml-3 mt-4 min-h-11 rounded-lg px-3 py-2 font-semibold text-blue-800 underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-60">Refresh status</button>
         {canEndHealthySession ? <button type="button" onClick={() => void run("close")} disabled={working !== null || state.pendingOperations.length > 0} className="ml-3 mt-4 min-h-11 rounded-lg bg-red-700 px-4 py-2 font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700 disabled:opacity-60">{working === "close" ? "Ending session…" : "End session"}</button> : null}
       </>}
@@ -73,18 +82,29 @@ function signalRDescription(status: SessionState["signalR"]): string {
   switch (status) {
     case "not_started": return "Not started";
     case "connecting": return "Connecting";
+    case "recovery_in_progress": return "Connecting";
+    case "recovery_exhausted": return "Unavailable";
     case "transport_connected": return "Live updates connected; peer connectivity is separate";
     case "disconnected": return "Disconnected";
     case "failed": return "Unavailable";
   }
 }
 
-function statusCopyFor(status: SessionStatus | null, webRtc: SessionState["webRtc"]): { title: string; detail: string } | null {
+function statusCopyFor(status: SessionStatus | null, webRtc: SessionState["webRtc"], signalR: SessionState["signalR"],
+  transportReady: boolean, sharingReady: boolean, recoveryStatus: RecoveryCycleStatusResponse["status"] | null): { title: string; detail: string } | null {
   switch (status) {
     case "Connecting": return statusCopy.Connecting;
-    case "Connected": return webRtc !== "connected"
-      ? { title: "Session reported connected", detail: "The server records both readiness reports, but this browser does not currently have a healthy peer connection." }
-      : statusCopy.Connected;
+    case "Connected": return sharingReady
+      ? { title: "Connected — Ready to share", detail: "Your session and peer connection are ready." }
+      : recoveryStatus === "Active" || signalR === "recovery_in_progress"
+        ? { title: "Reconnecting…", detail: "Your session is still active while automatic recovery continues." }
+        : webRtc === "temporarily_interrupted" || webRtc === "failed"
+          ? { title: "Connection interrupted", detail: "Automatic recovery could not restore the connection. Your session remains active." }
+          : signalR !== "transport_connected"
+            ? { title: "Control connection unavailable", detail: "Your session remains active. Live updates are unavailable, so sharing is paused." }
+            : transportReady && webRtc === "connected"
+            ? { title: "Connection restored", detail: "The peer connection is ready; confirming the live control connection before sharing." }
+            : { title: "Reconnecting…", detail: "Your session is still active while the connection is checked." };
     case "Closed": return statusCopy.Closed;
     case "Expired": return statusCopy.Expired;
     case "Failed": return statusCopy.Failed;

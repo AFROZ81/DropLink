@@ -3,8 +3,10 @@ import {
   type CreateSessionResponse,
   type JoinSessionResponse,
   type SessionStatusResponse,
+  type RecoveryOperationResponse,
   sessionStatuses,
 } from "../model/sessionContracts";
+import { isCanonicalGuid, isCanonicalSessionCounter, isRecoveryCycle, isRecoveryOperationResponse, isSessionTransport, isSafeRevision } from "../model/recoveryContracts";
 import {
   isSessionApiErrorCode,
   SessionApiError,
@@ -53,8 +55,52 @@ export function closeSession(sessionId: string, credential: string, options?: Se
   return lifecycleStatus(sessionId, credential, "close", options);
 }
 
-export function requestConnectionTicket(sessionId: string, credential: string, options?: SessionRequestOptions): Promise<ConnectionTicketResponse> {
-  return protectedRequest(sessionId, credential, "POST", "connection-ticket", 200, isTicketResponse, undefined, options);
+export function requestConnectionTicket(sessionId: string, credential: string, options?: SessionRequestOptions, recoveryCycleId?: string): Promise<ConnectionTicketResponse> {
+  if (recoveryCycleId !== undefined && !isCanonicalGuid(recoveryCycleId)) throw new SessionApiError("invalid_request");
+  const suffix = recoveryCycleId === undefined ? "connection-ticket" : `connection-ticket?recoveryCycleId=${encodeURIComponent(recoveryCycleId)}`;
+  return protectedRequest(sessionId, credential, "POST", suffix, 200, isTicketResponse, undefined, options);
+}
+
+export interface RecoveryCommandRequest {
+  requestId: string;
+  operation: "startSignalROnly" | "startTransport" | "requestReplacementNegotiation";
+  expectedSessionRevision: number;
+  recoveryCycleId: string | null;
+  negotiationEpoch: string;
+  readinessGeneration: string;
+}
+
+export interface RecoveryReadinessRequest {
+  requestId: string;
+  report: "transportLost" | "participantReady";
+  expectedSessionRevision: number;
+  recoveryCycleId: string;
+  negotiationEpoch: string;
+  readinessGeneration: string;
+}
+
+export function executeRecoveryCommand(sessionId: string, credential: string, requestBody: RecoveryCommandRequest, options?: SessionRequestOptions): Promise<RecoveryOperationResponse> {
+  if (!isRecoveryCommandRequest(requestBody)) throw new SessionApiError("invalid_request");
+  return protectedRequest(sessionId, credential, "POST", "recovery", 200, isRecoveryOperationResponse, requestBody, options);
+}
+
+export function reportRecoveryReadiness(sessionId: string, credential: string, requestBody: RecoveryReadinessRequest, options?: SessionRequestOptions): Promise<RecoveryOperationResponse> {
+  if (!isRecoveryReadinessRequest(requestBody)) throw new SessionApiError("invalid_request");
+  return protectedRequest(sessionId, credential, "POST", "recovery/readiness", 200, isRecoveryOperationResponse, requestBody, options);
+}
+
+function isRecoveryCommandRequest(value: unknown): value is RecoveryCommandRequest {
+  return isRecord(value) && isCanonicalGuid(value.requestId) &&
+    (value.operation === "startSignalROnly" || value.operation === "startTransport" || value.operation === "requestReplacementNegotiation") &&
+    isSafeRevision(value.expectedSessionRevision) && (value.recoveryCycleId === null || isCanonicalGuid(value.recoveryCycleId)) &&
+    isCanonicalSessionCounter(value.negotiationEpoch) && isCanonicalSessionCounter(value.readinessGeneration) &&
+    !(value.operation === "requestReplacementNegotiation" && value.recoveryCycleId === null);
+}
+
+function isRecoveryReadinessRequest(value: unknown): value is RecoveryReadinessRequest {
+  return isRecord(value) && isCanonicalGuid(value.requestId) && (value.report === "transportLost" || value.report === "participantReady") &&
+    isSafeRevision(value.expectedSessionRevision) && isCanonicalGuid(value.recoveryCycleId) &&
+    isCanonicalSessionCounter(value.negotiationEpoch) && isCanonicalSessionCounter(value.readinessGeneration);
 }
 
 function lifecycleWithPending(sessionId: string, credential: string, action: "approve" | "reject", pendingParticipantId: string, options?: SessionRequestOptions): Promise<SessionStatusResponse> {
@@ -160,7 +206,9 @@ function isStatusResponse(value: unknown): value is SessionStatusResponse {
   return isRecord(value) && isGuid(value.sessionId) && isSessionStatus(value.status) && isGuid(value.participantId) &&
     (value.role === "Creator" || value.role === "Joiner") && (value.permission === "Pending" || value.permission === "Approved") &&
     isDate(value.createdAt) && typeof value.revision === "number" && Number.isSafeInteger(value.revision) && value.revision >= 0 &&
-    (value.pendingParticipantId === null || isGuid(value.pendingParticipantId));
+    (value.pendingParticipantId === null || isGuid(value.pendingParticipantId)) &&
+    (value.transport === null || isSessionTransport(value.transport)) &&
+    (value.recovery === null || isRecoveryCycle(value.recovery)) && typeof value.recoveryRetryEligible === "boolean";
 }
 function isTicketResponse(value: unknown): value is ConnectionTicketResponse {
   return isRecord(value) && isCredential(value.ticket) && isDate(value.expiresAt);

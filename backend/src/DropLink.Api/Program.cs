@@ -26,7 +26,8 @@ builder.Services.AddSingleton(sp => SignalRConnectionOptions.FromConfiguration(
 builder.Services.AddSingleton<IConnectionTicketStore>(sp => new InMemoryConnectionTicketStore(
     sp.GetRequiredService<SignalRConnectionOptions>().MaximumConnections,
     sp.GetRequiredService<TimeProvider>(),
-    sp.GetRequiredService<ISessionManager>()));
+    sp.GetRequiredService<ISessionManager>(),
+    sp.GetRequiredService<SessionSynchronization>()));
 builder.Services.AddSingleton(sp => new ParticipantConnectionRegistry(
     sp.GetRequiredService<SignalRConnectionOptions>().MaximumConnections));
 builder.Services.AddSingleton<SessionSignalingRelay>();

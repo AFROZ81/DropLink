@@ -115,10 +115,17 @@ public sealed class SessionNotificationTests
         using var approval = await ReceiveEvent(joinerSocket, "PairingApproved");
         using var creatorConnecting = await ReceiveEvent(creatorSocket, "SessionStateChanged");
         using var joinerConnecting = await ReceiveEvent(joinerSocket, "SessionStateChanged");
+        using var creatorNegotiation = await ReceiveEvent(creatorSocket, "TransportStateChanged");
+        using var joinerNegotiation = await ReceiveEvent(joinerSocket, "TransportStateChanged");
+        Assert.Equal("Creator", creatorNegotiation.RootElement.GetProperty("arguments")[0].GetProperty("authorizedNegotiationInitiator").GetString());
+        Assert.Equal(creatorNegotiation.RootElement.GetProperty("arguments")[0].GetProperty("revision").GetInt64(),
+            joinerNegotiation.RootElement.GetProperty("arguments")[0].GetProperty("revision").GetInt64());
 
         using var creatorConnected = await Lifecycle(http, creator, "connected", null);
         using var creatorConnectState = await ReceiveEvent(creatorSocket, "SessionStateChanged");
         using var joinerConnectState = await ReceiveEvent(joinerSocket, "SessionStateChanged");
+        using var creatorConnectTransport = await ReceiveEvent(creatorSocket, "TransportStateChanged");
+        using var joinerConnectTransport = await ReceiveEvent(joinerSocket, "TransportStateChanged");
         using var duplicateCreatorReport = await Lifecycle(http, creator, "connected", null);
         Assert.Equal(HttpStatusCode.OK, duplicateCreatorReport.StatusCode);
         await AssertNoEvent(creatorSocket);
@@ -126,6 +133,8 @@ public sealed class SessionNotificationTests
         using var joinerConnected = await Lifecycle(http, joiner, "connected", null);
         using var creatorFinalState = await ReceiveEvent(creatorSocket, "SessionStateChanged");
         using var joinerFinalState = await ReceiveEvent(joinerSocket, "SessionStateChanged");
+        using var creatorFinalTransport = await ReceiveEvent(creatorSocket, "TransportStateChanged");
+        using var joinerFinalTransport = await ReceiveEvent(joinerSocket, "TransportStateChanged");
         var creatorRevision = creatorFinalState.RootElement.GetProperty("arguments")[0].GetProperty("revision").GetInt64();
         var joinerRevision = joinerFinalState.RootElement.GetProperty("arguments")[0].GetProperty("revision").GetInt64();
         Assert.Equal(creatorRevision, joinerRevision);

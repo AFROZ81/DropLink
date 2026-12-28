@@ -6,7 +6,7 @@ import type { SessionSignalingConsumer } from "../../session/state/useSession";
 import type { TransferAuthorizationCapability } from "../../transfer/state/transferCoordinator";
 import type { TransferControlMessage } from "../../transfer/protocol/transferControlMessages";
 
-let identity: WebRtcSessionIdentity = { sessionId: "11111111-1111-4111-8111-111111111111", participantId: "22222222-2222-4222-8222-222222222222", role: "Creator", generation: 3, ownershipScope: {} };
+let identity: WebRtcSessionIdentity = { sessionId: "11111111-1111-4111-8111-111111111111", participantId: "22222222-2222-4222-8222-222222222222", role: "Creator", generation: 3, peerGeneration: 1, negotiationEpoch: "1", readinessGeneration: "1", ownershipScope: {} };
 const auth = { status: "Connecting", permission: "Approved", signalRReady: true };
 
 beforeEach(() => { identity = { ...identity, ownershipScope: {} }; });
@@ -55,7 +55,7 @@ function candidateObject(candidate = "candidate:1 1 UDP 2122260223 192.0.2.1 500
 }
 
 function remoteCandidate(overrides: Partial<Extract<SessionSignalingEvent, { event: "IceCandidateReceived" }>> = {}): Extract<SessionSignalingEvent, { event: "IceCandidateReceived" }> {
-  return { event: "IceCandidateReceived", sessionId: identity.sessionId, negotiationId, senderParticipantId: remoteParticipantId,
+  return { event: "IceCandidateReceived", sessionId: identity.sessionId, negotiationId, negotiationEpoch: identity.negotiationEpoch, senderParticipantId: remoteParticipantId,
     candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", sdpMid: "0", sdpMLineIndex: 0, ...overrides };
 }
 
@@ -101,8 +101,8 @@ function options(overrides: Record<string, unknown> = {}) {
 
 const negotiationId = "33333333-3333-4333-8333-333333333333";
 const remoteParticipantId = "44444444-4444-4444-8444-444444444444";
-const offer: OfferReceived = { sessionId: identity.sessionId, negotiationId, senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" };
-const answer: AnswerReceived = { sessionId: identity.sessionId, negotiationId, senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" };
+const offer: OfferReceived = { sessionId: identity.sessionId, negotiationId, negotiationEpoch: identity.negotiationEpoch, senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" };
+const answer: AnswerReceived = { sessionId: identity.sessionId, negotiationId, negotiationEpoch: identity.negotiationEpoch, senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" };
 const offerEvent: SessionSignalingEvent = { event: "OfferReceived", ...offer };
 const answerEvent: SessionSignalingEvent = { event: "AnswerReceived", ...answer };
 
@@ -165,6 +165,274 @@ function makeNegotiationController(
 }
 
 describe("WebRtcSessionController", () => {
+  const replacementAuthorization = { status: "Connected", permission: "Approved", signalRReady: true, replacement: {
+    cycleId: "55555555-5555-4555-8555-555555555555", revision: 9, epoch: "2", readinessGeneration: "3",
+    replacementDeadlineAt: "2099-01-01T00:01:00Z", overallDeadlineAt: "2099-01-01T00:02:00Z",
+  } };
+
+  it.each(["Creator", "Joiner"] as const)("starts one authorized replacement exchange for the %s", async (role) => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, role, generation: nextGeneration++, peerGeneration: 9, negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const onNegotiationStarted = vi.fn();
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity, authorization: replacementAuthorization,
+      callbacks: { onStatus: vi.fn(), onNegotiationStarted }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected replacement controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const first = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    const duplicate = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    expect(duplicate).toBe(first);
+    if (role === "Creator") {
+      await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+      expect(onNegotiationStarted).toHaveBeenCalledOnce();
+      expect(onNegotiationStarted).toHaveBeenCalledWith(negotiationId, "2");
+      expect(signaling.sentOffers).toEqual([expect.objectContaining({ sessionId: replacementIdentity.sessionId, negotiationId,
+        negotiationEpoch: "2" })]);
+      expect(peer.createOffer).toHaveBeenCalledOnce();
+      const channel = peer.createdChannels[0]; if (!channel) throw new Error("Expected ordered replacement DataChannel");
+      expect(channel.label).toBe("droplink-content-v1"); expect(channel.ordered).toBe(true);
+      channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange");
+      signaling.emit({ event: "AnswerReceived", sessionId: replacementIdentity.sessionId, negotiationId, negotiationEpoch: "2",
+        senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" });
+    } else {
+      expect(signaling.signaling.sendSignalingOffer).not.toHaveBeenCalled();
+      expect(peer.createOffer).not.toHaveBeenCalled();
+      signaling.emit({ event: "OfferReceived", sessionId: replacementIdentity.sessionId, negotiationId, negotiationEpoch: "2",
+        senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" });
+      expect(onNegotiationStarted).toHaveBeenCalledOnce();
+      expect(onNegotiationStarted).toHaveBeenCalledWith(negotiationId, "2");
+      await vi.waitFor(() => expect(signaling.signaling.sendSignalingAnswer).toHaveBeenCalledOnce());
+      expect(signaling.sentAnswers).toEqual([expect.objectContaining({ sessionId: replacementIdentity.sessionId, negotiationId,
+        negotiationEpoch: "2" })]);
+      const channel = new FakeDataChannel("droplink-content-v1", { protocol: "droplink.v1", ordered: true });
+      peer.emitDataChannel(channel); channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange");
+    }
+    await expect(first).resolves.toMatchObject({ succeeded: true, negotiationId });
+    await expect(created.controller.startInitialNegotiation(signaling.signaling)).resolves.toMatchObject({ succeeded: false, failure: "not_authorized" });
+    expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledTimes(role === "Creator" ? 1 : 0);
+    expect(signaling.signaling.sendSignalingAnswer).toHaveBeenCalledTimes(role === "Joiner" ? 1 : 0);
+    created.controller.dispose();
+  });
+
+  it("does not replay an ambiguous replacement offer when a matching answer proves relay delivery", async () => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, generation: nextGeneration++, peerGeneration: 9, negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity, authorization: replacementAuthorization,
+      createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected replacement controller creation");
+    let resolveOfferOutcome!: (value: SignalingInvocationOutcome) => void;
+    const offerOutcome = new Promise<SignalingInvocationOutcome>((resolve) => { resolveOfferOutcome = resolve; });
+    const signaling = makeSignaling(peer.steps, undefined, () => offerOutcome);
+    const negotiation = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0]; if (!channel) throw new Error("Expected replacement DataChannel");
+    channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange");
+    resolveOfferOutcome({ kind: "failed", reason: "timeout", ambiguous: true });
+    await Promise.resolve();
+    const receivedAnswer: SessionSignalingEvent = { event: "AnswerReceived", sessionId: replacementIdentity.sessionId, negotiationId, negotiationEpoch: "2",
+      senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" };
+    signaling.emit(receivedAnswer);
+    await Promise.resolve();
+    signaling.emit(receivedAnswer);
+    await vi.waitFor(() => expect(peer.steps).toContain("setRemote:answer"));
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true, negotiationId });
+    expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledTimes(1);
+    created.controller.dispose();
+  });
+
+  it.each([
+    ["native connection failure", "connection_failed"],
+    ["ICE failure", "ice_failed"],
+  ] as const)("reports established %s through the typed interruption boundary without fatal failure", async (label, reason) => {
+    expect(label).toBeTruthy();
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0];
+    if (!channel) throw new Error("Expected DataChannel");
+    channel.setState("open");
+    peer.connectionState = "connected";
+    peer.emit("connectionstatechange");
+    signaling.emit(answerEvent);
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    peer.connectionState = "failed";
+    if (reason === "ice_failed") peer.iceConnectionState = "failed";
+    peer.emit("connectionstatechange");
+    peer.emit("iceconnectionstatechange");
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+    expect(onEstablishedInterruption).toHaveBeenCalledWith(reason);
+    expect(onStatus).not.toHaveBeenCalledWith("failed");
+    expect(created.controller.isDisposed).toBe(false);
+    created.controller.dispose();
+  });
+
+  it("reports an established DataChannel error exactly once without fatal failure or premature disposal", async () => {
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0];
+    if (!channel) throw new Error("Expected DataChannel");
+    channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    channel.emitError(); channel.emitError();
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+    expect(onEstablishedInterruption).toHaveBeenCalledWith("data_channel_failed");
+    expect(onStatus).not.toHaveBeenCalledWith("failed");
+    expect(created.controller.isDisposed).toBe(false);
+    created.controller.dispose();
+    expect(created.controller.isDisposed).toBe(true);
+  });
+
+  it.each(["closing", "closed"] as const)("routes an established DataChannel %s event through the interruption boundary", async (state) => {
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0];
+    if (!channel) throw new Error("Expected DataChannel");
+    channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    channel.setState(state);
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+    expect(onEstablishedInterruption).toHaveBeenCalledWith("data_channel_failed");
+    expect(onStatus).not.toHaveBeenCalledWith("failed");
+    expect(created.controller.isDisposed).toBe(false);
+    created.controller.dispose();
+  });
+
+  it("coalesces overlapping native, ICE and DataChannel failures", async () => {
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0];
+    if (!channel) throw new Error("Expected DataChannel");
+    channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    peer.connectionState = "failed"; peer.iceConnectionState = "failed";
+    peer.emit("connectionstatechange"); peer.emit("iceconnectionstatechange"); channel.emitError();
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+    expect(onStatus).not.toHaveBeenCalledWith("failed");
+    expect(created.controller.isDisposed).toBe(false);
+    created.controller.dispose();
+  });
+
+  it("reports grace expiry through the typed boundary without legacy fatal handling", async () => {
+    vi.useFakeTimers();
+    try {
+      let now = 101;
+      const peer = new FakePeerConnection();
+      const onStatus = vi.fn();
+      const onEstablishedInterruption = vi.fn();
+      const created = WebRtcSessionController.create(options({ clock: { now: () => now }, callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+      if (!created.created) throw new Error("Expected controller creation");
+      const signaling = makeSignaling(peer.steps);
+      const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+      await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+      const channel = peer.createdChannels[0];
+      if (!channel) throw new Error("Expected DataChannel");
+      channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+      await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+      peer.connectionState = "disconnected"; peer.emit("connectionstatechange");
+      expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+      now += WEBRTC_LOCAL_INTERRUPTION_GRACE_MS;
+      await vi.advanceTimersByTimeAsync(WEBRTC_LOCAL_INTERRUPTION_GRACE_MS);
+      expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+      expect(onEstablishedInterruption).toHaveBeenLastCalledWith("connection_failed");
+      expect(onStatus).not.toHaveBeenCalledWith("failed");
+      expect(created.controller.isDisposed).toBe(false);
+      expect(peer.close).not.toHaveBeenCalled();
+      created.controller.dispose();
+      expect(peer.close).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("preserves initial negotiation failure as terminal even when interruption callback is enabled", async () => {
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    peer.createOffer.mockRejectedValueOnce(new Error("synthetic offer failure"));
+    const result = await created.controller.startInitialNegotiation(makeSignaling(peer.steps).signaling);
+    expect(result).toMatchObject({ succeeded: false, failure: "browser_operation_failed" });
+    expect(created.controller.isDisposed).toBe(true);
+    expect(onStatus).toHaveBeenCalledWith("failed");
+    expect(onEstablishedInterruption).not.toHaveBeenCalled();
+    expect(peer.close).toHaveBeenCalledOnce();
+  });
+
+  it("ignores captured obsolete peer and DataChannel callbacks after deterministic idempotent disposal", async () => {
+    vi.useFakeTimers();
+    try {
+      const peer = new FakePeerConnection();
+      const onStatus = vi.fn();
+      const onEstablishedInterruption = vi.fn();
+      const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+      if (!created.created) throw new Error("Expected controller creation");
+      const signaling = makeSignaling(peer.steps);
+      const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+      await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+      const channel = peer.createdChannels[0];
+      if (!channel) throw new Error("Expected DataChannel");
+      channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+      await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+
+      const stalePeerHandlers = [...(peer.handlers.get("connectionstatechange") ?? []), ...(peer.handlers.get("iceconnectionstatechange") ?? [])];
+      const staleChannelHandlers = [...(channel.handlers.get("statechange") ?? []), ...(channel.handlers.get("error") ?? [])];
+      const peerHandlersBefore = peer.handlers.get("connectionstatechange")?.size ?? 0;
+      const channelHandlersBefore = channel.handlers.get("error")?.size ?? 0;
+      created.controller.dispose();
+      created.controller.dispose();
+      expect(created.controller.isDisposed).toBe(true);
+      expect(peer.close).toHaveBeenCalledOnce();
+      expect(channel.close).toHaveBeenCalledOnce();
+      expect(peer.handlers.get("connectionstatechange")?.size ?? 0).toBeLessThan(peerHandlersBefore);
+      expect(channel.handlers.get("error")?.size ?? 0).toBeLessThan(channelHandlersBefore);
+
+      peer.connectionState = "failed"; peer.iceConnectionState = "failed";
+      for (const handler of stalePeerHandlers) handler(new Event("connectionstatechange"));
+      channel.readyState = "closed";
+      for (const handler of staleChannelHandlers) handler(new Event("error"));
+      await vi.advanceTimersByTimeAsync(WEBRTC_LOCAL_INTERRUPTION_GRACE_MS + 1);
+      expect(onEstablishedInterruption).not.toHaveBeenCalled();
+      expect(onStatus).not.toHaveBeenCalledWith("failed");
+      expect(peer.close).toHaveBeenCalledOnce();
+      expect(channel.close).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("intentional disposal before interruption does not invoke recovery or legacy fatal handling", async () => {
+    const peer = new FakePeerConnection();
+    const onStatus = vi.fn();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus, onEstablishedInterruption } }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    created.controller.dispose();
+    expect(onEstablishedInterruption).not.toHaveBeenCalled();
+    expect(onStatus).not.toHaveBeenCalledWith("failed");
+    expect(peer.close).toHaveBeenCalledOnce();
+    created.controller.dispose();
+    expect(peer.close).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [{ status: "WaitingForPeer", permission: "Approved", signalRReady: true }],
     [{ status: "AwaitingApproval", permission: "Pending", signalRReady: true }],
@@ -174,6 +442,50 @@ describe("WebRtcSessionController", () => {
     const factory = { create: vi.fn(() => { throw new Error("must not construct"); }) } as unknown as WebRtcPeerConnectionFactory;
     expect(WebRtcSessionController.create(options({ authorization }), factory)).toEqual({ created: false, failure: "not_authorized" });
     expect(factory.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["Creator", "Joiner"] as const)("allows the %s to prepare a Connected replacement peer without starting SDP", (role) => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, role, generation: nextGeneration++, peerGeneration: 9, negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const replacement = { cycleId: "55555555-5555-4555-8555-555555555555", revision: 9, epoch: "2", readinessGeneration: "3",
+      replacementDeadlineAt: "2099-01-01T00:01:00Z", overallDeadlineAt: "2099-01-01T00:02:00Z" };
+    const factory = makeFactory(peer);
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity,
+      authorization: { status: "Connected", permission: "Approved", signalRReady: false, replacement } }), factory);
+    expect(created.created).toBe(true);
+    expect(peer.createOffer).not.toHaveBeenCalled();
+    expect(peer.createDataChannel).not.toHaveBeenCalled();
+    if (created.created) created.controller.dispose();
+  });
+
+  it("rejects a replacement peer when its epoch, generation or deadline does not match", () => {
+    const factory = { create: vi.fn(() => { throw new Error("must not construct"); }) } as unknown as WebRtcPeerConnectionFactory;
+    const replacement = { cycleId: "55555555-5555-4555-8555-555555555555", revision: 9, epoch: "2", readinessGeneration: "3",
+      replacementDeadlineAt: "2000-01-01T00:00:00Z", overallDeadlineAt: "2099-01-01T00:02:00Z" };
+    expect(WebRtcSessionController.create(options({ authorization: { status: "Connected", permission: "Approved", signalRReady: true, replacement } }), factory))
+      .toEqual({ created: false, failure: "not_authorized" });
+    expect(factory.create).not.toHaveBeenCalled();
+  });
+
+  it("resets the interruption latch only after matching authoritative recovery acknowledgement", async () => {
+    const peer = new FakePeerConnection();
+    const onEstablishedInterruption = vi.fn();
+    const created = WebRtcSessionController.create(options({ callbacks: { onStatus: vi.fn(), onEstablishedInterruption }, createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected controller creation");
+    const signaling = makeSignaling(peer.steps);
+    const negotiation = created.controller.startInitialNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    const channel = peer.createdChannels[0]; if (!channel) throw new Error("Expected DataChannel");
+    channel.setState("open"); peer.connectionState = "connected"; peer.emit("connectionstatechange"); signaling.emit(answerEvent);
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true });
+    peer.connectionState = "disconnected"; peer.emit("connectionstatechange");
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(1);
+    expect(created.controller.acknowledgeAuthoritativeRecovery("2", "3")).toBe(false);
+    peer.connectionState = "connected"; peer.emit("connectionstatechange");
+    expect(created.controller.acknowledgeAuthoritativeRecovery(identity.negotiationEpoch, "3")).toBe(true);
+    peer.connectionState = "disconnected"; peer.emit("connectionstatechange");
+    expect(onEstablishedInterruption).toHaveBeenCalledTimes(2);
+    created.controller.dispose();
   });
 
   it("owns one connection per identity and suppresses duplicate initialization", () => {
@@ -305,7 +617,7 @@ describe("WebRtcSessionController", () => {
     expect(peer.steps.indexOf("createOffer")).toBeLessThan(peer.steps.indexOf("setLocal:offer"));
     expect(peer.steps.indexOf("setLocal:offer")).toBeLessThan(peer.steps.indexOf("sendOffer"));
     expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledWith(
-      { sessionId: identity.sessionId, negotiationId, sdp: "v=0\r\n" },
+      { sessionId: identity.sessionId, negotiationId, negotiationEpoch: identity.negotiationEpoch, sdp: "v=0\r\n" },
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
     );
     expect(peer.createDataChannel).toHaveBeenCalledWith("droplink-content-v1", { protocol: "droplink.v1", ordered: true });
@@ -364,6 +676,7 @@ describe("WebRtcSessionController", () => {
   it.each([
     ["self-originated", { ...answerEvent, senderParticipantId: identity.participantId }],
     ["stale negotiation", { ...answerEvent, negotiationId: "77777777-7777-4777-8777-777777777777" }],
+    ["stale backend epoch", { ...answerEvent, negotiationEpoch: "2" }],
   ] as const)("rejects a %s answer", async (_caseName, invalidAnswer) => {
     const peer = new FakePeerConnection();
     const controller = makeNegotiationController("Creator", peer);
@@ -406,7 +719,7 @@ describe("WebRtcSessionController", () => {
     expect(peer.steps.indexOf("createAnswer")).toBeLessThan(peer.steps.indexOf("setLocal:answer"));
     expect(peer.steps.indexOf("setLocal:answer")).toBeLessThan(peer.steps.indexOf("sendAnswer"));
     expect(signaling.signaling.sendSignalingAnswer).toHaveBeenCalledWith(
-      { sessionId: identity.sessionId, negotiationId, sdp: "v=0\r\n" },
+      { sessionId: identity.sessionId, negotiationId, negotiationEpoch: identity.negotiationEpoch, sdp: "v=0\r\n" },
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
     );
     controllerResult.controller.dispose();

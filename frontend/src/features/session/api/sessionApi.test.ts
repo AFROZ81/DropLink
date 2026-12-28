@@ -3,6 +3,7 @@ import {
   approveParticipant,
   closeSession,
   createSession,
+  executeRecoveryCommand,
   getSessionStatus,
   joinSession,
   parseRetryAfter,
@@ -29,6 +30,9 @@ function statusBody(overrides: Record<string, unknown> = {}) {
     createdAt: "2026-12-15T10:00:00Z",
     revision: 4,
     pendingParticipantId: participantId,
+    transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false },
+    recovery: null,
+    recoveryRetryEligible: true,
     extra: "allowed",
     ...overrides,
   };
@@ -65,6 +69,35 @@ describe("session REST API", () => {
     expect(joinInit?.method).toBe("POST");
     expect(joinInit?.body).toBe(JSON.stringify({ pairingCode: "001027" }));
     expect(new Headers(joinInit?.headers).get("Content-Type")).toBe("application/json");
+  });
+
+  it("uses cycle-bound recovery endpoints with canonical counters and validates authoritative responses", async () => {
+    const cycleId = "33333333-3333-4333-8333-333333333333";
+    const requestId = "44444444-4444-4444-8444-444444444444";
+    const body = { requestId, operation: "startSignalROnly" as const, expectedSessionRevision: 9, recoveryCycleId: null, negotiationEpoch: "1", readinessGeneration: "2" };
+    fetchMock.mockResolvedValueOnce(jsonResponse({ requestId, sessionId, status: "Connected", revision: 10,
+      transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "2", participantReady: true },
+      recovery: { cycleId, purpose: "SignalROnly", status: "Active", startedAt: "2026-12-15T10:00:00Z", deadlineAt: "2026-12-15T10:02:00Z",
+        passiveDeadlineAt: "2026-12-15T10:00:30Z", replacementDeadlineAt: null, replacementUsed: false, replacementEligible: false,
+        participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: true, authorizedNegotiationInitiator: null }, replay: false }));
+    await expect(executeRecoveryCommand(sessionId, credential, body)).resolves.toMatchObject({ recovery: { cycleId, status: "Active" }, replay: false });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/sessions/${sessionId}/recovery`);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual(body);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ticket: credential, expiresAt: "2026-12-15T10:00:30Z" }));
+    await requestConnectionTicket(sessionId, credential, undefined, cycleId);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(`/api/sessions/${sessionId}/connection-ticket?recoveryCycleId=${cycleId}`);
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get("Authorization")).toBe(`Bearer ${credential}`);
+  });
+
+  it("rejects noncanonical recovery counters and malformed authoritative recovery responses", async () => {
+    expect(() => executeRecoveryCommand(sessionId, credential, { requestId: "44444444-4444-4444-8444-444444444444",
+      operation: "startSignalROnly", expectedSessionRevision: 1, recoveryCycleId: null, negotiationEpoch: "01", readinessGeneration: "1" })).toThrow();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ requestId: "44444444-4444-4444-8444-444444444444", sessionId, status: "Connected", revision: 2,
+      transport: { status: "Ready", negotiationEpoch: "01", readinessGeneration: "1", participantReady: true }, recovery: null, replay: false }));
+    await expect(executeRecoveryCommand(sessionId, credential, { requestId: "44444444-4444-4444-8444-444444444444",
+      operation: "startSignalROnly", expectedSessionRevision: 1, recoveryCycleId: null, negotiationEpoch: "1", readinessGeneration: "1" }))
+      .rejects.toMatchObject({ kind: "unexpected_response" });
   });
 
   it.each([

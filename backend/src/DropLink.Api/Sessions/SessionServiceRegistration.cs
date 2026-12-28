@@ -40,6 +40,7 @@ public static class SessionServiceRegistration
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<IPairingCodeGenerator, CryptographicPairingCodeGenerator>();
         services.AddSingleton<ICredentialService, CryptographicCredentialService>();
+        services.AddSingleton<SessionSynchronization>();
         services.AddSingleton<InMemorySessionManager>();
         services.AddSingleton<ISessionManager>(sp => sp.GetRequiredService<InMemorySessionManager>());
         services.AddSingleton(new SessionCleanupOptions(cleanup));

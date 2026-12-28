@@ -107,6 +107,9 @@ describe("App", () => {
       createdAt: new Date().toISOString(),
       revision: 1,
       pendingParticipantId: null,
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false },
+      recovery: null,
+      recoveryRetryEligible: true,
     };
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const responseStatuses: number[] = [];
@@ -153,7 +156,8 @@ describe("App", () => {
 
   it("routes an authoritative creator pairing request to approval and then connection status", async () => {
     statusPayload = { sessionId, participantId, role: "Creator", permission: "Approved", status: "AwaitingApproval",
-      createdAt: "2030-01-01T00:00:00Z", revision: 2, pendingParticipantId };
+      createdAt: "2030-01-01T00:00:00Z", revision: 2, pendingParticipantId,
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false }, recovery: null, recoveryRetryEligible: true };
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input); calls.push({ url, init });

@@ -19,7 +19,7 @@ import { PairingFragmentConsumer } from "./features/session/pairing/pairingUrl";
 const pairingFragmentConsumer = new PairingFragmentConsumer();
 
 function SessionExperience() {
-  const { state, completedFileOwner } = useSession();
+  const { state, completedFileOwner, retryConnection } = useSession();
   const [initialPairing] = useState(() => state.session === null
     ? { code: pairingFragmentConsumer.consume(window.location, window.history), generation: state.generation }
     : null);
@@ -50,7 +50,7 @@ function SessionExperience() {
       {creatorApproval && session?.pendingParticipantId ? <PeerApproval key={session.pendingParticipantId}
         expectedParticipantId={session.pendingParticipantId} isCurrentRequest={creatorApproval}
         signalR={state.signalR} operationPending={state.pendingOperations.length > 0} /> : null}
-      {session !== null && !creatorWaiting && !joinerWaiting && !creatorApproval ? <SessionStatusPanel state={state} /> : null}
+      {session !== null && !creatorWaiting && !joinerWaiting && !creatorApproval ? <SessionStatusPanel state={state} onRetryConnection={retryConnection} /> : null}
       {session?.status === "Connected" && session.permission === "Approved" ? <TransferPanel /> : null}
       {completedFileOwner ? <CompletedFilePanel owner={completedFileOwner} /> : null}
     </>
