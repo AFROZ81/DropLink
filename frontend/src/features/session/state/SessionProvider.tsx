@@ -83,6 +83,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const recoveryCoordinator = useRef<SignalRRecoveryCoordinator | null>(null);
   if (recoveryCoordinator.current === null) recoveryCoordinator.current = new SignalRRecoveryCoordinator();
   const recoveryRunner = useRef<(key: string) => Promise<SignalRRecoveryResult>>(() => Promise.resolve({ kind: "exhausted", reason: "owner_changed", cycleId: null, attempts: 0 }));
+  const foregroundRecoveryRunner = useRef<(key: string) => void>(() => undefined);
   const realtimeSerial = useRef(0);
   const realtimeSessionKey = useRef<string | null>(null);
   const lastRealtimeRevision = useRef(0);
@@ -372,25 +373,35 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!lifecycleSessionKey) return;
     let activeListener = true;
+    let wasBackgrounded = document.visibilityState !== "visible";
+    const markBackgrounded = () => { if (activeListener) wasBackgrounded = true; };
     const reconcileForeground = () => {
-      if (!activeListener || document.visibilityState !== "visible") return;
+      if (!activeListener) return;
+      if (document.visibilityState !== "visible") { wasBackgrounded = true; return; }
+      const resumedFromBackground = wasBackgrounded;
+      wasBackgrounded = false;
       const current = stateRef.current;
       if (!current.session || realtimeKey(current.generation, current.session.sessionId, current.session.participantId) !== lifecycleSessionKey ||
           current.session.status !== "Connected" || current.session.permission !== "Approved") return;
       queueRealtimeReconciliation(null, true);
       realtimeClient.current?.reconcileReplacementPeerReadiness();
-      // Join only a workflow already in progress; foreground restoration cannot
-      // restart a completed or exhausted SignalR recovery cycle.
       if (current.signalR === "recovery_in_progress") void recoveryRunner.current(lifecycleSessionKey);
+      // One real background-to-foreground transition may request recovery. The
+      // existing retry path reconciles backend eligibility and owns all limits.
+      if (resumedFromBackground) foregroundRecoveryRunner.current(lifecycleSessionKey);
     };
     document.addEventListener("visibilitychange", reconcileForeground);
     window.addEventListener("pageshow", reconcileForeground);
     window.addEventListener("focus", reconcileForeground);
+    window.addEventListener("blur", markBackgrounded);
+    window.addEventListener("pagehide", markBackgrounded);
     return () => {
       activeListener = false;
       document.removeEventListener("visibilitychange", reconcileForeground);
       window.removeEventListener("pageshow", reconcileForeground);
       window.removeEventListener("focus", reconcileForeground);
+      window.removeEventListener("blur", markBackgrounded);
+      window.removeEventListener("pagehide", markBackgrounded);
     };
   }, [lifecycleSessionKey, queueRealtimeReconciliation]);
 
@@ -1683,6 +1694,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
       const peer = webRtcOwner.current;
       if (peer?.sessionOwner === logicalOwner && logicalOwner.currentPeerToken === peer.token && !peer.controller.isDisposed) {
+        if (peer.replacementCycleId !== null && fresh.recovery?.status === "Active" && fresh.recovery.purpose === "Transport" &&
+            fresh.recovery.cycleId === peer.replacementCycleId && fresh.recovery.replacementUsed &&
+            fresh.recovery.authorizedNegotiationInitiator === "Creator" && fresh.transport.status === "Negotiating" &&
+            fresh.transport.negotiationEpoch === peer.identity.negotiationEpoch &&
+            fresh.transport.readinessGeneration === peer.identity.readinessGeneration && fresh.recovery.replacementDeadlineAt &&
+            Date.now() < Date.parse(fresh.recovery.replacementDeadlineAt) && Date.now() < Date.parse(fresh.recovery.deadlineAt))
+          return true;
         if (fresh.transport.status === "Ready" && peer.controller.isLocallyReady && stateRef.current.signalR === "transport_connected") return true;
         await startWebRtcRecoveryRef.current(logicalOwner, peer, recoveryIdentityFor(peer), true);
         return true;
@@ -1715,6 +1733,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     manualWebRtcRecovery.current = { key: logicalOwner.key, promise };
     return promise;
   }, [clearSensitiveSession, createPeerlessRecoveryDependencies, dispatch]);
+
+  useEffect(() => {
+    foregroundRecoveryRunner.current = (key) => {
+      const logicalOwner = webRtcSessionOwner.current;
+      if (!logicalOwner || logicalOwner.key !== key || logicalOwner.disposed) return;
+      const peerBeforeResume = webRtcOwner.current;
+      void retryConnection().then(() => {
+        // A workflow already in flight during suspension may settle as exhausted
+        // and retire its peer. Make one fresh, backend-gated peerless attempt on
+        // this same foreground transition; never loop or reuse the old peer.
+        if (peerBeforeResume && webRtcSessionOwner.current === logicalOwner && !logicalOwner.disposed && !webRtcOwner.current)
+          void retryConnection();
+      });
+    };
+  }, [retryConnection]);
 
   const dismissOutcome = useCallback(() => {
     dispatch({ type: "outcomeDismissed", generation: generationRef.current });

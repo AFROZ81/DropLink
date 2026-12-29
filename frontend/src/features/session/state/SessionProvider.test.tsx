@@ -539,7 +539,7 @@ describe("SessionProvider", () => {
     expect(webRtcMock.lifecycle.filter((event) => event === "dispose:1")).toHaveLength(1);
   });
 
-  it("uses explicit peerless Retry connection to create one backend-authorized replacement after the old peer is retired", async () => {
+  it("retires an exhausted peer on foreground, then uses one eligible retry and coalesces explicit Retry", async () => {
     const documentAdd = vi.spyOn(document, "addEventListener");
     const documentRemove = vi.spyOn(document, "removeEventListener");
     const windowAdd = vi.spyOn(window, "addEventListener");
@@ -638,22 +638,29 @@ describe("SessionProvider", () => {
     expect(result.current.state.session?.status).toBe("Connected");
 
     authoritative = status({ status: "Connected", revision: 5,
-      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: exhaustedCycle });
-    act(() => webRtcMock.interrupt[0]?.("connection_failed"));
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false },
+      recovery: exhaustedCycle, recoveryRetryEligible: false });
+    act(() => window.dispatchEvent(new Event("pageshow")));
     await waitFor(() => expect((webRtcMock.controllers[0] as { isDisposed: boolean }).isDisposed).toBe(true));
     expect(result.current.state.webRtc).toBe("temporarily_interrupted");
     expect(result.current.state.session?.status).toBe("Connected");
     expect(replacementRequests).toBe(0);
     expect(transportStarts).toBe(0);
+    expect(webRtcMock.lifecycle.filter((event) => event === "dispose:1")).toHaveLength(1);
 
     let firstRetry = false;
     let secondRetry = false;
+    authoritative = { ...authoritative, recoveryRetryEligible: true };
+    act(() => window.dispatchEvent(new Event("blur")));
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(2));
+    expect(transportStarts).toBe(1);
+    expect(replacementRequests).toBe(1);
     await act(async () => {
       const first = result.current.retryConnection?.() ?? Promise.resolve(false);
       const second = result.current.retryConnection?.() ?? Promise.resolve(false);
       [firstRetry, secondRetry] = await Promise.all([first, second]);
     });
-    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(2));
     expect(firstRetry).toBe(true);
     expect(secondRetry).toBe(true);
     expect(transportStarts).toBe(1);

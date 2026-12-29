@@ -1,7 +1,7 @@
 # Deployment and DevOps
 
 - **Revision:** 0.1
-- **Status:** Windows production packaging and Linux Docker packaging are implemented for local review. Render Free is the developer-selected hosting candidate; no Render resource has been created, and no public deployment or production readiness is claimed.
+- **Status:** Windows production packaging and Linux Docker packaging are implemented for local review. The developer reports the previously pushed recovery revision deployed to the existing Render Free service; current uncommitted D.10.5 changes are not deployed. Physical-device/cross-network acceptance, hosting-provider security evidence, capacity behavior, and unrestricted production readiness remain unverified; see the current D.10 recovery acceptance note and historical N.4 records below.
 
 ## 1. Deployment shape
 
@@ -59,9 +59,9 @@ Application logs can contain operational exceptions, but do not add credentials,
 
 ## 8. Hosting selection and open gates
 
-Render Free is the developer-selected hosting candidate, not a verified or provisioned host. N.3.4 local production acceptance (23/23) and N.4.2 environment acceptance (14/14) are developer-reported. The accepted N.4.1 assessment identified Free-instance capacity and sleep behavior, ephemeral in-memory session loss, bounded usage and log-retention limitations, and unresolved inbound proxy trust and provider logging questions. No Render resource has been created and no deployment has occurred. Use no paid services or trials; keep deployment manual and verify current plan terms and zero-cost safeguards before any future deployment.
+The developer reports the existing Render Free service is provisioned and serves the deployed recovery revision. Earlier N.3/N.4 statements below that describe Render as a candidate or say no deployment occurred are historical checkpoint records, not current status. The accepted N.4.1 assessment identified Free-instance capacity and sleep behavior, ephemeral in-memory session loss, bounded usage and log-retention limitations, and unresolved inbound proxy trust and provider logging questions. Use no paid services or trials; verify current plan terms and zero-cost safeguards before further hosting changes.
 
-TC-SEC-011 and TC-SEC-012 remain open. Before deployment, complete provider-specific configuration review, public HTTPS/WSS and trusted-origin verification, access/log privacy review, resource/capacity testing, backup/rollback rehearsal, physical-device and cross-network WebRTC checks, and browser PWA checks. Local HTTP/HTTPS artifact checks do not establish browser-level WebSocket, pairing, file/text/link transfer, QR origin, service-worker offline behavior or restart recovery. Restart intentionally invalidates in-memory sessions.
+TC-SEC-011 and TC-SEC-012 remain open. Remaining acceptance includes provider-specific configuration review, public HTTPS/WSS and trusted-origin verification, access/log privacy review, resource/capacity testing, rollback rehearsal, physical-device and cross-network WebRTC checks, and browser PWA checks. Local HTTP/HTTPS artifact checks do not establish browser-level WebSocket, pairing, file/text/link transfer, QR origin, service-worker offline behavior or restart recovery. Restart intentionally invalidates in-memory sessions.
 
 ### Manual browser acceptance after packaging
 
@@ -179,7 +179,7 @@ For the corrected scripts, PowerShell syntax parsing passed. The Windows packagi
 
 The cumulative unique automated application inventory is 786 tests; the separate unique packaging inventory is 21 tests; the combined unique inventory is 807. This combines relevant verified runs and is not one simultaneous run of 807 tests. Backend Debug/Release executions do not double the unique backend count. Manual browser groups, Docker acceptance groups, and 11 negative artifact checks are separate evidence and are not counted as automated tests.
 
-N.4.5 local implementation and verification are complete. Provider security clarification remains unresolved; public deployment is not authorized. Render ingress proxy ranges, header sanitization, forwarding topology and trusted hop count remain unverified. A non-`/0` CIDR is not inherently safe; every trusted range still requires provider confirmation. Infrastructure WebSocket ticket-query logging, tracing, retention and access remain unverified. Public HTTPS/WSS, edge redirects, deployed health behavior and deployed CSP remain unverified. Physical-device and cross-network WebRTC connectivity remain unverified; host-only ICE limitations persist. Free-tier resource, cold-start and lifecycle limitations remain. Hardened-container graceful-shutdown log evidence is incomplete. Keep `TC-SEC-011` and `TC-SEC-012` open; do not mark DropLink production-ready. N.4.6 GitHub deployment preparation is the next engineering activity. N.4.7 public Render deployment remains blocked pending security resolution and explicit developer authorization.
+At the N.4.5 checkpoint, provider security clarification was unresolved and public deployment was not authorized. Later N.4.7 work enabled managed-edge deployment and the developer reports deploying the recovery revision. Render ingress proxy ranges, header sanitization, forwarding topology and trusted hop count remain unverified. A non-`/0` CIDR is not inherently safe; every trusted range still requires provider confirmation. Infrastructure WebSocket ticket-query logging, tracing, retention and access remain unverified. Physical-device and cross-network WebRTC connectivity remain unverified; host-only ICE limitations persist. Free-tier resource, cold-start and lifecycle limitations remain. Hardened-container graceful-shutdown log evidence is incomplete. Keep `TC-SEC-011` and `TC-SEC-012` open; do not mark DropLink production-ready.
 
 ## 13. N.4.7.1C managed-edge hosting and verification mode
 
