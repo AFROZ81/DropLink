@@ -1224,6 +1224,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     clearSignalingHandoff();
     peerOwner.abort.abort();
     peerOwner.controller.dispose("failed");
+    transferCoordinator.bind({ reconcile: false });
     transferCoordinator.interruptTransport();
     sequentialFileQueue.pauseForTransportInterruption();
     transferAuthorizationCallback.current(null);
@@ -1467,6 +1468,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       oldPeer.abort.abort();
       oldPeer.controller.dispose("closed");
     }
+    // Retire the old DataChannel subscription before any replacement work can publish messages.
+    transferCoordinator.bind({ reconcile: false });
 
     const peerGeneration = ++logicalOwner.nextPeerGeneration;
     const token = {};
@@ -1545,6 +1548,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       controller: created.controller, abort, cleanupToken: null, replacementCycleId: authorization.cycle.cycleId, negotiationId: null };
     if (webRtcPeerReservation.current?.token === token) webRtcPeerReservation.current = null;
     webRtcOwner.current = newPeer;
+    // Peer ownership is ref-backed, so the state effect may not run when only the peer generation changes.
+    // Rebind explicitly to the new port; bind() is idempotent when the state effect later observes readiness.
+    transferCoordinator.bind({ reconcile: false });
     logicalOwner.recoveryCycleId = authorization.cycle.cycleId;
     logicalOwner.pendingInterruption = null;
     const actualIdentity = recoveryIdentityFor(newPeer);

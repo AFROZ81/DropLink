@@ -29,6 +29,156 @@ function retainSynthetic(owner: CompletedFileOwner, transferId: string, fileName
 afterEach(() => vi.unstubAllGlobals());
 
 describe("TransferCoordinator", () => {
+  it("moves its sole message subscription to the current DataChannel when peer ownership changes", async () => {
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
+    let peerGeneration = 1;
+    const makePort = () => {
+      const listeners = new Set<(message: DataChannelTransportMessage) => void>();
+      let subscribeCount = 0;
+      return { listeners, get subscribeCount() { return subscribeCount; }, limit: 16_440,
+      subscribe: (listener: (message: DataChannelTransportMessage) => void) => {
+        subscribeCount += 1;
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      sendControl: async () => ({ sent: true as const }), sendFrame: async () => ({ sent: true as const }) };
+    };
+    const oldPort = makePort();
+    let currentPort: ReturnType<typeof makePort> | null = oldPort;
+    let controlPlaneReady = true;
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response(reconciliation()));
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: status, peerGeneration, controlPlaneReady, localTransportReady: true }),
+      onSessionRevision: vi.fn(), getDataChannel: () => currentPort });
+
+    coordinator.bind();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(oldPort.listeners.size).toBe(1);
+
+    peerGeneration = 2;
+    currentPort = null;
+    coordinator.bind();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(oldPort.listeners.size).toBe(0);
+
+    const secondPort = makePort();
+    currentPort = secondPort;
+    coordinator.bind();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    coordinator.bind();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(secondPort.subscribeCount).toBe(1);
+    expect(secondPort.listeners.size).toBe(1);
+    controlPlaneReady = false;
+    coordinator.bind({ reconcile: false });
+    expect(secondPort.subscribeCount).toBe(1);
+    expect(secondPort.listeners.size).toBe(1);
+    controlPlaneReady = true;
+
+    peerGeneration = 3;
+    currentPort = makePort();
+    coordinator.bind();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+    expect(secondPort.listeners.size).toBe(0);
+    expect(currentPort.listeners.size).toBe(1);
+    coordinator.dispose();
+    expect(currentPort.listeners.size).toBe(0);
+  });
+
+  it.each([
+    { role: "Creator" as const, kind: "File" as const }, { role: "Creator" as const, kind: "Text" as const }, { role: "Creator" as const, kind: "Link" as const },
+    { role: "Joiner" as const, kind: "File" as const }, { role: "Joiner" as const, kind: "Text" as const }, { role: "Joiner" as const, kind: "Link" as const },
+  ])("uses the replacement DataChannel for a freshly consented $kind transfer from the $role", async ({ role, kind }) => {
+    const actorId = role === "Creator" ? participantId : otherId;
+    const receiverId = role === "Creator" ? otherId : participantId;
+    const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId: actorId, credential: "private" });
+    let peerGeneration = 1;
+    let currentSession: SessionStatusResponse = { ...status, participantId: actorId, role,
+      transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } };
+    const makePort = () => {
+      const listeners = new Set<(message: DataChannelTransportMessage) => void>();
+      const controls: TransferControlMessage[] = [];
+      const frames: Uint8Array[] = [];
+      return { listeners, controls, frames, limit: 16_440,
+        subscribe: (listener: (message: DataChannelTransportMessage) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+        emit: (message: DataChannelTransportMessage) => { for (const listener of [...listeners]) listener(message); },
+        sendControl: async (message: TransferControlMessage) => { controls.push(message); return { sent: true as const }; },
+        sendFrame: async (frame: { payload: Uint8Array }) => { frames.push(frame.payload); return { sent: true as const }; } };
+    };
+    const retiredPort = makePort();
+    let currentPort = retiredPort;
+    const queuedTransferId = "55555555-5555-4555-8555-555555555555";
+    const file = new File([new Uint8Array([7, 8, 9])], "replacement.bin", { type: "application/octet-stream" });
+    const text = "replacement text 🌍";
+    const link = "https://example.test/replacement?source=peer";
+    const value = kind === "File" ? file : kind === "Text" ? text : link;
+    const bytes = kind === "File" ? file.size : new TextEncoder().encode(value as string).byteLength;
+    const metadata = kind === "File" ? { kind: 0, declaredBytes: bytes, fileName: file.name, mimeHint: file.type, utf16CodeUnits: null, utf8PayloadBytes: null } :
+      { kind: kind === "Text" ? 1 : 2, declaredBytes: bytes, fileName: null, mimeHint: null,
+        utf16CodeUnits: (value as string).length, utf8PayloadBytes: bytes };
+    type MutableTransfer = Omit<typeof snapshot, "status" | "metadata" | "acceptedAt" | "transferId"> & {
+      status: string; metadata: typeof metadata; acceptedAt: string | null; transferId: string;
+    };
+    let live: MutableTransfer | null = null;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") return response({ transfer: live, nextAdmissionSequence: live ? 2 : 1,
+        nextOperationSequence: 1, sessionRevision: live?.sessionRevision ?? currentSession.revision });
+      if (path.endsWith("/transfers") && init?.method === "POST") {
+        live = { ...snapshot, transferId: queuedTransferId, senderParticipantId: actorId, receiverParticipantId: receiverId,
+          metadata, status: "Requested", sessionRevision: currentSession.revision + 1, negotiationEpoch: 2, readinessGeneration: 2 };
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: 1,
+          sessionRevision: live.sessionRevision, replayed: false }, 201);
+      }
+      if (path.endsWith("/start") && init?.method === "POST") {
+        live = { ...live!, status: "Transferring", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 3,
+          sessionRevision: live!.sessionRevision + 2 };
+        return response({ transfer: live, nextAdmissionSequence: 2, nextOperationSequence: 2,
+          sessionRevision: live.sessionRevision, replayed: false });
+      }
+      throw new Error(`unexpected endpoint: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const coordinator = new TransferCoordinator();
+    coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
+      getSession: () => ({ generation: 1, session: currentSession, peerGeneration, controlPlaneReady: true, localTransportReady: true }),
+      onSessionRevision: vi.fn(), getDataChannel: () => currentPort });
+
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.isQuiescent).toBe(true));
+    const obsoleteListener = [...retiredPort.listeners][0];
+    peerGeneration = 2;
+    currentSession = { ...currentSession, revision: currentSession.revision + 1,
+      transport: { status: "Ready", negotiationEpoch: "2", readinessGeneration: "2", participantReady: true } };
+    const replacementPort = makePort();
+    currentPort = replacementPort;
+    coordinator.bind();
+    await vi.waitFor(() => expect(coordinator.isQuiescent).toBe(true));
+    expect(retiredPort.listeners.size).toBe(0);
+    expect(replacementPort.listeners.size).toBe(1);
+
+    if (kind === "File") expect(coordinator.selectFile(file)).toBe(true);
+    else expect(coordinator.selectText(kind, value as string)).toBe(true);
+    expect(await coordinator.requestTransfer()).toBe(true);
+    expect(live).toMatchObject({ status: "Requested", negotiationEpoch: 2, readinessGeneration: 2 });
+    live = { ...live!, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2,
+      sessionRevision: live!.sessionRevision + 1 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(replacementPort.controls.some((message) => message.type === "start")).toBe(true));
+    obsoleteListener?.({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } });
+    expect(replacementPort.frames).toHaveLength(0);
+    replacementPort.emit({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: queuedTransferId } });
+    await vi.waitFor(() => expect(replacementPort.frames.length).toBeGreaterThan(0));
+    expect(replacementPort.controls.map((message) => message.type)).toEqual(["start", "end"]);
+    expect(replacementPort.frames.flatMap((frame) => [...frame])).toEqual(kind === "File" ? [7, 8, 9] : [...new TextEncoder().encode(value as string)]);
+    expect(retiredPort.controls).toEqual([]);
+    expect(retiredPort.frames).toEqual([]);
+    coordinator.dispose();
+    expect(replacementPort.listeners.size).toBe(0);
+  });
+
   it("returns the exact identity from the queue admission POST and binds operation metadata", async () => {
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
     const queuedTransferId = "55555555-5555-4555-8555-555555555555";
@@ -1669,28 +1819,87 @@ describe("TransferCoordinator", () => {
     const nextTransferId = "77777777-7777-4777-8777-777777777777";
     const textMetadata = { kind: 1, declaredBytes: 5, fileName: null, mimeHint: null, utf16CodeUnits: 5, utf8PayloadBytes: 5 };
     const requested = { ...snapshot, transferId: textTransferId, metadata: textMetadata, status: "Requested", sessionRevision: 9 };
-    const interrupted = { ...requested, status: "Failed", terminalReason: "transport_interrupted", transferRevision: 2, sessionRevision: 10 };
-    const nextRequest = { ...requested, transferId: nextTransferId, sessionRevision: 11 };
-    const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(response(reconciliation()))
-      .mockResolvedValueOnce(response({ transfer: requested, nextAdmissionSequence: 2, nextOperationSequence: 1, sessionRevision: 9, replayed: false }, 201))
-      .mockResolvedValueOnce(response({ transfer: interrupted, nextAdmissionSequence: 2, nextOperationSequence: 2, sessionRevision: 10 }))
-      .mockResolvedValueOnce(response({ transfer: nextRequest, nextAdmissionSequence: 3, nextOperationSequence: 1, sessionRevision: 11, replayed: false }, 201));
+    const accepted = { ...requested, status: "Accepted", acceptedAt: "2026-01-01T00:00:01Z", transferRevision: 2, sessionRevision: 10 };
+    const interrupted = { ...accepted, status: "Failed", terminalReason: "transport_interrupted", transferRevision: 3, sessionRevision: 11 };
+    type MutableTransfer = Omit<typeof requested, "status" | "acceptedAt" | "terminalReason"> &
+      { status: string; acceptedAt: string | null; terminalReason: string | null };
+    let live: MutableTransfer | null = null;
+    let admissionCount = 0;
+    let peerGeneration = 1;
+    const makePort = () => {
+      const listeners = new Set<(message: DataChannelTransportMessage) => void>();
+      const controls: TransferControlMessage[] = [];
+      const frames: Uint8Array[] = [];
+      return { listeners, controls, frames, limit: 16_440,
+        subscribe: (listener: (message: DataChannelTransportMessage) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+        sendControl: async (message: TransferControlMessage) => { controls.push(message); return { sent: true as const }; },
+        sendFrame: async (frame: { payload: Uint8Array }) => { frames.push(frame.payload); return { sent: true as const }; } };
+    };
+    let currentPort = makePort();
+    const retiredPort = currentPort;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "GET") return response({ transfer: live, nextAdmissionSequence: admissionCount + 1,
+        nextOperationSequence: live?.status === "Requested" ? 1 : 2, sessionRevision: live?.sessionRevision ?? 8 });
+      if (path.endsWith("/transfers") && init?.method === "POST") {
+        admissionCount += 1;
+        live = admissionCount === 1 ? requested : { ...requested, transferId: nextTransferId, sessionRevision: 12, negotiationEpoch: 2, readinessGeneration: 2 };
+        return response({ transfer: live, nextAdmissionSequence: admissionCount + 1, nextOperationSequence: 1,
+          sessionRevision: live.sessionRevision, replayed: false }, 201);
+      }
+      if (path.endsWith("/start") && init?.method === "POST") {
+        live = { ...live!, status: "Transferring", acceptedAt: live!.acceptedAt ?? "2026-01-01T00:00:01Z", transferRevision: 3,
+          sessionRevision: live!.sessionRevision + 1 };
+        return response({ transfer: live, nextAdmissionSequence: admissionCount + 1, nextOperationSequence: 2,
+          sessionRevision: live.sessionRevision, replayed: false });
+      }
+      if (path.endsWith("/outcome") && init?.method === "POST") {
+        live = { ...live!, status: "Completed", receiverReportedSuccess: true, senderReportedSuccess: true, transferRevision: 5,
+          sessionRevision: live!.sessionRevision + 1 };
+        return response({ transfer: live, nextAdmissionSequence: admissionCount + 1, nextOperationSequence: 3,
+          sessionRevision: live.sessionRevision, replayed: false });
+      }
+      throw new Error(`unexpected endpoint: ${path}`);
+    });
     vi.stubGlobal("fetch", fetchMock);
     const coordinator = new TransferCoordinator();
     coordinator.setOptions({ useCredential: (s, p, cb) => owner.use(s, p, cb),
-      getSession: () => ({ generation: 1, session: status, peerGeneration: 1, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn() });
+      getSession: () => ({ generation: 1, session: { ...status, revision: live?.sessionRevision ?? 8,
+        transport: { status: "Ready", negotiationEpoch: peerGeneration === 1 ? "1" : "2", readinessGeneration: peerGeneration === 1 ? "1" : "2", participantReady: true } },
+        peerGeneration, controlPlaneReady: true, localTransportReady: true }), onSessionRevision: vi.fn(), getDataChannel: () => currentPort });
     coordinator.bind(); await vi.waitFor(() => expect(coordinator.getSnapshot().admissionSequence).toBe(1));
     expect(coordinator.selectText("Text", "draft")).toBe(true);
     expect(await coordinator.requestTransfer()).toBe(true);
+    live = accepted;
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(retiredPort.controls.some((message) => message.type === "start")).toBe(true));
+    coordinator.interruptTransport();
+    live = interrupted;
     await coordinator.reconcileCurrent();
     expect(coordinator.getSnapshot()).toMatchObject({ snapshot: { status: "Failed", terminalReason: "transport_interrupted" },
       selectedText: { kind: "Text", utf16CodeUnits: 5, utf8PayloadBytes: 5 } });
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url, init]) => String(url).endsWith("/transfers") && init?.method === "POST")).toHaveLength(1);
 
+    peerGeneration = 2;
+    currentPort = makePort();
+    const replacementPort = currentPort;
+    coordinator.bind({ reconcile: false });
+    expect(retiredPort.listeners.size).toBe(0);
+    expect(replacementPort.listeners.size).toBe(1);
     expect(await coordinator.requestTransfer()).toBe(true);
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
+    expect(fetchMock.mock.calls.filter(([url, init]) => String(url).endsWith("/transfers") && init?.method === "POST")).toHaveLength(2);
     expect(coordinator.getSnapshot().snapshot?.transferId).toBe(nextTransferId);
+    live = { ...live!, status: "Accepted", acceptedAt: "2026-01-01T00:00:02Z", transferRevision: 2, sessionRevision: 13 };
+    await coordinator.reconcileCurrent();
+    await vi.waitFor(() => expect(replacementPort.controls.some((message) => message.type === "start")).toBe(true));
+    for (const listener of replacementPort.listeners) listener({ kind: "control", message: { v: 1, type: "receiver-ready", sessionId, transferId: nextTransferId } });
+    await vi.waitFor(() => expect(replacementPort.controls.some((message) => message.type === "end")).toBe(true));
+    expect(replacementPort.frames.flatMap((frame) => [...frame])).toEqual([...new TextEncoder().encode("draft")]);
+    live = { ...live!, status: "Verifying", receiverReportedSuccess: true, transferRevision: 4, sessionRevision: 14 };
+    await coordinator.reconcileCurrent();
+    for (const listener of replacementPort.listeners) listener({ kind: "control", message: { v: 1, type: "completion-ack",
+      sessionId, transferId: nextTransferId, chunkCount: 1, totalBytes: 5 } });
+    await vi.waitFor(() => expect(coordinator.getSnapshot().snapshot?.status).toBe("Completed"));
     coordinator.dispose();
   });
 

@@ -46,6 +46,14 @@ export interface TransferDataChannelPort {
   sendControl(message: TransferControlMessage, signal: AbortSignal): Promise<DataChannelTransportResult>;
   sendFrame(frame: { sessionId: string; transferId: string; sequence: number; offset: bigint; payload: Uint8Array }, signal: AbortSignal): Promise<DataChannelTransportResult>;
 }
+interface MessageSubscription {
+  readonly port: TransferDataChannelPort;
+  readonly generation: number;
+  readonly sessionId: string;
+  readonly participantId: string;
+  readonly peerGeneration: number | null;
+  unsubscribe: (() => void) | null;
+}
 export interface TransferCoordinatorOptions {
   useCredential<T>(sessionId: string, participantId: string, action: (credential: string) => Promise<T>): Promise<T | null>;
   getSession(): TransferSessionBinding | null;
@@ -104,7 +112,7 @@ export class TransferCoordinator {
   private staleRevisionRetry = -1;
   private sender: FileSender | null = null;
   private receiver: FileReceiver | null = null;
-  private unsubscribeMessages: (() => void) | null = null;
+  private messageSubscription: MessageSubscription | null = null;
   private engineTransferId: string | null = null;
   private completedOwner: CompletedFileOwner | null = new CompletedFileOwner();
   private incomingReservation: { readonly token: ReservationToken; readonly sessionId: string; readonly transferId: string; readonly generation: number } | null = null;
@@ -146,7 +154,7 @@ export class TransferCoordinator {
     this.revokeAuthorization();
   }
 
-  bind(): void {
+  bind(options: { reconcile?: boolean } = {}): void {
     const binding = this.options?.getSession() ?? null;
     if (!binding || binding.session.status !== "Connected" || binding.session.permission !== "Approved") { this.reset(); return; }
     const { generation, session, localTransportReady } = binding;
@@ -163,7 +171,7 @@ export class TransferCoordinator {
     }
     this.completedOwner = this.options?.completedFiles ?? this.completedOwner;
     this.ensureMessageSubscription();
-    void this.reconcileCurrent();
+    if (options.reconcile !== false) void this.reconcileCurrent();
   }
 
   selectFile(file: File | null): boolean {
@@ -571,7 +579,7 @@ export class TransferCoordinator {
     this.activeController?.abort(); this.activeController = null; this.reconcileController?.abort(); this.reconcileController = null;
     this.finishMutation();
     this.endReconciliation();
-    this.stopEngines(); this.engineOperationController?.abort(); this.engineOperationController = null; this.unsubscribeMessages?.(); this.unsubscribeMessages = null;
+    this.stopEngines(); this.engineOperationController?.abort(); this.engineOperationController = null; this.clearMessageSubscription();
     this.clearPendingProgress();
     this.releaseIncomingReservation();
     this.file = null; this.fileTransferId = null; this.textDraft = null; this.textTransfer = null; this.mutationActive = false; this.reconcileActive = false; this.latestNotificationRevision = -1; this.staleRevisionRetry = -1;
@@ -888,13 +896,34 @@ export class TransferCoordinator {
   }
 
   private ensureMessageSubscription(): void {
-    const port = this.options?.getDataChannel?.();
-    if (!port || this.unsubscribeMessages || this.disposed) return;
-    this.unsubscribeMessages = port.subscribe((message) => this.receiveMessage(message));
+    const binding = this.currentBinding();
+    const port = this.options?.getDataChannel?.() ?? null;
+    const current = this.messageSubscription;
+    if (current && binding && port === current.port && this.subscriptionMatches(current, binding)) return;
+    this.clearMessageSubscription(current);
+    if (!binding || !port || this.disposed) return;
+    const subscription: MessageSubscription = { port, generation: binding.generation, sessionId: binding.session.sessionId,
+      participantId: binding.session.participantId, peerGeneration: binding.peerGeneration, unsubscribe: null };
+    this.messageSubscription = subscription;
+    subscription.unsubscribe = port.subscribe((message) => this.receiveMessage(message, subscription));
   }
 
-  private receiveMessage(message: DataChannelTransportMessage): void {
-    const binding = this.currentBinding(); const snapshot = this.stateValue.snapshot;
+  private clearMessageSubscription(subscription: MessageSubscription | null = this.messageSubscription): void {
+    if (!subscription) return;
+    if (this.messageSubscription === subscription) this.messageSubscription = null;
+    subscription.unsubscribe?.();
+    subscription.unsubscribe = null;
+  }
+
+  private subscriptionMatches(subscription: MessageSubscription, binding: TransferSessionBinding): boolean {
+    return subscription.generation === binding.generation && subscription.sessionId === binding.session.sessionId &&
+      subscription.participantId === binding.session.participantId && subscription.peerGeneration === binding.peerGeneration;
+  }
+
+  private receiveMessage(message: DataChannelTransportMessage, subscription: MessageSubscription): void {
+    const binding = this.currentBinding();
+    if (this.messageSubscription !== subscription || !binding || !this.subscriptionMatches(subscription, binding) || !this.isCurrent(binding)) return;
+    const snapshot = this.stateValue.snapshot;
     if (!binding || !snapshot || !binding.localTransportReady || isTerminal(snapshot.status)) return;
     if (message.kind === "control" && (message.message.sessionId !== snapshot.sessionId || message.message.transferId !== snapshot.transferId)) return;
     const stoppedLocally = this.locallyStoppedTransferKey === transferOwnershipKey(binding, snapshot.transferId);

@@ -584,6 +584,9 @@ describe("WebRtcSessionController", () => {
     peer.connectionState = "connected"; peer.emit("connectionstatechange"); channel.setState("open");
     signaling.emit(answerEvent); await expect(negotiation).resolves.toMatchObject({ succeeded: true });
     expect(created.controller.isLocallyReady).toBe(true);
+    const stableTransferPort = created.controller.transferDataChannelPort;
+    expect(stableTransferPort).not.toBeNull();
+    expect(created.controller.transferDataChannelPort).toBe(stableTransferPort);
     let valid = true;
     const capability: TransferAuthorizationCapability = { sessionId: identity.sessionId, transferId: "55555555-5555-4555-8555-555555555555",
       generation: created.controller.identity.generation, participantId: identity.participantId, role: "receiver", isValid: () => valid,
@@ -596,6 +599,7 @@ describe("WebRtcSessionController", () => {
     valid = false;
     expect(await created.controller.sendTransferControl(ack)).toEqual({ sent: false, failure: "unauthorized" });
     expect(channel.sent).toHaveLength(1); created.controller.dispose();
+    expect(created.controller.transferDataChannelPort).toBeNull();
   });
 
   it("binds ownership to the session generation and ignores obsolete generation callbacks", () => {

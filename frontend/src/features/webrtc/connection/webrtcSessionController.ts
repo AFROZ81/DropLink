@@ -76,6 +76,8 @@ export class WebRtcSessionController {
   private readonly abort: () => void;
   private dataChannel: RTCDataChannel | null = null;
   private dataChannelTransport: DataChannelTransport | null = null;
+  private transferPortSource: DataChannelTransport | null = null;
+  private transferPortValue: TransferDataChannelPort | null = null;
   private dataChannelHandler: ((event: RTCDataChannelEvent) => void) | null = null;
   private dataChannelStateHandler: (() => void) | null = null;
   private dataChannelErrorHandler: (() => void) | null = null;
@@ -209,12 +211,16 @@ export class WebRtcSessionController {
   get transferDataChannelPort(): TransferDataChannelPort | null {
     const transport = this.dataChannelTransport;
     if (!transport) return null;
-    return {
+    if (this.transferPortSource === transport && this.transferPortValue) return this.transferPortValue;
+    const port: TransferDataChannelPort = {
       get limit() { return transport.negotiatedLimit.kind === "finite" ? transport.negotiatedLimit.bytes : transport.negotiatedLimit.kind === "unlimited" ? Number.POSITIVE_INFINITY : null; },
       subscribe: (listener) => transport.subscribe(listener),
       sendControl: (message, signal) => transport.sendControl(message, signal),
       sendFrame: (frame, signal) => transport.sendBinary(frame, signal),
     };
+    this.transferPortSource = transport;
+    this.transferPortValue = port;
+    return port;
   }
 
   /** Infrastructure only: no current application flow calls these before I.4 authorization. */
@@ -919,6 +925,8 @@ export class WebRtcSessionController {
   private closeOwnedChannel(): void {
     this.dataChannelTransport?.dispose();
     this.dataChannelTransport = null;
+    this.transferPortSource = null;
+    this.transferPortValue = null;
     const channel = this.dataChannel;
     this.dataChannel = null;
     if (channel) closeChannel(channel);

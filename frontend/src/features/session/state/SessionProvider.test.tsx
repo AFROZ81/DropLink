@@ -21,6 +21,7 @@ const webRtcMock = vi.hoisted(() => ({ create: vi.fn<(options: unknown) => unkno
   activateReadiness: [] as Array<(ready: boolean) => void>, setChannelStatus: [] as Array<(status: string) => void>,
   interrupt: [] as Array<(reason: string) => void>, controllers: [] as unknown[], lifecycle: [] as string[], failCreateAt: null as number | null,
   signalingBoundaries: [] as unknown[], signalingConsumers: [] as Array<{ onEvent(event: SessionSignalingEvent): void; onFailure(failure: string): void }> }));
+const transferPortMock = vi.hoisted(() => ({ created: [] as Array<{ listeners: Set<(message: unknown) => void>; subscribeCount: number }> }));
 
 vi.mock("../realtime/sessionRealtimeClient", () => ({
   SessionRealtimeClient: class {
@@ -43,9 +44,19 @@ vi.mock("../../webrtc/connection/webrtcSessionController", () => ({
       const identity = options.identity as { sessionId: string; participantId: string; generation: number; peerGeneration: number; role: "Creator" | "Joiner"; negotiationEpoch: string; ownershipScope: object };
       webRtcMock.lifecycle.push(`create:${identity.peerGeneration}:${identity.role}`);
       if (webRtcMock.failCreateAt === webRtcMock.options.length - 1) return { created: false, failure: "construction_failed" };
+      const transferPort = { listeners: new Set<(message: unknown) => void>(), subscribeCount: 0, limit: 16_440,
+        subscribe(listener: (message: unknown) => void) {
+          this.subscribeCount += 1;
+          this.listeners.add(listener);
+          return () => { this.listeners.delete(listener); };
+        },
+        sendControl: async () => ({ sent: true as const }),
+        sendFrame: async () => ({ sent: true as const }) };
+      transferPortMock.created.push(transferPort);
       let locallyReady = false;
       const controller = {
         identity,
+        get transferDataChannelPort() { return transferPort; },
         isDisposed: false,
         get isLocallyReady() { return locallyReady; },
         acknowledgeAuthoritativeRecovery: vi.fn(() => true),
@@ -109,6 +120,7 @@ beforeEach(() => {
   webRtcMock.signalingBoundaries.length = 0;
   webRtcMock.signalingConsumers.length = 0;
   webRtcMock.failCreateAt = null;
+  transferPortMock.created.length = 0;
   realtimeMock.options.length = 0;
   realtimeMock.start.mockReset().mockResolvedValue({ connected: false, failure: "connection_failed" });
   realtimeMock.confirmRecoveryConnection.mockReset().mockResolvedValue(true);
@@ -481,6 +493,11 @@ describe("SessionProvider", () => {
       expect(webRtcMock.controllers).toHaveLength(2);
       expect((webRtcMock.controllers[1] as { startInitialNegotiation: ReturnType<typeof vi.fn> }).startInitialNegotiation).not.toHaveBeenCalled();
       expect((webRtcMock.controllers[1] as { startAuthorizedReplacementNegotiation: ReturnType<typeof vi.fn> }).startAuthorizedReplacementNegotiation).toHaveBeenCalledOnce();
+    }
+    await waitFor(() => expect(transferPortMock.created[0]?.listeners.size).toBe(0));
+    if (!factoryFailure && !supersededAtConfirmation) {
+      await waitFor(() => expect(transferPortMock.created[1]?.listeners.size).toBe(1));
+      expect(transferPortMock.created[1]?.subscribeCount).toBe(1);
     }
   });
 
