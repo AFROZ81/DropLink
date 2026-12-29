@@ -33,6 +33,204 @@ public sealed class SessionSignalingTests
     };
 
     [Fact]
+    public async Task Authenticated_recovery_ticket_settles_signalr_cycle_after_registered_connection_returns()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, creatorConnected.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, joinerConnected.StatusCode);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var before = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var started = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            before.Revision, RecoveryPurpose.SignalROnly);
+        Assert.True(started.Succeeded);
+        var cycleId = Guid.Parse(started.Session!.Recovery!.CycleId);
+
+        await setup.CreatorSocket.CloseAsync();
+        await setup.CreatorSocket.AssertTerminatedAsync();
+        Assert.Equal(RecoveryCycleStatus.Active,
+            sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!.Recovery!.Status);
+
+        setup.CreatorSocket = await ConnectAsync(setup.Factory, setup.Creator, recoveryCycleId: cycleId);
+
+        Assert.Equal(2, setup.Factory.Services.GetRequiredService<ParticipantConnectionRegistry>().Snapshot()
+            .Count(connection => connection.SessionId == setup.Creator.SessionId));
+        Assert.True(setup.Factory.Services.GetRequiredService<ParticipantConnectionRegistry>()
+            .TryGet(setup.Creator.SessionId, setup.Creator.ParticipantId, out var currentCreator));
+        Assert.False(currentCreator!.Revoked.IsCancellationRequested);
+        var settled = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(RecoveryCycleStatus.Completed, settled.Recovery!.Status);
+        Assert.Equal(RecoveryPurpose.SignalROnly, settled.Recovery.Purpose);
+        Assert.Equal(before.LastActivityAt, settled.LastActivityAt);
+        Assert.Equal(before.Transport!.NegotiationEpoch, settled.Transport!.NegotiationEpoch);
+        Assert.Equal(before.Transport.ReadinessGeneration, settled.Transport.ReadinessGeneration);
+    }
+
+    [Fact]
+    public async Task Recovery_ticket_consumption_without_registered_connection_does_not_settle_cycle()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var before = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var started = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            before.Revision, RecoveryPurpose.SignalROnly);
+        var cycleId = Guid.Parse(started.Session!.Recovery!.CycleId);
+        var ticketStore = setup.Factory.Services.GetRequiredService<IConnectionTicketStore>();
+        var issued = ticketStore.Issue(sessions.Authenticate(setup.Creator.SessionId, setup.Creator.Credential)!, cycleId);
+        Assert.True(issued.Succeeded);
+
+        var consumed = ticketStore.ConsumeForConnection(setup.Creator.SessionId, issued.Ticket!.Value);
+
+        Assert.NotNull(consumed);
+        Assert.Equal(cycleId, consumed.RecoveryCycleId);
+        Assert.Equal(RecoveryCycleStatus.Active,
+            sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!.Recovery!.Status);
+    }
+
+    [Fact]
+    public async Task SignalR_cycle_does_not_complete_when_only_one_of_two_disconnected_participants_reconnects()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var before = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var started = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            before.Revision, RecoveryPurpose.SignalROnly);
+        var cycleId = Guid.Parse(started.Session!.Recovery!.CycleId);
+
+        await setup.CreatorSocket.CloseAsync();
+        await setup.CreatorSocket.AssertTerminatedAsync();
+        await setup.JoinerSocket.CloseAsync();
+        await setup.JoinerSocket.AssertTerminatedAsync();
+        setup.CreatorSocket = await ConnectAsync(setup.Factory, setup.Creator, recoveryCycleId: cycleId);
+
+        var afterCreator = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(RecoveryCycleStatus.Active, afterCreator.Recovery!.Status);
+        Assert.Equal(RecoveryPurpose.SignalROnly, afterCreator.Recovery.Purpose);
+        Assert.Equal("Ready", afterCreator.Transport!.Status.ToString());
+
+        using var reconnectedJoiner = await ConnectAsync(setup.Factory, setup.Joiner, recoveryCycleId: cycleId);
+        var settled = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(RecoveryCycleStatus.Completed, settled.Recovery!.Status);
+    }
+
+    [Fact]
+    public async Task SignalR_recovery_transitions_same_cycle_to_transport_when_transport_is_not_ready()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var before = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var started = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            before.Revision, RecoveryPurpose.SignalROnly);
+        var cycleId = Guid.Parse(started.Session!.Recovery!.CycleId);
+        var originalDeadline = started.Session.Recovery.DeadlineAt;
+        var tickets = setup.Factory.Services.GetRequiredService<IConnectionTicketStore>();
+        Assert.True(tickets.Issue(sessions.Authenticate(setup.Creator.SessionId, setup.Creator.Credential)!, cycleId).Succeeded);
+        Assert.Equal(5, sessions.ReadRecoveryState(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!.Recovery!.CreatorTicketIssuancesRemaining);
+
+        var lost = sessions.ReportRecoveryTransportLoss(setup.Creator.SessionId, setup.Creator.ParticipantId,
+            setup.Creator.Credential, cycleId, long.Parse(before.Transport!.NegotiationEpoch), long.Parse(before.Transport.ReadinessGeneration));
+
+        Assert.True(lost.Succeeded);
+        Assert.Equal(RecoveryPurpose.Transport, lost.Session!.Recovery!.Purpose);
+        Assert.Equal(cycleId.ToString("D"), lost.Session.Recovery.CycleId);
+        Assert.Equal(originalDeadline, lost.Session.Recovery.DeadlineAt);
+        Assert.Equal("Negotiating", lost.Session.Transport!.Status.ToString());
+        Assert.Equal(before.LastActivityAt, lost.Session.LastActivityAt);
+        Assert.Equal(5, lost.Session.Recovery.CreatorTicketIssuancesRemaining);
+        Assert.True(tickets.Issue(sessions.Authenticate(setup.Creator.SessionId, setup.Creator.Credential)!, cycleId).Succeeded);
+        Assert.Equal(4, sessions.ReadRecoveryState(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!.Recovery!.CreatorTicketIssuancesRemaining);
+    }
+
+    [Fact]
+    public async Task Active_transfer_and_ready_transport_continue_during_signalr_only_recovery()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var initial = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var admitted = sessions.AdmitTransfer(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            new CreateTransferRequest(Guid.NewGuid(), 1, initial.Revision, TransferKind.File, 2, "sample.bin"));
+        Assert.True(admitted.Succeeded);
+        var transfer = admitted.Transfer!;
+        var epoch = long.Parse(initial.Transport!.NegotiationEpoch);
+        var generation = long.Parse(initial.Transport.ReadinessGeneration);
+        var accepted = sessions.DecideTransfer(setup.Creator.SessionId, setup.Joiner.ParticipantId, setup.Joiner.Credential,
+            transfer.TransferId, new TransferDecisionRequest(Guid.NewGuid(), 1, transfer.TransferRevision, TransferDecision.Accept, epoch, generation));
+        Assert.True(accepted.Succeeded);
+        var startedTransfer = sessions.StartTransfer(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            transfer.TransferId, new TransferStartRequest(Guid.NewGuid(), 1, accepted.Transfer!.TransferRevision, epoch, generation));
+        Assert.True(startedTransfer.Succeeded);
+
+        var startedCycle = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            startedTransfer.CurrentSessionRevision!.Value, RecoveryPurpose.SignalROnly);
+        var cycleId = Guid.Parse(startedCycle.Session!.Recovery!.CycleId);
+        await setup.CreatorSocket.CloseAsync();
+        await setup.CreatorSocket.AssertTerminatedAsync();
+        setup.CreatorSocket = await ConnectAsync(setup.Factory, setup.Creator, recoveryCycleId: cycleId);
+
+        var afterReconnect = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(SessionTransportStatus.Ready, afterReconnect.Transport!.Status);
+        Assert.Equal(RecoveryCycleStatus.Completed, afterReconnect.Recovery!.Status);
+        var currentTransfer = sessions.ReadTransfer(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential, transfer.TransferId);
+        Assert.Equal(TransferStatus.Transferring, currentTransfer.Transfer!.Status);
+        var progressed = sessions.ReportTransferProgress(setup.Creator.SessionId, setup.Joiner.ParticipantId, setup.Joiner.Credential,
+            transfer.TransferId, new TransferProgressRequest(Guid.NewGuid(), 2, currentTransfer.Transfer.TransferRevision, 1, epoch, generation));
+        Assert.True(progressed.Succeeded);
+        Assert.Equal(1, progressed.Transfer!.ReceivedBytes);
+        Assert.Equal(TransferStatus.Transferring, progressed.Transfer.Status);
+    }
+
+    [Fact]
+    public async Task Concurrent_signalr_settlement_and_transport_loss_preserve_one_authoritative_cycle()
+    {
+        using var setup = await CreateApprovedPairAsync();
+        using var creatorConnected = await Lifecycle(setup.Client, setup.Creator, "connected", null);
+        using var joinerConnected = await Lifecycle(setup.Client, setup.Joiner, "connected", null);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var registry = setup.Factory.Services.GetRequiredService<ParticipantConnectionRegistry>();
+        var initial = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var started = sessions.StartOrJoinRecovery(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+            initial.Revision, RecoveryPurpose.SignalROnly);
+        var cycleId = Guid.Parse(started.Session!.Recovery!.CycleId);
+        var deadline = started.Session.Recovery.DeadlineAt;
+        var currentConnections = registry.Snapshot().Where(connection => connection.SessionId == setup.Creator.SessionId)
+            .Select(connection => connection.ParticipantId).ToArray();
+        Assert.Contains(setup.Creator.ParticipantId, currentConnections);
+        Assert.Contains(setup.Joiner.ParticipantId, currentConnections);
+        var authenticatedCreator = sessions.Authenticate(setup.Creator.SessionId, setup.Creator.Credential)!;
+
+        using var barrier = new Barrier(2);
+        var loss = Task.Run(() =>
+        {
+            barrier.SignalAndWait(TestContext.Current.CancellationToken);
+            return sessions.ReportRecoveryTransportLoss(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential,
+                cycleId, long.Parse(initial.Transport!.NegotiationEpoch), long.Parse(initial.Transport.ReadinessGeneration));
+        }, TestContext.Current.CancellationToken);
+        var settlement = Task.Run(() =>
+        {
+            barrier.SignalAndWait(TestContext.Current.CancellationToken);
+            return sessions.SettleSignalRRecoveryConnection(authenticatedCreator, cycleId, currentConnections);
+        }, TestContext.Current.CancellationToken);
+        await Task.WhenAll(loss, settlement);
+
+        var final = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.Equal(cycleId.ToString("D"), final.Recovery!.CycleId);
+        Assert.Equal(deadline, final.Recovery.DeadlineAt);
+        Assert.True(final.Recovery.CreatorTicketIssuancesRemaining <= started.Session.Recovery.CreatorTicketIssuancesRemaining);
+        Assert.False(final.Recovery.Status == RecoveryCycleStatus.Completed && final.Transport!.Status != SessionTransportStatus.Ready);
+        Assert.False(final.Recovery.Purpose == RecoveryPurpose.SignalROnly && final.Transport!.Status != SessionTransportStatus.Ready);
+        Assert.True(loss.Result.Succeeded || settlement.Result.Succeeded);
+    }
+
+    [Fact]
     public async Task Creator_offer_joiner_answer_and_bidirectional_candidates_are_relayed_without_changing_session_state()
     {
         using var setup = await CreateApprovedPairAsync();
@@ -343,6 +541,26 @@ public sealed class SessionSignalingTests
             await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, initialNegotiationId, ValidSdp, "2")));
         Assert.Equal(SignalingErrorCodes.StaleNegotiation,
             await setup.CreatorSocket.InvokeAsync("SendIceCandidate", Candidate(setup.Creator, replacementNegotiationId, ValidCandidate, "0", 0, "2")));
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, replacementNegotiationId, ValidSdp, "2")));
+        var replacementState = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var creatorReadiness = new ReplacementPeerReadyRequest(setup.Creator.SessionId, cycleId,
+            replacementState.Transport!.NegotiationEpoch, replacementState.Transport.ReadinessGeneration, replacementNegotiationId.ToString("D"));
+        var joinerReadiness = creatorReadiness with { NegotiationId = null };
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady",
+            creatorReadiness with { RecoveryCycleId = Guid.NewGuid() }));
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady",
+            creatorReadiness with { NegotiationEpoch = "1" }));
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", creatorReadiness));
+        Assert.True(await setup.JoinerSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", joinerReadiness));
+        var counterpartReady = await setup.CreatorSocket.WaitForEventAsync("ReplacementPeerReady");
+        Assert.Equal(cycleId, counterpartReady.GetProperty("recoveryCycleId").GetGuid());
+        Assert.Equal(replacementState.Transport.NegotiationEpoch, counterpartReady.GetProperty("negotiationEpoch").GetString());
+        Assert.Equal(replacementState.Transport.ReadinessGeneration, counterpartReady.GetProperty("readinessGeneration").GetString());
+        Assert.Equal(replacementNegotiationId.ToString("D"), counterpartReady.GetProperty("negotiationId").GetString());
+        Assert.True(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", creatorReadiness));
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, Guid.NewGuid(), ValidSdp, "2")));
         Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, replacementNegotiationId, ValidSdp, "2")));
         var replacementOffer = await setup.JoinerSocket.WaitForEventAsync("OfferReceived");
         Assert.Equal("2", replacementOffer.GetProperty("negotiationEpoch").GetString());
@@ -367,6 +585,104 @@ public sealed class SessionSignalingTests
         var joinerReplacementCandidate = await setup.CreatorSocket.WaitForEventAsync("IceCandidateReceived");
         Assert.Equal(replacementNegotiationId, joinerReplacementCandidate.GetProperty("negotiationId").GetGuid());
         Assert.Equal("2", joinerReplacementCandidate.GetProperty("negotiationEpoch").GetString());
+    }
+
+    [Fact]
+    public async Task Joiner_can_prepare_first_and_delayed_creator_reconciliation_unlocks_one_replacement_offer()
+    {
+        var clock = new TestClock();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default));
+        await EstablishInitialLogicalConnection(setup);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var current = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = current.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = current.Transport!.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = current.Transport.NegotiationEpoch,
+            readinessGeneration = current.Transport.ReadinessGeneration
+        });
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var passive = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var replacement = await RecoveryRequest(setup, setup.Joiner, new
+        {
+            requestId = Guid.NewGuid(), operation = "requestReplacementNegotiation", expectedSessionRevision = passive.Revision,
+            recoveryCycleId = cycleId, negotiationEpoch = passive.Transport!.NegotiationEpoch,
+            readinessGeneration = passive.Transport.ReadinessGeneration
+        });
+        Assert.Equal(HttpStatusCode.OK, replacement.StatusCode);
+        var authorizedReplacement = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        var ready = new ReplacementPeerReadyRequest(setup.Creator.SessionId, cycleId, authorizedReplacement.Transport!.NegotiationEpoch,
+            authorizedReplacement.Transport.ReadinessGeneration, null);
+
+        Assert.False(await setup.JoinerSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", ready));
+        await setup.JoinerSocket.CloseAsync();
+        await setup.JoinerSocket.AssertTerminatedAsync();
+        using var reconnectedJoiner = await ConnectAsync(setup.Factory, setup.Joiner, recoveryCycleId: cycleId);
+        var negotiationId = Guid.NewGuid();
+        Assert.Equal(SignalingErrorCodes.InvalidState,
+            await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp, authorizedReplacement.Transport.NegotiationEpoch)));
+        var creatorReady = ready with { NegotiationId = negotiationId.ToString("D") };
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", creatorReady));
+        Assert.True(await reconnectedJoiner.InvokeBooleanAsync("AnnounceReplacementPeerReady", ready));
+        var counterpartReady = await setup.CreatorSocket.WaitForEventAsync("ReplacementPeerReady");
+        Assert.Equal(cycleId, counterpartReady.GetProperty("recoveryCycleId").GetGuid());
+        Assert.Equal(negotiationId.ToString("D"), counterpartReady.GetProperty("negotiationId").GetString());
+        Assert.True(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady", creatorReady));
+        Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp, authorizedReplacement.Transport.NegotiationEpoch)));
+        Assert.Equal(negotiationId, (await reconnectedJoiner.WaitForEventAsync("OfferReceived")).GetProperty("negotiationId").GetGuid());
+        Assert.Equal(1, setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().ActiveNegotiationCount);
+    }
+
+    [Fact]
+    public async Task Terminal_session_during_replacement_peer_rendezvous_cannot_start_signaling()
+    {
+        var clock = new TestClock();
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default));
+        await EstablishInitialLogicalConnection(setup);
+        var sessions = setup.Factory.Services.GetRequiredService<ISessionManager>();
+        var initial = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var started = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "startTransport", expectedSessionRevision = initial.Revision,
+            recoveryCycleId = (Guid?)null, negotiationEpoch = initial.Transport!.NegotiationEpoch,
+            readinessGeneration = initial.Transport.ReadinessGeneration
+        });
+        using var startedJson = JsonDocument.Parse(await started.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var cycleId = startedJson.RootElement.GetProperty("recovery").GetProperty("cycleId").GetGuid();
+        using var loss = await RecoveryReadinessRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), report = "transportLost", expectedSessionRevision = startedJson.RootElement.GetProperty("revision").GetInt64(),
+            recoveryCycleId = cycleId, negotiationEpoch = initial.Transport.NegotiationEpoch,
+            readinessGeneration = initial.Transport.ReadinessGeneration
+        });
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var passive = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        using var replacement = await RecoveryRequest(setup, setup.Creator, new
+        {
+            requestId = Guid.NewGuid(), operation = "requestReplacementNegotiation", expectedSessionRevision = passive.Revision,
+            recoveryCycleId = cycleId, negotiationEpoch = passive.Transport!.NegotiationEpoch,
+            readinessGeneration = passive.Transport.ReadinessGeneration
+        });
+        var authorized = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady",
+            new ReplacementPeerReadyRequest(setup.Creator.SessionId, cycleId, authorized.Transport!.NegotiationEpoch,
+                authorized.Transport.ReadinessGeneration, Guid.NewGuid().ToString("D"))));
+
+        using var closed = await Lifecycle(setup.Client, setup.Creator, "close", null);
+        Assert.Equal(HttpStatusCode.OK, closed.StatusCode);
+        Assert.Null(sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session);
+        var registry = setup.Factory.Services.GetRequiredService<ParticipantConnectionRegistry>();
+        Assert.False(registry.TryGet(setup.Creator.SessionId, setup.Creator.ParticipantId, out _));
+        Assert.False(registry.TryGet(setup.Joiner.SessionId, setup.Joiner.ParticipantId, out _));
+        Assert.Equal(0, setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().ActiveNegotiationCount);
     }
 
     [Fact]
@@ -403,6 +719,10 @@ public sealed class SessionSignalingTests
         Assert.Equal(HttpStatusCode.OK, replacement.StatusCode);
         clock.Advance(TimeSpan.FromSeconds(31));
         var expiredNegotiationId = Guid.NewGuid();
+        var expiredAuthorization = sessions.ReadStatus(setup.Creator.SessionId, setup.Creator.ParticipantId, setup.Creator.Credential).Session!;
+        Assert.False(await setup.CreatorSocket.InvokeBooleanAsync("AnnounceReplacementPeerReady",
+            new ReplacementPeerReadyRequest(setup.Creator.SessionId, cycleId, expiredAuthorization.Transport!.NegotiationEpoch,
+                expiredAuthorization.Transport.ReadinessGeneration, expiredNegotiationId.ToString("D"))));
         Assert.Equal(SignalingErrorCodes.InvalidState,
             await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, expiredNegotiationId, ValidSdp, "2")));
         Assert.Equal(SignalingErrorCodes.InvalidState,
@@ -847,10 +1167,12 @@ public sealed class SessionSignalingTests
             root.GetProperty("credential").GetString()!, root.GetProperty("pairingCode").GetString()!);
     }
 
-    private static async Task<SignalSocket> ConnectAsync(WebApplicationFactory<Program> factory, Participant participant, TaskCompletionSource<WebSocket>? socketReady = null)
+    private static async Task<SignalSocket> ConnectAsync(WebApplicationFactory<Program> factory, Participant participant,
+        TaskCompletionSource<WebSocket>? socketReady = null, Guid? recoveryCycleId = null)
     {
         using var client = factory.CreateClient(ClientOptions);
-        using var ticketRequest = Authenticated(HttpMethod.Post, $"/api/sessions/{participant.SessionId:D}/connection-ticket", participant.Credential);
+        var recoveryQuery = recoveryCycleId is { } cycleId ? $"?recoveryCycleId={cycleId:D}" : string.Empty;
+        using var ticketRequest = Authenticated(HttpMethod.Post, $"/api/sessions/{participant.SessionId:D}/connection-ticket{recoveryQuery}", participant.Credential);
         using var ticketResponse = await client.SendAsync(ticketRequest, TestContext.Current.CancellationToken);
         ticketResponse.EnsureSuccessStatusCode();
         using var ticketJson = JsonDocument.Parse(await ticketResponse.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
@@ -869,7 +1191,13 @@ public sealed class SessionSignalingTests
             socket.Dispose();
             throw new WebSocketException("The SignalR JSON handshake was rejected.");
         }
-        return new SignalSocket(socket);
+        var signalSocket = new SignalSocket(socket);
+        if (recoveryCycleId is not null && !await signalSocket.InvokeBooleanAsync("ConfirmRecoveryConnection"))
+        {
+            signalSocket.Dispose();
+            throw new WebSocketException("The authenticated recovery connection was not confirmed by the server.");
+        }
+        return signalSocket;
     }
 
     private static async Task<JsonElement?> ReceiveRevocationEventIfDeliveredAsync(SignalSocket socket, string target)
@@ -1005,6 +1333,31 @@ public sealed class SessionSignalingTests
             return await WaitForCompletionAsync(id);
         }
 
+        public async Task<bool> InvokeBooleanAsync(string target)
+        {
+            var id = await SendInvocationAsync(target);
+            return await ReadBooleanCompletionAsync(id);
+        }
+
+        public async Task<bool> InvokeBooleanAsync(string target, object? payload)
+        {
+            var id = await SendInvocationAsync(target, payload);
+            return await ReadBooleanCompletionAsync(id);
+        }
+
+        private async Task<bool> ReadBooleanCompletionAsync(string id)
+        {
+            var message = await ReadMatchingAsync(candidate =>
+                candidate.TryGetProperty("type", out var type) && type.GetInt32() == 3 &&
+                candidate.TryGetProperty("invocationId", out var invocationId) && invocationId.GetString() == id,
+                candidate => candidate.Clone());
+            if (message.TryGetProperty("error", out var error))
+                throw new WebSocketException(error.GetString() ?? "Recovery connection confirmation failed.");
+            if (!message.TryGetProperty("result", out var result)) return false;
+            if (result.ValueKind == JsonValueKind.True) return true;
+            return result.ValueKind == JsonValueKind.Object && result.TryGetProperty("bothParticipantsReady", out var ready) && ready.ValueKind == JsonValueKind.True;
+        }
+
         public async Task<string?> InvokeRawAsync(string target, string rawJsonArgument)
         {
             var id = Interlocked.Increment(ref _nextInvocationId).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -1019,6 +1372,14 @@ public sealed class SessionSignalingTests
             var message = JsonSerializer.Serialize(new { type = 1, invocationId = id, target, arguments = new[] { payload } }) + "\u001e";
             var bytes = Encoding.UTF8.GetBytes(message);
             await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, TestContext.Current.CancellationToken);
+            return id;
+        }
+
+        public async Task<string> SendInvocationAsync(string target)
+        {
+            var id = Interlocked.Increment(ref _nextInvocationId).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var message = JsonSerializer.Serialize(new { type = 1, invocationId = id, target, arguments = Array.Empty<object>() }) + "\u001e";
+            await _socket.SendAsync(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, TestContext.Current.CancellationToken);
             return id;
         }
 
@@ -1191,6 +1552,7 @@ public sealed class SessionSignalingTests
         public SessionOperationResult ReportRecoveryReadiness(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => inner.ReportRecoveryReadiness(sessionId, participantId, credential, cycleId, epoch, generation);
         public SessionOperationResult RequestReplacementNegotiation(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => inner.RequestReplacementNegotiation(sessionId, participantId, credential, cycleId, epoch, generation);
         public SessionOperationResult CompleteRecovery(Guid sessionId, Guid participantId, string? credential, Guid cycleId, bool exhausted) => inner.CompleteRecovery(sessionId, participantId, credential, cycleId, exhausted);
+        public SessionOperationResult SettleSignalRRecoveryConnection(AuthenticatedParticipant participant, Guid cycleId, IReadOnlyCollection<Guid> currentlyConnectedParticipantIds) => inner.SettleSignalRRecoveryConnection(participant, cycleId, currentlyConnectedParticipantIds);
         public SessionOperationResult ReadRecoveryState(Guid sessionId, Guid participantId, string? credential) => inner.ReadRecoveryState(sessionId, participantId, credential);
         public bool TryUseRecoveryTicketBudget(Guid sessionId, Guid participantId, string? credential, Guid cycleId) => inner.TryUseRecoveryTicketBudget(sessionId, participantId, credential, cycleId);
         public ConnectionTicketAuthorization? GetConnectionTicketAuthorization(AuthenticatedParticipant participant, Guid? recoveryCycleId) => inner.GetConnectionTicketAuthorization(participant, recoveryCycleId);

@@ -13,7 +13,8 @@ public sealed record AuthenticatedParticipant(Guid SessionId, Guid ParticipantId
 public sealed record SignalingParticipantContext(Guid SessionId, SessionStatus Status, DateTimeOffset? ConnectionDeadline,
     DateTimeOffset SignalingDeadline, AuthenticatedParticipant Sender, AuthenticatedParticipant Recipient,
     long Revision, long NegotiationEpoch, long ReadinessGeneration, SessionTransportStatus TransportStatus,
-    ParticipantRole? AuthorizedNegotiationInitiator, DateTimeOffset? NegotiationDeadline);
+    ParticipantRole? AuthorizedNegotiationInitiator, DateTimeOffset? NegotiationDeadline,
+    Guid? RecoveryCycleId = null, bool RecoveryActive = false, bool ReplacementUsed = false);
 public sealed record SessionTransportSnapshot(SessionTransportStatus Status, string NegotiationEpoch, string ReadinessGeneration, bool CreatorReady, bool JoinerReady);
 public sealed record RecoveryCycleSnapshot(string CycleId, RecoveryPurpose Purpose, RecoveryCycleStatus Status, DateTimeOffset StartedAt, DateTimeOffset DeadlineAt, DateTimeOffset PassiveDeadlineAt, DateTimeOffset? ReplacementDeadlineAt, bool ReplacementUsed, int CreatorTicketIssuancesRemaining, int JoinerTicketIssuancesRemaining, DateTimeOffset? CooldownUntil);
 public sealed record ConnectionTicketAuthorization(Guid? RecoveryCycleId, DateTimeOffset? AuthorizationDeadline);

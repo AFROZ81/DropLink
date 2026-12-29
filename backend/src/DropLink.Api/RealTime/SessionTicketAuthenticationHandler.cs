@@ -31,8 +31,11 @@ public sealed class SessionTicketAuthenticationHandler(
             !Guid.TryParse(sessionValues[0], out var sessionId))
             return InvalidTicket();
 
-        var participant = tickets.Consume(sessionId, ticket);
-        if (participant is null) return InvalidTicket();
+        var consumed = tickets.ConsumeForConnection(sessionId, ticket);
+        if (consumed is null) return InvalidTicket();
+        var participant = consumed.Participant;
+        if (consumed.RecoveryCycleId is { } authenticatedCycleId)
+            Context.Items[SessionTicketTransport.RecoveryCycleItemKey] = authenticatedCycleId;
 
         var claims = new[]
         {
@@ -41,6 +44,8 @@ public sealed class SessionTicketAuthenticationHandler(
             new Claim(ClaimTypes.Role, participant.Role.ToString()),
             new Claim("permission", participant.Permission.ToString())
         };
+        if (consumed.RecoveryCycleId is { } recoveryCycleId)
+            claims = [.. claims, new Claim("recovery_cycle_id", recoveryCycleId.ToString("D"))];
         var identity = new ClaimsIdentity(claims, Scheme.Name);
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
     }
@@ -70,6 +75,7 @@ public sealed class SessionTicketAuthenticationHandler(
 public static class SessionTicketTransport
 {
     public static readonly object TicketItemKey = new();
+    public static readonly object RecoveryCycleItemKey = new();
 
     public static void CaptureAndRedact(HttpContext context)
     {

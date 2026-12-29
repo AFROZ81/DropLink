@@ -138,6 +138,7 @@ function makeSignaling(
       expect(options?.timeoutMs).toBeLessThanOrEqual(10_000);
       return { kind: "accepted" } as const;
     }),
+    awaitReplacementPeerReadiness: vi.fn(async () => ({ ready: true as const, negotiationId })),
   };
   const sentOffers: SdpOfferRequest[] = [];
   const sentAnswers: SdpAnswerRequest[] = [];
@@ -210,6 +211,80 @@ describe("WebRtcSessionController", () => {
     await expect(created.controller.startInitialNegotiation(signaling.signaling)).resolves.toMatchObject({ succeeded: false, failure: "not_authorized" });
     expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledTimes(role === "Creator" ? 1 : 0);
     expect(signaling.signaling.sendSignalingAnswer).toHaveBeenCalledTimes(role === "Joiner" ? 1 : 0);
+    created.controller.dispose();
+  });
+
+  it("waits for the authenticated counterpart peer before the Creator creates or sends a replacement offer", async () => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, generation: nextGeneration++, peerGeneration: 9, negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity, authorization: replacementAuthorization,
+      createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected replacement controller creation");
+    let release!: (ready: { ready: true; negotiationId: string } | { ready: false }) => void;
+    const signaling = makeSignaling(peer.steps);
+    vi.mocked(signaling.signaling.awaitReplacementPeerReadiness!).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+
+    const negotiation = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.awaitReplacementPeerReadiness).toHaveBeenCalledOnce());
+    expect(signaling.consumer()).not.toBeNull();
+    expect(peer.createOffer).not.toHaveBeenCalled();
+    expect(signaling.signaling.sendSignalingOffer).not.toHaveBeenCalled();
+    expect(signaling.signaling.awaitReplacementPeerReadiness).toHaveBeenCalledWith({ sessionId: replacementIdentity.sessionId,
+      recoveryCycleId: replacementAuthorization.replacement.cycleId, negotiationEpoch: "2", readinessGeneration: "3", negotiationId },
+    replacementAuthorization.replacement.replacementDeadlineAt, { signal: undefined });
+
+    release({ ready: true, negotiationId });
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingOffer).toHaveBeenCalledOnce());
+    expect(peer.createOffer).toHaveBeenCalledOnce();
+    created.controller.dispose();
+    await expect(negotiation).resolves.toMatchObject({ succeeded: false, failure: "cancelled" });
+  });
+
+  it("keeps the Joiner subscribed but does not process replacement signaling until its peer rendezvous is confirmed", async () => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, role: "Joiner" as const, generation: nextGeneration++, peerGeneration: 9,
+      negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity, authorization: replacementAuthorization,
+      createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected replacement controller creation");
+    let release!: (ready: { ready: true; negotiationId: string } | { ready: false }) => void;
+    const signaling = makeSignaling(peer.steps);
+    vi.mocked(signaling.signaling.awaitReplacementPeerReadiness!).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+
+    const negotiation = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.awaitReplacementPeerReadiness).toHaveBeenCalledOnce());
+    expect(signaling.consumer()).not.toBeNull();
+    expect(peer.createAnswer).not.toHaveBeenCalled();
+    expect(signaling.signaling.sendSignalingAnswer).not.toHaveBeenCalled();
+    release({ ready: true, negotiationId });
+    await Promise.resolve();
+    signaling.emit({ event: "OfferReceived", sessionId: replacementIdentity.sessionId, negotiationId,
+      negotiationEpoch: "2", senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" });
+    await vi.waitFor(() => expect(signaling.signaling.sendSignalingAnswer).toHaveBeenCalledOnce());
+    expect(signaling.signaling.sendSignalingOffer).not.toHaveBeenCalled();
+    created.controller.dispose();
+    await expect(negotiation).resolves.toMatchObject({ succeeded: true, negotiationId });
+  });
+
+  it("rejects a replacement offer whose negotiation ID differs from the authenticated rendezvous", async () => {
+    const peer = new FakePeerConnection();
+    const replacementIdentity = { ...identity, role: "Joiner" as const, generation: nextGeneration++, peerGeneration: 9,
+      negotiationEpoch: "2", readinessGeneration: "3", ownershipScope: {} };
+    const created = WebRtcSessionController.create(options({ identity: replacementIdentity, authorization: replacementAuthorization,
+      createNegotiationId: () => negotiationId }), makeFactory(peer));
+    if (!created.created) throw new Error("Expected replacement controller creation");
+    const signaling = makeSignaling(peer.steps);
+    let release!: (ready: { ready: true; negotiationId: string } | { ready: false }) => void;
+    vi.mocked(signaling.signaling.awaitReplacementPeerReadiness!).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const negotiation = created.controller.startAuthorizedReplacementNegotiation(signaling.signaling);
+    await vi.waitFor(() => expect(signaling.signaling.awaitReplacementPeerReadiness).toHaveBeenCalledOnce());
+    release({ ready: true, negotiationId });
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    signaling.emit({ event: "OfferReceived", sessionId: replacementIdentity.sessionId,
+      negotiationId: "66666666-6666-4666-8666-666666666666", negotiationEpoch: "2",
+      senderParticipantId: remoteParticipantId, sdp: "v=0\r\n" });
+    await expect(negotiation).resolves.toMatchObject({ succeeded: false, failure: "invalid_or_conflicting_signal" });
+    expect(signaling.signaling.sendSignalingAnswer).not.toHaveBeenCalled();
     created.controller.dispose();
   });
 

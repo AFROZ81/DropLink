@@ -12,7 +12,18 @@ export type SessionRealtimeEventName =
   | "TransferRequested" | "TransferStateChanged" | "TransferProgress";
 
 export type SessionSignalingEventName = "OfferReceived" | "AnswerReceived" | "IceCandidateReceived";
-export type SessionRealtimeHubEventName = SessionRealtimeEventName | SessionSignalingEventName;
+export type SessionRealtimeHubEventName = SessionRealtimeEventName | SessionSignalingEventName | "ReplacementPeerReady";
+
+export interface ReplacementPeerReadyRequest {
+  sessionId: string;
+  recoveryCycleId: string;
+  negotiationEpoch: string;
+  readinessGeneration: string;
+  negotiationId: string | null;
+}
+
+export type ReplacementPeerReadyNotification = Omit<ReplacementPeerReadyRequest, "negotiationId"> & { negotiationId: string };
+export type ReplacementPeerReadinessResult = { ready: true; negotiationId: string } | { ready: false };
 
 export interface SdpOfferRequest {
   sessionId: string;
@@ -77,6 +88,14 @@ export interface TransportStateChangedNotification {
   readinessGeneration: string;
   state: "Unavailable" | "Negotiating" | "Ready";
   authorizedNegotiationInitiator: "Creator" | null;
+}
+
+export function parseReplacementPeerReadyNotification(value: unknown, expectedSessionId: string): ReplacementPeerReadyNotification | null {
+  if (!isRecord(value) || value.sessionId !== expectedSessionId || !isGuid(value.sessionId) || !isGuid(value.recoveryCycleId) ||
+      !isCanonicalSessionCounter(value.negotiationEpoch) || value.negotiationEpoch === "0" ||
+      !isCanonicalSessionCounter(value.readinessGeneration) || value.readinessGeneration === "0" || !isGuid(value.negotiationId)) return null;
+  return { sessionId: value.sessionId, recoveryCycleId: value.recoveryCycleId,
+    negotiationEpoch: value.negotiationEpoch, readinessGeneration: value.readinessGeneration, negotiationId: value.negotiationId };
 }
 
 export const signalingErrorCodes = [

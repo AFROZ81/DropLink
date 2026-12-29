@@ -11,6 +11,7 @@ import {
   parseSessionTransferNotification,
   parseSessionSignalingEvent,
   parseSignalingInvocationResult,
+  parseReplacementPeerReadyNotification,
   validateSessionSignalingRequest,
   type IceCandidateRequest,
   type SessionRealtimeEventName,
@@ -22,6 +23,8 @@ import {
   type SdpAnswerRequest,
   type SdpOfferRequest,
   type SignalingInvocationOutcome,
+  type ReplacementPeerReadyRequest,
+  type ReplacementPeerReadinessResult,
 } from "./sessionRealtimeContracts";
 
 export const SESSION_REALTIME_START_TIMEOUT_MS = 20_000;
@@ -72,6 +75,19 @@ interface ConnectionAttempt {
   signalingInFlight: boolean;
   signalingFaulted: boolean;
   obsoleteController: AbortController;
+  replacementReadinessWaiters: Map<string, ReplacementReadinessWaiter>;
+}
+
+interface ReplacementReadinessWaiter {
+  promise: Promise<ReplacementPeerReadinessResult>;
+  deadlineAt: number;
+  expectedNegotiationId: string | null;
+  version: number;
+  active: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve(value: ReplacementPeerReadinessResult): void;
+  wake(): void;
+  waitForChange(version: number): Promise<void>;
 }
 
 type DeadlineResult<T> = { kind: "completed"; value: T } | { kind: "failed" } | { kind: "timeout" } | { kind: "cancelled" };
@@ -81,7 +97,7 @@ const lifecycleEventNames: readonly SessionRealtimeEventName[] = [
   "TransferRequested", "TransferStateChanged", "TransferProgress",
 ];
 const signalingEventNames: readonly SessionSignalingEventName[] = ["OfferReceived", "AnswerReceived", "IceCandidateReceived"];
-const eventNames: readonly SessionRealtimeHubEventName[] = [...lifecycleEventNames, ...signalingEventNames];
+const eventNames: readonly SessionRealtimeHubEventName[] = [...lifecycleEventNames, ...signalingEventNames, "ReplacementPeerReady"];
 
 export function createSignalRConnection(url: string, options: IHttpConnectionOptions): HubConnection {
   return new HubConnectionBuilder()
@@ -125,6 +141,100 @@ export class SessionRealtimeClient {
 
   sendIceCandidate(request: IceCandidateRequest, options: SessionSignalingInvokeOptions): Promise<SignalingInvocationOutcome> {
     return this.invokeSignaling("SendIceCandidate", request, options);
+  }
+
+  async confirmRecoveryConnection(signal?: AbortSignal): Promise<boolean> {
+    const attempt = this.current;
+    if (!attempt || attempt.obsolete || this.current !== attempt || attempt.connection.state !== HubConnectionState.Connected || signal?.aborted)
+      return false;
+    let invocation: Promise<unknown>;
+    try { invocation = Promise.resolve(attempt.connection.invoke<unknown>("ConfirmRecoveryConnection")); }
+    catch { return false; }
+    const outcome = await withDeadline(invocation, SESSION_SIGNALING_INVOKE_TIMEOUT_MS, signal);
+    return outcome.kind === "completed" && outcome.value === true && !attempt.obsolete && this.current === attempt && !signal?.aborted;
+  }
+
+  waitForReplacementPeerReadiness(request: ReplacementPeerReadyRequest, deadlineAt: string,
+    options: SessionSignalingInvokeOptions): Promise<ReplacementPeerReadinessResult> {
+    const attempt = this.current;
+    const deadline = Date.parse(deadlineAt);
+    if (!attempt || attempt.obsolete || this.current !== attempt || attempt.options.generation !== options.generation ||
+        attempt.options.sessionId !== request.sessionId || attempt.connection.state !== HubConnectionState.Connected ||
+        !isGuid(request.recoveryCycleId) || !isCanonicalPositiveCounter(request.negotiationEpoch) ||
+        !isCanonicalPositiveCounter(request.readinessGeneration) ||
+        !(request.negotiationId === null || isGuid(request.negotiationId)) || !Number.isFinite(deadline) || deadline <= Date.now() || options.signal?.aborted)
+      return Promise.resolve({ ready: false });
+
+    const key = replacementReadinessKey(request);
+    const existing = attempt.replacementReadinessWaiters.get(key);
+    if (existing) return existing.expectedNegotiationId === request.negotiationId ? existing.promise : Promise.resolve({ ready: false });
+
+    let finish!: (value: ReplacementPeerReadinessResult) => void;
+    let wakeVersion = 0;
+    const waiters = new Set<() => void>();
+    const promise = new Promise<ReplacementPeerReadinessResult>((resolve) => {
+      finish = (value) => {
+        const waiter = attempt.replacementReadinessWaiters.get(key);
+        if (!waiter?.active) return;
+        waiter.active = false;
+        clearTimeout(waiter.timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        attempt.replacementReadinessWaiters.delete(key);
+        for (const wake of waiters) wake();
+        waiters.clear();
+        resolve(value);
+      };
+    });
+    const timer = setTimeout(() => finish({ ready: false }), Math.max(1, deadline - Date.now()));
+    const onAbort = () => finish({ ready: false });
+    const waiter: ReplacementReadinessWaiter = {
+      promise, deadlineAt: deadline, expectedNegotiationId: request.negotiationId, version: wakeVersion, active: true, timer, resolve: finish,
+      wake: () => {
+        wakeVersion += 1;
+        waiter.version = wakeVersion;
+        for (const wake of waiters) wake();
+        waiters.clear();
+      },
+      waitForChange: (version) => waiter.version !== version || !waiter.active
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => waiters.add(resolve)),
+    };
+    attempt.replacementReadinessWaiters.set(key, waiter);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) finish({ ready: false });
+
+    void (async () => {
+      while (waiter.active && !attempt.obsolete && this.current === attempt && Date.now() < deadline) {
+        const version = waiter.version;
+        let invocation: Promise<unknown>;
+        try { invocation = Promise.resolve(attempt.connection.invoke<unknown>("AnnounceReplacementPeerReady", request)); }
+        catch { finish({ ready: false }); return; }
+        const outcome = await withDeadline(invocation, Math.min(SESSION_SIGNALING_INVOKE_TIMEOUT_MS,
+          Math.max(1, deadline - Date.now())), options.signal);
+        if (!waiter.active) return;
+        if (attempt.obsolete || this.current !== attempt || attempt.options.generation !== options.generation || options.signal?.aborted ||
+            outcome.kind !== "completed") { finish({ ready: false }); return; }
+        const result = parseReplacementReadinessResult(outcome.value);
+        if (!result) { finish({ ready: false }); return; }
+        if (result.ready) {
+          if (waiter.expectedNegotiationId !== null && result.negotiationId !== waiter.expectedNegotiationId) { finish({ ready: false }); return; }
+          finish(result);
+          return;
+        }
+        // The first participant waits for a best-effort notification. Foreground reconciliation
+        // signals the same waiter, which re-announces and asks the server for authoritative state.
+        await waiter.waitForChange(version);
+      }
+      finish({ ready: false });
+    })().catch(() => finish({ ready: false }));
+    return promise;
+  }
+
+  /** Re-announces only active replacement readiness while the existing replacement deadline runs. */
+  reconcileReplacementPeerReadiness(): void {
+    const attempt = this.current;
+    if (!attempt || attempt.obsolete || this.current !== attempt) return;
+    for (const waiter of attempt.replacementReadinessWaiters.values()) waiter.wake();
   }
 
   private async invokeSignaling(
@@ -229,11 +339,12 @@ export class SessionRealtimeClient {
     const attempt: ConnectionAttempt = {
       connection, options: { ...options, generation: options.generation ?? 0 }, handlers: new Map(), obsolete: false, stopPromise: null,
       startTask: null, startSettled: false, stopCompleted: false, signalingInFlight: false, signalingFaulted: false,
-      obsoleteController: new AbortController(),
+      obsoleteController: new AbortController(), replacementReadinessWaiters: new Map(),
     };
     this.current = attempt;
     this.registerNotificationHandlers(attempt);
     connection.onclose(() => {
+      this.finishReplacementReadinessWaiters(attempt);
       if (!attempt.obsolete && this.current === attempt) options.onClosed();
     });
 
@@ -325,6 +436,13 @@ export class SessionRealtimeClient {
           try { attempt.options.onSignaling(signalingEvent); } catch { /* Consumer failures do not escape the transport handler. */ }
           return;
         }
+        if (event === "ReplacementPeerReady") {
+          const notification = parseReplacementPeerReadyNotification(args[0], attempt.options.sessionId);
+          if (!notification) return;
+          const waiter = attempt.replacementReadinessWaiters.get(replacementReadinessKey(notification));
+          if (waiter && (waiter.expectedNegotiationId === null || waiter.expectedNegotiationId === notification.negotiationId)) waiter.wake();
+          return;
+        }
         if (event === "TransferRequested" || event === "TransferStateChanged" || event === "TransferProgress") {
           const transferNotification = parseSessionTransferNotification(event, args[0], attempt.options.sessionId);
           if (transferNotification && attempt.options.onTransferNotification) {
@@ -342,9 +460,35 @@ export class SessionRealtimeClient {
   }
 
   private removeNotificationHandlers(attempt: ConnectionAttempt): void {
+    this.finishReplacementReadinessWaiters(attempt);
     for (const [event, handler] of attempt.handlers) attempt.connection.off(event, handler);
     attempt.handlers.clear();
   }
+
+  private finishReplacementReadinessWaiters(attempt: ConnectionAttempt): void {
+    for (const waiter of [...attempt.replacementReadinessWaiters.values()]) waiter.resolve({ ready: false });
+  }
+}
+
+function replacementReadinessKey(request: ReplacementPeerReadyRequest): string {
+  return `${request.sessionId}:${request.recoveryCycleId}:${request.negotiationEpoch}:${request.readinessGeneration}`;
+}
+
+function isCanonicalPositiveCounter(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]*$/u.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+}
+
+function parseReplacementReadinessResult(value: unknown): ReplacementPeerReadinessResult | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const result = value as Record<string, unknown>;
+  if (result.bothParticipantsReady === false && result.negotiationId === null) return { ready: false };
+  if (result.bothParticipantsReady === true && isGuid(result.negotiationId)) return { ready: true, negotiationId: result.negotiationId };
+  return null;
+}
+
+function isGuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value) &&
+    value !== "00000000-0000-0000-0000-000000000000";
 }
 
 function withDeadline<T>(task: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<DeadlineResult<T>> {

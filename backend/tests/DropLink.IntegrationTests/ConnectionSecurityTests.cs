@@ -311,7 +311,9 @@ public sealed class ConnectionSecurityTests
         var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
         var firstCycle = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
         var firstTicket = tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, firstCycle).Ticket!;
-        Assert.True(manager.CompleteRecovery(creator.SessionId, creator.ParticipantId, creator.Credential, firstCycle, exhausted: false).Succeeded);
+        Assert.False(manager.CompleteRecovery(creator.SessionId, creator.ParticipantId, creator.Credential, firstCycle, exhausted: false).Succeeded);
+        Assert.Equal(RecoveryCycleStatus.Active, manager.ReadRecoveryState(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Recovery!.Status);
+        Assert.True(manager.CompleteRecovery(creator.SessionId, creator.ParticipantId, creator.Credential, firstCycle, exhausted: true).Succeeded);
         Assert.Equal(ConnectionTicketIssueError.Unavailable, tickets.Issue(manager.Authenticate(creator.SessionId, creator.Credential)!, firstCycle).Error);
         Assert.Equal(1, tickets.CleanupExpired());
         Assert.Null(tickets.Consume(creator.SessionId, firstTicket.Value));

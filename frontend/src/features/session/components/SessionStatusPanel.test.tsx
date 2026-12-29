@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { RecoveryCycleStatusResponse } from "../model/sessionContracts";
 import { createInitialSessionState, type SessionState } from "../model/sessionState";
 import { useSession } from "../state/useSession";
 import { SessionStatusPanel } from "./SessionStatusPanel";
@@ -10,8 +11,14 @@ const baseSession = {
   sessionId: "11111111-1111-4111-8111-111111111111", participantId: "22222222-2222-4222-8222-222222222222",
   role: "Creator" as const, permission: "Approved" as const, status: "Connecting" as const,
   revision: 2, pendingParticipantId: null, createdAt: "2030-01-01T00:00:00Z", pairingCode: null,
-  pairingCodeExpiresAt: null, reconciliationRequired: false, terminalStatus: null,
+  pairingCodeExpiresAt: null, reconciliationRequired: false, terminalStatus: null, recovery: null, recoveryRetryEligible: false,
 };
+const recoveryCycle = (status: RecoveryCycleStatusResponse["status"]): RecoveryCycleStatusResponse => ({
+  cycleId: "33333333-3333-4333-8333-333333333333", purpose: "Transport", status, startedAt: "2030-01-01T00:00:00Z",
+  deadlineAt: "2030-01-01T00:02:00Z", passiveDeadlineAt: "2030-01-01T00:00:30Z", replacementDeadlineAt: null,
+  replacementUsed: false, replacementEligible: status === "Active", participantTicketIssuancesRemaining: 6,
+  cooldownUntil: null, retryEligible: status === "Exhausted", authorizedNegotiationInitiator: null,
+});
 const sessionState = (status: "AwaitingApproval" | "Connecting" | "Connected" | "Closed" | "Expired" | "Failed", role: "Creator" | "Joiner" = "Creator"): SessionState => ({
   ...createInitialSessionState(), session: { ...baseSession, role, status, terminalStatus: ["Closed", "Expired", "Failed"].includes(status) ? status as "Closed" | "Expired" | "Failed" : null },
 });
@@ -48,6 +55,41 @@ describe("SessionStatusPanel", () => {
     render(<SessionStatusPanel state={state} />);
     expect(screen.getByRole("heading", { name: "Connection interrupted" })).toBeInTheDocument();
     expect(screen.getByText(/Automatic recovery could not restore the connection/)).toBeInTheDocument();
+  });
+
+  it("distinguishes active recovery from an exhausted cycle with an eligible explicit retry", () => {
+    const active = sessionState("Connected");
+    active.webRtc = "temporarily_interrupted";
+    active.session!.recovery = recoveryCycle("Active");
+    const { rerender } = render(<SessionStatusPanel state={active} onRetryConnection={vi.fn(async () => true)} />);
+    expect(screen.getByRole("heading", { name: "Reconnecting…" })).toBeInTheDocument();
+    expect(screen.getByText("Automatic recovery is in progress. Your session remains active.")).toBeInTheDocument();
+
+    const exhausted = sessionState("Connected");
+    exhausted.webRtc = "temporarily_interrupted";
+    exhausted.session!.recovery = recoveryCycle("Exhausted");
+    exhausted.session!.recoveryRetryEligible = true;
+    rerender(<SessionStatusPanel state={exhausted} onRetryConnection={vi.fn(async () => true)} />);
+    expect(screen.getByRole("heading", { name: "Connection interrupted" })).toBeInTheDocument();
+    expect(screen.getByText("Automatic recovery ended. You can retry the connection; your session remains active.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeInTheDocument();
+  });
+
+  it("does not imply retry availability after exhausted recovery when the backend denies it", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    state.session!.recovery = recoveryCycle("Exhausted");
+    render(<SessionStatusPanel state={state} onRetryConnection={vi.fn(async () => true)} />);
+    expect(screen.getByText("Automatic recovery ended and another attempt is not currently available. Your session remains active.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry connection" })).not.toBeInTheDocument();
+  });
+
+  it("describes temporary peer interruption without claiming automatic recovery is disabled", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    render(<SessionStatusPanel state={state} />);
+    expect(screen.getByText("The peer connection is temporarily interrupted. Your session remains active.")).toBeInTheDocument();
+    expect(screen.queryByText(/no automatic reconnection is attempted/i)).not.toBeInTheDocument();
   });
 
   it("offers explicit retry only when the authoritative snapshot says it is eligible", async () => {

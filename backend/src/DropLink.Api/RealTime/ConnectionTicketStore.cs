@@ -7,10 +7,13 @@ public interface IConnectionTicketStore
 {
     ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant, Guid? recoveryCycleId = null);
     AuthenticatedParticipant? Consume(Guid sessionId, string? ticket);
+    ConsumedConnectionTicket? ConsumeForConnection(Guid sessionId, string? ticket);
     int RevokeParticipant(Guid sessionId, Guid participantId);
     int RevokeSession(Guid sessionId);
     int CleanupExpired();
 }
+
+public sealed record ConsumedConnectionTicket(AuthenticatedParticipant Participant, Guid? RecoveryCycleId);
 
 public enum ConnectionTicketIssueError { None, Unauthorized, CapacityReached, Unavailable }
 
@@ -133,6 +136,9 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
     }
 
     public AuthenticatedParticipant? Consume(Guid sessionId, string? ticket)
+        => ConsumeForConnection(sessionId, ticket)?.Participant;
+
+    public ConsumedConnectionTicket? ConsumeForConnection(Guid sessionId, string? ticket)
     {
         if (!TryDecodeCanonicalTicket(ticket, out var ticketBytes)) return null;
         var verifierBytes = SHA256.HashData(ticketBytes);
@@ -160,7 +166,7 @@ public sealed class InMemoryConnectionTicketStore : IConnectionTicketStore
             CryptographicOperations.ZeroMemory(verifierBytes);
         }
 
-        return record!.Participant;
+        return new ConsumedConnectionTicket(record!.Participant, record.RecoveryCycleId);
     }
 
     public int CleanupExpired()

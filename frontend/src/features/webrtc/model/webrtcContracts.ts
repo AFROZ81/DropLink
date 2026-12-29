@@ -1,4 +1,5 @@
 import type { SessionContextValue } from "../../session/state/useSession";
+import type { ReplacementPeerReadyRequest, ReplacementPeerReadinessResult } from "../../session/realtime/sessionRealtimeContracts";
 
 export type WebRtcLocalStatus =
   | "new"
@@ -104,7 +105,11 @@ export type WebRtcNegotiationResult =
 
 /** Uses the existing provider's typed H.2 boundary; H.4 does not own a SignalR connection. */
 export type WebRtcSignalingBoundary = Pick<SessionContextValue,
-  "subscribeSignaling" | "sendSignalingOffer" | "sendSignalingAnswer" | "sendSignalingIceCandidate">;
+  "subscribeSignaling" | "sendSignalingOffer" | "sendSignalingAnswer" | "sendSignalingIceCandidate"> & {
+    /** Replacement-only authenticated barrier; it never reports DataChannel readiness. */
+    awaitReplacementPeerReadiness?(request: ReplacementPeerReadyRequest,
+      deadlineAt: string, options: { signal?: AbortSignal }): Promise<ReplacementPeerReadinessResult>;
+  };
 
 export const WEBRTC_DATA_CHANNEL_LABEL = "droplink-content-v1";
 export const WEBRTC_DATA_CHANNEL_PROTOCOL = "droplink.v1";

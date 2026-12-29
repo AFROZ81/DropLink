@@ -149,7 +149,10 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
                     : (ParticipantRole?)null;
             return new(session.Id, session.Status, session.ConnectionDeadline, signalingDeadline, sender, recipient,
                 session.Revision, session.NegotiationEpoch, session.ReadinessGeneration, session.TransportStatus,
-                authorizedInitiator, session.Status == SessionStatus.Connecting ? session.ConnectionDeadline : replacementDeadline);
+                authorizedInitiator, session.Status == SessionStatus.Connecting ? session.ConnectionDeadline : replacementDeadline,
+                recovery is { Status: RecoveryCycleStatus.Active } activeRecovery && Guid.TryParse(activeRecovery.CycleId, out var activeCycleId)
+                    ? activeCycleId : null,
+                recovery?.Status == RecoveryCycleStatus.Active, recovery?.ReplacementUsed == true);
         }
     }
     public SessionOperationResult ReadStatus(Guid sessionId, Guid participantId, string? credential)
@@ -290,6 +293,31 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
     public SessionOperationResult CompleteRecovery(Guid sessionId, Guid participantId, string? credential, Guid cycleId, bool exhausted) =>
         MutateRecovery(sessionId, participantId, credential, cycleId, (session, role, now) => exhausted ? session.ExhaustRecovery(cycleId, now) : CompleteActiveRecovery(session, cycleId, now));
 
+    public SessionOperationResult SettleSignalRRecoveryConnection(AuthenticatedParticipant participant, Guid cycleId,
+        IReadOnlyCollection<Guid> currentlyConnectedParticipantIds)
+    {
+        lock (Gate)
+        {
+            var now = time.GetUtcNow();
+            var before = _sessions.TryGetValue(participant.SessionId, out var existing) ? existing.Snapshot() : null;
+            Sweep(now);
+            if (!_sessions.TryGetValue(participant.SessionId, out var session)) return SessionOperationResult.Fail(SessionError.NotFound);
+            if (participant.Permission != ParticipantPermission.Approved ||
+                ResolveTicketParticipant(participant.SessionId, participant.ParticipantId) != participant)
+                return SessionOperationResult.Fail(SessionError.Unauthorized);
+            var bothApprovedParticipantsConnected = session.JoinerId is { } joinerId &&
+                session.JoinerPermission == ParticipantPermission.Approved &&
+                currentlyConnectedParticipantIds.Contains(session.Creator!.ParticipantId) &&
+                currentlyConnectedParticipantIds.Contains(joinerId);
+            var settlement = session.SettleSignalRRecoveryConnection(cycleId, bothApprovedParticipantsConnected, now);
+            if (!settlement.Authorized)
+                return SessionOperationResult.Fail(SessionError.Conflict);
+
+            var snapshot = session.Snapshot(session.CanStartRecovery(now));
+            return new(SessionError.None, snapshot, StateChanged: settlement.Changed || HasTransportChanged(before, snapshot));
+        }
+    }
+
     public SessionOperationResult ReadRecoveryState(Guid sessionId, Guid participantId, string? credential)
     {
         lock (Gate)
@@ -416,7 +444,7 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
     private static bool CompleteActiveRecovery(Session session, Guid cycleId, DateTimeOffset now)
     {
         if (session.RecoverySnapshot is not { Status: RecoveryCycleStatus.Active, CycleId: var activeId } cycle || !Guid.TryParse(activeId, out var parsed) || parsed != cycleId ||
-            cycle.Purpose == RecoveryPurpose.Transport && session.TransportStatus != SessionTransportStatus.Ready) return false;
+            cycle.Purpose != RecoveryPurpose.Transport || session.TransportStatus != SessionTransportStatus.Ready) return false;
         session.FinishRecoveryCycle(RecoveryCycleStatus.Completed, now);
         return true;
     }

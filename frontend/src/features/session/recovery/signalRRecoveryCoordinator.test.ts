@@ -63,6 +63,51 @@ describe("SignalRRecoveryCoordinator", () => {
     expect(fixture.requestTicket).toHaveBeenCalledWith(cycleId, expect.any(AbortSignal));
   });
 
+  it("accepts server-confirmed SignalR cycle completion after the registered connection returns", async () => {
+    const fixture = dependencies();
+    let statusCalls = 0;
+    fixture.getStatus.mockImplementation(async () => {
+      statusCalls += 1;
+      return status({ recovery: statusCalls < 3 ? cycle() : cycle({ status: "Completed" }) });
+    });
+    await expect(new SignalRRecoveryCoordinator().run("owner-1", fixture.deps))
+      .resolves.toEqual({ kind: "reconnected", cycleId, attempts: 1 });
+  });
+
+  it("recognizes matching server completion when the client observes it after the original deadline", async () => {
+    const fixture = dependencies();
+    const deadline = Date.parse("2100-01-01T00:02:00Z");
+    let clock = Date.parse("2100-01-01T00:00:01Z");
+    let statusCalls = 0;
+    fixture.deps.now = () => clock;
+    fixture.getStatus.mockImplementation(async () => {
+      statusCalls += 1;
+      return status({ recovery: statusCalls < 3 ? cycle({ deadlineAt: new Date(deadline).toISOString() }) :
+        cycle({ status: "Completed", deadlineAt: new Date(deadline).toISOString() }) });
+    });
+    fixture.connect.mockImplementation(async () => { clock = deadline + 1; return true; });
+    await expect(new SignalRRecoveryCoordinator().run("owner-1", fixture.deps))
+      .resolves.toEqual({ kind: "reconnected", cycleId, attempts: 1 });
+  });
+
+  it("does not report a reconnected result when the authoritative cycle identity changed", async () => {
+    const fixture = dependencies();
+    let statusCalls = 0;
+    fixture.getStatus.mockImplementation(async () => {
+      statusCalls += 1;
+      return status({ recovery: statusCalls < 3 ? cycle() : cycle({ cycleId: "55555555-5555-4555-8555-555555555555" }) });
+    });
+    await expect(new SignalRRecoveryCoordinator().run("owner-1", fixture.deps))
+      .resolves.toMatchObject({ kind: "exhausted", reason: "stale_revision", cycleId });
+  });
+
+  it("does not report SignalR reconnection as successful when the same cycle is exhausted", async () => {
+    const fixture = dependencies();
+    fixture.getStatus.mockImplementation(async () => status({ recovery: cycle({ status: "Exhausted" }) }));
+    await expect(new SignalRRecoveryCoordinator().run("owner-1", fixture.deps))
+      .resolves.toMatchObject({ kind: "exhausted", reason: "deadline", cycleId });
+  });
+
   it("reuses a recovery-operation request ID only for the exact same command after an ambiguous response", async () => {
     const fixture = dependencies();
     fixture.executeCommand.mockRejectedValueOnce(new SessionApiError("network_failure"));

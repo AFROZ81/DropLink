@@ -136,13 +136,26 @@ export class WebRtcRecoveryCoordinator {
         if (cycle.status === "Exhausted") return fail("backend_exhausted");
       }
       if (cycle?.status === "Exhausted" && !status.recoveryRetryEligible) return fail("backend_exhausted");
-      if (cycle?.status === "Active" && cycle.purpose !== "Transport") return fail("ineligible");
+      if (cycle?.status === "Active" && cycle.purpose !== "Transport" && cycle.purpose !== "SignalROnly") return fail("ineligible");
+      if (cycle?.status === "Active" && cycle.purpose === "SignalROnly" && transport.status !== "Ready") {
+        const transition: RecoveryCommandRequest = { requestId: (deps.requestId ?? newRequestId)(), operation: "startTransport",
+          expectedSessionRevision: status.revision, recoveryCycleId: cycle.cycleId, negotiationEpoch: transport.negotiationEpoch,
+          readinessGeneration: transport.readinessGeneration };
+        const transitioned = await deps.command(transition, signal);
+        if (!current()) return fail(signal.aborted ? "cancelled" : "invalid_owner");
+        if (transitioned.requestId !== transition.requestId || transitioned.sessionId !== identity.sessionId || !transitioned.transport ||
+            transitioned.recovery?.cycleId !== cycle.cycleId || transitioned.recovery.status !== "Active" || transitioned.recovery.purpose !== "Transport" ||
+            transitioned.transport.negotiationEpoch !== transport.negotiationEpoch || transitioned.revision <= status.revision) return fail("stale");
+        status = { ...status, revision: transitioned.revision, transport: transitioned.transport, recovery: transitioned.recovery };
+        transport = transitioned.transport;
+        cycle = transitioned.recovery;
+      }
       if (!cycle || cycle.status !== "Active") {
         if (!allowStart) return fail("ineligible");
         if (!status.recoveryRetryEligible)
           return fail(cycle?.cooldownUntil && Date.parse(cycle.cooldownUntil) > now() ? "cooldown" : cycle?.status === "Exhausted" ? "backend_exhausted" : "ineligible");
         const request: RecoveryCommandRequest = { requestId: (deps.requestId ?? newRequestId)(), operation: "startTransport",
-          expectedSessionRevision: status.revision, recoveryCycleId: null, negotiationEpoch: transport.negotiationEpoch,
+          expectedSessionRevision: status.revision, recoveryCycleId: cycle?.status === "Active" ? cycle.cycleId : null, negotiationEpoch: transport.negotiationEpoch,
           readinessGeneration: transport.readinessGeneration };
         const started = await deps.command(request, signal);
         if (!current()) return fail(signal.aborted ? "cancelled" : "invalid_owner");
@@ -153,15 +166,15 @@ export class WebRtcRecoveryCoordinator {
         transport = started.transport;
         status = { ...status, revision: started.revision, transport: started.transport, recovery: cycle };
       }
-      if (!cycle || cycle.status !== "Active" || cycle.purpose !== "Transport" || cycle.deadlineAt === null) return fail("stale");
+      if (!cycle || cycle.status !== "Active" || (cycle.purpose !== "Transport" && cycle.purpose !== "SignalROnly") || cycle.deadlineAt === null) return fail("stale");
       if (transport.status === "Ready") {
         const loss: RecoveryReadinessRequest = { requestId: (deps.requestId ?? newRequestId)(), report: "transportLost", expectedSessionRevision: status.revision,
           recoveryCycleId: cycle.cycleId, negotiationEpoch: transport.negotiationEpoch, readinessGeneration: transport.readinessGeneration };
         const lost = await deps.reportReadiness(loss, signal);
         if (!current()) return fail(signal.aborted ? "cancelled" : "invalid_owner");
         if (lost.requestId !== loss.requestId || lost.sessionId !== identity.sessionId || lost.recovery?.cycleId !== cycle.cycleId ||
-            !lost.transport || lost.transport.status !== "Unavailable" || lost.transport.negotiationEpoch !== transport.negotiationEpoch ||
-            lost.transport.readinessGeneration === transport.readinessGeneration) return fail("stale");
+            lost.recovery.status !== "Active" || lost.recovery.purpose !== "Transport" || !lost.transport || lost.transport.status !== "Negotiating" ||
+            lost.transport.negotiationEpoch !== transport.negotiationEpoch || !this.isCounterAdvanced(lost.transport.readinessGeneration, transport.readinessGeneration)) return fail("stale");
         status = { ...status, revision: lost.revision, transport: lost.transport, recovery: lost.recovery };
         transport = lost.transport;
         cycle = lost.recovery;
@@ -277,8 +290,9 @@ export class WebRtcRecoveryCoordinator {
     const phaseDeadline = replacement?.replacementDeadline ?? (before.recovery ? Date.parse(before.recovery.passiveDeadlineAt) : 0);
     const validPhase = replacement
       ? replacement.cycleId === cycleId && replacement.epoch === identity.epoch && replacement.readinessGeneration === identity.readinessGeneration &&
-        before.transport?.status === "Negotiating" && before.recovery?.replacementUsed === true && before.recovery.authorizedNegotiationInitiator === "Creator"
-      : before.transport?.status === "Unavailable";
+        before.transport?.status === "Negotiating" && before.recovery?.purpose === "Transport" && before.recovery.replacementUsed === true &&
+        before.recovery.authorizedNegotiationInitiator === "Creator"
+      : before.transport?.status === "Negotiating" && before.recovery?.purpose === "Transport" && before.recovery.replacementUsed === false;
     if (!deps.isSessionOwnerCurrent(identity) || !deps.isPeerOwnerCurrent(identity) || before.status !== "Connected" || before.sessionId !== identity.sessionId ||
         before.recovery?.cycleId !== cycleId || before.recovery.status !== "Active" || !validPhase ||
         before.transport?.negotiationEpoch !== identity.epoch || before.transport.readinessGeneration !== identity.readinessGeneration ||
@@ -337,16 +351,31 @@ export class WebRtcRecoveryCoordinator {
       }
       if (cycle?.status === "Exhausted") return finish("exhausted", "backend_exhausted");
       if (cycle?.status === "Completed" && cycle.purpose === "Transport") return finish("stale", "stale");
-      if (cycle?.status === "Active" && cycle.purpose !== "Transport") return finish("stale", "stale");
+      if (cycle?.status === "Active" && cycle.purpose !== "Transport" && cycle.purpose !== "SignalROnly") return finish("stale", "stale");
+      if (cycle?.status === "Active" && cycle.purpose === "SignalROnly" && status.transport.status !== "Ready") {
+        const transition: RecoveryCommandRequest = { requestId: (deps.requestId ?? newRequestId)(), operation: "startTransport",
+          expectedSessionRevision: status.revision, recoveryCycleId: cycle.cycleId, negotiationEpoch: status.transport.negotiationEpoch,
+          readinessGeneration: status.transport.readinessGeneration };
+        const transitioned = await deps.command(transition, signal);
+        if (!this.isCurrent(identity, deps, signal)) return finish(signal.aborted ? "cancelled" : "exhausted", signal.aborted ? "cancelled" : "invalid_owner");
+        if (transitioned.requestId !== transition.requestId || transitioned.sessionId !== identity.sessionId || transitioned.status !== "Connected" ||
+            transitioned.recovery?.cycleId !== cycle.cycleId || transitioned.recovery.status !== "Active" || transitioned.recovery.purpose !== "Transport" ||
+            !transitioned.transport || transitioned.transport.negotiationEpoch !== status.transport.negotiationEpoch || transitioned.revision <= status.revision)
+          return finish("stale", "stale");
+        status = { ...status, revision: transitioned.revision, transport: transitioned.transport, recovery: transitioned.recovery };
+        cycle = transitioned.recovery;
+      }
       if ((!cycle || cycle.status !== "Active") && !status.recoveryRetryEligible) return finish("exhausted", "backend_exhausted");
-      if (cycle?.status === "Active" && cycle.purpose === "Transport" && status.transport.status === "Ready" &&
-          status.transport.negotiationEpoch === identity.epoch && status.transport.readinessGeneration === identity.readinessGeneration) {
+      const currentTransport = status.transport;
+      if (cycle?.status === "Active" && (cycle.purpose === "Transport" || cycle.purpose === "SignalROnly") && currentTransport?.status === "Ready" &&
+          currentTransport.negotiationEpoch === identity.epoch && currentTransport.readinessGeneration === identity.readinessGeneration) {
         const loss: RecoveryReadinessRequest = { requestId: (deps.requestId ?? newRequestId)(), report: "transportLost", expectedSessionRevision: status.revision,
-          recoveryCycleId: cycle.cycleId, negotiationEpoch: status.transport.negotiationEpoch, readinessGeneration: status.transport.readinessGeneration };
+          recoveryCycleId: cycle.cycleId, negotiationEpoch: currentTransport.negotiationEpoch, readinessGeneration: currentTransport.readinessGeneration };
         const reported = await deps.reportReadiness(loss, signal);
         if (!this.isCurrent(identity, deps, signal)) return finish(signal.aborted ? "cancelled" : "exhausted", signal.aborted ? "cancelled" : "invalid_owner");
         if (reported.requestId !== loss.requestId || reported.sessionId !== identity.sessionId || reported.recovery?.cycleId !== cycle.cycleId ||
-            !reported.transport || reported.transport.negotiationEpoch !== identity.epoch || reported.transport.readinessGeneration === identity.readinessGeneration) return finish("exhausted", "stale");
+            reported.recovery.status !== "Active" || reported.recovery.purpose !== "Transport" || !reported.transport || reported.transport.status !== "Negotiating" ||
+            reported.transport.negotiationEpoch !== identity.epoch || !this.isCounterAdvanced(reported.transport.readinessGeneration, identity.readinessGeneration)) return finish("exhausted", "stale");
         cycle = reported.recovery;
         status = { ...status, revision: reported.revision, transport: reported.transport, recovery: reported.recovery };
       }

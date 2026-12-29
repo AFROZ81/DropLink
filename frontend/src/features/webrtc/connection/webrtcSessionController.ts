@@ -88,6 +88,7 @@ export class WebRtcSessionController {
   private iceCandidateHandler: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   private negotiationAttempted = false;
   private negotiationId: string | null = null;
+  private expectedReplacementNegotiationId: string | null = null;
   private remoteSenderId: string | null = null;
   private receivedOffer: OfferReceived | null = null;
   private receivedAnswer: AnswerReceived | null = null;
@@ -310,6 +311,32 @@ export class WebRtcSessionController {
       } else this.signalingUnsubscribe = unsubscribe;
       if (!this.isCurrent()) {
         if (!this.disposed) this.failNegotiation(this.currentFailure() ?? "obsolete");
+      } else if (mode === "replacement") {
+        const replacement = this.replacementAuthorization;
+        const awaitPeer = signaling.awaitReplacementPeerReadiness;
+        if (!replacement || !awaitPeer) {
+          this.failNegotiation("signaling_unavailable");
+        } else {
+          const deadlineAt = Date.parse(replacement.replacementDeadlineAt) <= Date.parse(replacement.overallDeadlineAt)
+            ? replacement.replacementDeadlineAt : replacement.overallDeadlineAt;
+          const readiness = this.raceOperation(awaitPeer({ sessionId: this.identityValue.sessionId, recoveryCycleId: replacement.cycleId,
+            negotiationEpoch: replacement.epoch, readinessGeneration: replacement.readinessGeneration,
+            negotiationId: this.identityValue.role === "Creator" ? this.negotiationId : null }, deadlineAt, { signal: this.abortSignal }),
+          "signaling_unavailable");
+          void readiness.then((ready) => {
+            this.requireCurrent();
+            if (!ready.ready) { this.failNegotiation("deadline_exceeded"); return; }
+            if ((this.identityValue.role === "Creator" && ready.negotiationId !== this.negotiationId) ||
+                (this.identityValue.role === "Joiner" && !isGuid(ready.negotiationId))) {
+              this.failNegotiation("invalid_or_conflicting_signal");
+              return;
+            }
+            if (this.identityValue.role === "Joiner") this.expectedReplacementNegotiationId = ready.negotiationId;
+            if (this.identityValue.role === "Creator") void this.runCreator(sendOffer);
+          }).catch((error) => {
+            if (error !== stopped && !this.negotiationSettled) this.failNegotiation("signaling_unavailable");
+          });
+        }
       } else if (this.identityValue.role === "Creator") {
         void this.runCreator(sendOffer);
       }
@@ -542,7 +569,9 @@ export class WebRtcSessionController {
       this.failNegotiation("invalid_or_conflicting_signal");
       return;
     }
-    if (!isGuid(offer.negotiationId) || offer.negotiationId === zeroGuid || offer.negotiationEpoch !== this.identityValue.negotiationEpoch ||
+    if (!isGuid(offer.negotiationId) || offer.negotiationId === zeroGuid ||
+        (this.expectedReplacementNegotiationId !== null && offer.negotiationId !== this.expectedReplacementNegotiationId) ||
+        offer.negotiationEpoch !== this.identityValue.negotiationEpoch ||
         (this.pendingCandidateNegotiationId !== null && this.pendingCandidateNegotiationId !== offer.negotiationId) ||
         !this.establishRemoteSender(offer.senderParticipantId)) {
       this.failNegotiation("invalid_or_conflicting_signal");

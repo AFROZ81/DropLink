@@ -47,7 +47,8 @@ public sealed class SignalRFoundationTests
             method => Assert.Contains(method.Name, new[]
             {
                 nameof(SessionHub.OnConnectedAsync), nameof(SessionHub.OnDisconnectedAsync),
-                nameof(SessionHub.SendOffer), nameof(SessionHub.SendAnswer), nameof(SessionHub.SendIceCandidate)
+                nameof(SessionHub.SendOffer), nameof(SessionHub.SendAnswer), nameof(SessionHub.SendIceCandidate),
+                nameof(SessionHub.ConfirmRecoveryConnection), nameof(SessionHub.AnnounceReplacementPeerReady)
             }));
 
         var authorization = factory.Services.GetRequiredService<IAuthorizationService>();

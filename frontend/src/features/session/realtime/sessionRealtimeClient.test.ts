@@ -6,6 +6,7 @@ import { parseSessionRealtimeNotification, type SessionRealtimeEventName } from 
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const participantId = "22222222-2222-4222-8222-222222222222";
 const pendingId = "33333333-3333-4333-8333-333333333333";
+const negotiationId = "44444444-4444-4444-8444-444444444444";
 const credential = "C".repeat(43);
 
 class FakeConnection implements RealtimeHubConnection {
@@ -132,7 +133,7 @@ describe("SessionRealtimeClient", () => {
     let handlersPresentAtStart = false;
     const client = new SessionRealtimeClient(factoryFor(connections, (connection) => {
       connection.startMock.mockImplementation(async () => {
-        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "TransferRequested", "TransferStateChanged", "TransferProgress", "OfferReceived", "AnswerReceived", "IceCandidateReceived"].every((name) => connection.handlers.has(name));
+        handlersPresentAtStart = ["PairingRequested", "PairingApproved", "PairingRejected", "PairingWithdrawn", "SessionStateChanged", "SessionTerminated", "TransferRequested", "TransferStateChanged", "TransferProgress", "OfferReceived", "AnswerReceived", "IceCandidateReceived", "ReplacementPeerReady"].every((name) => connection.handlers.has(name));
         await connection.options.accessTokenFactory?.();
         connection.state = HubConnectionState.Connected;
       });
@@ -148,6 +149,78 @@ describe("SessionRealtimeClient", () => {
     expect(ticketFactory).toHaveBeenCalledTimes(1);
     expect(connection.url).not.toContain(credential);
     expect(handlersPresentAtStart).toBe(true);
+  });
+
+  it("confirms an authenticated recovery connection through the current Hub after startup", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn() });
+    connections[0]!.invokeMock.mockResolvedValue(true);
+
+    await expect(client.confirmRecoveryConnection()).resolves.toBe(true);
+
+    expect(connections[0]!.invokeMock).toHaveBeenCalledOnce();
+    expect(connections[0]!.invokeMock).toHaveBeenCalledWith("ConfirmRecoveryConnection");
+  });
+
+  it("rejects a false or stale server confirmation and does not invoke an obsolete connection", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn() });
+    connections[0]!.invokeMock.mockResolvedValue(false);
+    await expect(client.confirmRecoveryConnection()).resolves.toBe(false);
+    expect(await client.stop()).toBe(true);
+    await expect(client.confirmRecoveryConnection()).resolves.toBe(false);
+    expect(connections[0]!.invokeMock).toHaveBeenCalledOnce();
+  });
+
+  it("waits for a matching counterpart notification and rechecks authoritative replacement readiness", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn(), generation: 7 });
+    const connection = connections[0]!;
+    connection.invokeMock.mockReset().mockResolvedValueOnce({ bothParticipantsReady: false, negotiationId: null })
+      .mockResolvedValueOnce({ bothParticipantsReady: true, negotiationId });
+    const request = { sessionId, recoveryCycleId: pendingId, negotiationEpoch: "2", readinessGeneration: "3", negotiationId };
+    const waiting = client.waitForReplacementPeerReadiness(request, new Date(Date.now() + 60_000).toISOString(), { generation: 7 });
+    await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
+    connection.emit("ReplacementPeerReady", { ...request, negotiationId, unrelated: "ignored" });
+    await expect(waiting).resolves.toEqual({ ready: true, negotiationId });
+    expect(connection.invokeMock).toHaveBeenNthCalledWith(1, "AnnounceReplacementPeerReady", request);
+    expect(connection.invokeMock).toHaveBeenNthCalledWith(2, "AnnounceReplacementPeerReady", request);
+  });
+
+  it("reconciles a missed replacement readiness notification after foreground return", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn(), generation: 8 });
+    const connection = connections[0]!;
+    connection.invokeMock.mockReset().mockResolvedValueOnce({ bothParticipantsReady: false, negotiationId: null })
+      .mockResolvedValueOnce({ bothParticipantsReady: true, negotiationId });
+    const request = { sessionId, recoveryCycleId: pendingId, negotiationEpoch: "2", readinessGeneration: "3", negotiationId };
+    const waiting = client.waitForReplacementPeerReadiness(request, new Date(Date.now() + 60_000).toISOString(), { generation: 8 });
+    await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
+    client.reconcileReplacementPeerReadiness();
+    await expect(waiting).resolves.toEqual({ ready: true, negotiationId });
+    expect(connection.invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects stale readiness notices and cancels an outstanding rendezvous with its owner", async () => {
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn(), generation: 9 });
+    const connection = connections[0]!;
+    connection.invokeMock.mockReset().mockResolvedValue({ bothParticipantsReady: false, negotiationId: null });
+    const controller = new AbortController();
+    const request = { sessionId, recoveryCycleId: pendingId, negotiationEpoch: "2", readinessGeneration: "3", negotiationId: null };
+    const waiting = client.waitForReplacementPeerReadiness(request, new Date(Date.now() + 60_000).toISOString(),
+      { generation: 9, signal: controller.signal });
+    await vi.waitFor(() => expect(connection.invokeMock).toHaveBeenCalledOnce());
+    connection.emit("ReplacementPeerReady", { ...request, negotiationId, readinessGeneration: "4" });
+    await Promise.resolve();
+    expect(connection.invokeMock).toHaveBeenCalledOnce();
+    controller.abort();
+    await expect(waiting).resolves.toEqual({ ready: false });
   });
 
   it("prevents duplicate starts and rejects repeated token-factory use instead of reusing a ticket", async () => {
@@ -189,7 +262,7 @@ describe("SessionRealtimeClient", () => {
     const staleSignalingHandler = connection.handlers.get("OfferReceived")!;
     expect(await client.stop()).toBe(true);
     expect(connection.handlers.size).toBe(0);
-    expect(connection.offMock).toHaveBeenCalledTimes(13);
+    expect(connection.offMock).toHaveBeenCalledTimes(14);
     await client.start({ sessionId, getFreshTicket: async () => "fresh-ticket", onNotification: (event) => received.push(event), onClosed: () => undefined });
     staleHandler(notification("SessionStateChanged", { revision: 9 }));
     staleSignalingHandler({ sessionId, negotiationId: pendingId, negotiationEpoch: "1", senderParticipantId: participantId, sdp: "v=0\n" });

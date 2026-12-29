@@ -21,6 +21,16 @@ public sealed record IceCandidateRequest(
     [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? SdpMid,
     [property: JsonConverter(typeof(StrictSignalRNullableInt32JsonConverter))] int? SdpMLineIndex);
 
+public sealed record ReplacementPeerReadyRequest(
+    [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid SessionId,
+    [property: JsonConverter(typeof(StrictSignalRGuidJsonConverter))] Guid RecoveryCycleId,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? NegotiationEpoch,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? ReadinessGeneration,
+    [property: JsonConverter(typeof(StrictSignalRStringJsonConverter))] string? NegotiationId);
+public sealed record ReplacementPeerReadyNotification(Guid SessionId, Guid RecoveryCycleId,
+    string NegotiationEpoch, string ReadinessGeneration, string NegotiationId);
+public sealed record ReplacementPeerReadyResult(bool BothParticipantsReady, string? NegotiationId = null);
+
 public sealed record SdpOfferReceived(Guid SessionId, Guid NegotiationId, string NegotiationEpoch, Guid SenderParticipantId, string Sdp);
 public sealed record SdpAnswerReceived(Guid SessionId, Guid NegotiationId, string NegotiationEpoch, Guid SenderParticipantId, string Sdp);
 public sealed record IceCandidateReceived(

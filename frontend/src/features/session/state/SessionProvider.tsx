@@ -50,6 +50,7 @@ interface WebRtcSessionOwner {
   coordinator: WebRtcRecoveryCoordinator; nextPeerGeneration: number; currentPeerToken: object | null; negotiationEpoch: string; readinessGeneration: string;
   recoveryCommandTail: Promise<void>;
   recoveryCycleId: string | null; pendingInterruption: WebRtcRecoveryIdentity | null; pendingReadinessPeerGeneration: number | null;
+  recoveryWorkflow: Promise<void> | null;
   disposed: boolean;
 }
 interface WebRtcOwner { key: string; scope: object; token: object; peerGeneration: number; identity: WebRtcSessionIdentity; sessionOwner: WebRtcSessionOwner; controller: WebRtcSessionController; abort: AbortController; cleanupToken: symbol | null; replacementCycleId: string | null; negotiationId: string | null; }
@@ -98,7 +99,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const connectivityReportAttempted = useRef<string | null>(null);
   const reportConnectivityRef = useRef<() => void>(() => undefined);
   const failWebRtcRef = useRef<(key: string) => void>(() => undefined);
-  const startWebRtcRecoveryRef = useRef<(sessionOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner, identity: WebRtcRecoveryIdentity, explicitRetry?: boolean) => Promise<void>>(() => Promise.resolve());
+  const startWebRtcRecoveryRef = useRef<(sessionOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner, identity: WebRtcRecoveryIdentity,
+    explicitRetry?: boolean, foregroundAdoptionOnly?: boolean) => Promise<void>>(() => Promise.resolve());
   const reportWebRtcReadinessRef = useRef<(sessionOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner) => void>(() => undefined);
   const replaceAuthorizedPeerRef = useRef<(sessionOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner | null,
     authorization: Extract<WebRtcRecoveryResult, { kind: "replacement_authorized" }> | Extract<WebRtcPeerlessRecoveryResult, { kind: "replacement_authorized" }>) => void>(() => undefined);
@@ -328,7 +330,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const logicalWebRtc = webRtcSessionOwner.current;
         if (logicalWebRtc && activeWebRtc?.sessionOwner === logicalWebRtc && activeWebRtc.controller.identity.generation === generation) {
           void logicalWebRtc.coordinator.reconcileAuthoritativeStatus(recoveryIdentityFor(activeWebRtc), snapshot);
-          if (logicalWebRtc.pendingInterruption && stateRef.current.signalR !== "recovery_in_progress" &&
+          const obsoletePeerEpoch = activeWebRtc?.sessionOwner === logicalWebRtc && !!snapshot.transport &&
+            snapshot.transport.negotiationEpoch !== activeWebRtc.identity.negotiationEpoch;
+          if ((logicalWebRtc.pendingInterruption || obsoletePeerEpoch) && stateRef.current.signalR !== "recovery_in_progress" &&
               !(snapshot.recovery?.status === "Active" && snapshot.recovery.purpose === "SignalROnly"))
             resumeWebRtcRecoveryRef.current(logicalWebRtc.key);
         }
@@ -374,17 +378,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!current.session || realtimeKey(current.generation, current.session.sessionId, current.session.participantId) !== lifecycleSessionKey ||
           current.session.status !== "Connected" || current.session.permission !== "Approved") return;
       queueRealtimeReconciliation(null, true);
+      realtimeClient.current?.reconcileReplacementPeerReadiness();
       // Join only a workflow already in progress; foreground restoration cannot
       // restart a completed or exhausted SignalR recovery cycle.
       if (current.signalR === "recovery_in_progress") void recoveryRunner.current(lifecycleSessionKey);
-      resumeWebRtcRecoveryRef.current(lifecycleSessionKey);
     };
     document.addEventListener("visibilitychange", reconcileForeground);
     window.addEventListener("pageshow", reconcileForeground);
+    window.addEventListener("focus", reconcileForeground);
     return () => {
       activeListener = false;
       document.removeEventListener("visibilitychange", reconcileForeground);
       window.removeEventListener("pageshow", reconcileForeground);
+      window.removeEventListener("focus", reconcileForeground);
     };
   }, [lifecycleSessionKey, queueRealtimeReconciliation]);
 
@@ -685,7 +691,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       sendSignaling({ method: "SendAnswer", request }, options, peerOwner),
     sendSignalingIceCandidate: (request: IceCandidateRequest, options?: Pick<SessionSignalingInvokeOptions, "signal" | "timeoutMs">) =>
       sendSignaling({ method: "SendIceCandidate", request }, options, peerOwner),
-  }), [sendSignaling, subscribeSignaling]);
+    awaitReplacementPeerReadiness: (request: { sessionId: string; recoveryCycleId: string; negotiationEpoch: string; readinessGeneration: string; negotiationId: string | null },
+      deadlineAt: string, options: { signal?: AbortSignal }) => {
+      if (!isCurrentReplacementPeer(peerOwner) || request.sessionId !== peerOwner.identity.sessionId ||
+          request.negotiationEpoch !== peerOwner.identity.negotiationEpoch ||
+          request.readinessGeneration !== peerOwner.identity.readinessGeneration ||
+          request.recoveryCycleId !== peerOwner.replacementCycleId) return Promise.resolve({ ready: false as const });
+      return realtimeClient.current?.waitForReplacementPeerReadiness(request, deadlineAt,
+        { generation: generationRef.current, signal: options.signal }) ?? Promise.resolve({ ready: false as const });
+    },
+  }), [isCurrentReplacementPeer, sendSignaling, subscribeSignaling]);
 
   const handleRealtimeNotification = useCallback((notification: SessionRealtimeNotification, generation: number, participantId: string, serial: number, key: string) => {
     if (!isRealtimeAttemptCurrent(generation, notification.sessionId, participantId, serial, key)) return;
@@ -883,7 +898,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (!response) throw new SessionApiError("authentication_or_authorization", 401);
         return response.ticket;
       },
-      connect: (ticket, signal) => startRealtimeRef.current(ticket, signal),
+      connect: async (ticket, signal) => {
+        const connected = await startRealtimeRef.current(ticket, signal);
+        if (!connected || signal.aborted) return false;
+        return realtimeClient.current?.confirmRecoveryConnection(signal) ?? false;
+      },
     }).then((result) => {
       if (isOwnerCurrent() && (result.kind === "reconnected" || result.reason !== "cancelled" && result.reason !== "owner_changed")) {
         dispatch({ type: "realtimeStatusChanged", generation, sessionId, participantId,
@@ -1313,8 +1332,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
   }, [clearSensitiveSession, dispatch]);
 
-  const startWebRtcRecovery = useCallback((logicalOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner, identity: WebRtcRecoveryIdentity, explicitRetry = false) => {
-    return (async () => {
+  const startWebRtcRecovery = useCallback((logicalOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner, _identity: WebRtcRecoveryIdentity,
+    explicitRetry = false, foregroundAdoptionOnly = false) => {
+    if (logicalOwner.recoveryWorkflow) return logicalOwner.recoveryWorkflow;
+    const work = (async () => {
       if (webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current !== peerOwner || logicalOwner.disposed) return;
       try {
         const snapshot = await owner.current.use(logicalOwner.sessionId, logicalOwner.participantId,
@@ -1322,13 +1343,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (!snapshot || webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current !== peerOwner || logicalOwner.disposed) return;
         dispatch({ type: "realtimeSnapshotReceived", generation: logicalOwner.generation, snapshot });
         if (isTerminalStatus(snapshot.status)) { clearSensitiveSession(null, true, outcomeForTerminalStatus(snapshot.status)); return; }
-        if (!snapshot.transport || snapshot.transport.negotiationEpoch !== peerOwner.identity.negotiationEpoch) return;
-        logicalOwner.readinessGeneration = snapshot.transport.readinessGeneration;
-        logicalOwner.negotiationEpoch = snapshot.transport.negotiationEpoch;
-        if (snapshot.recovery?.status === "Active" && snapshot.recovery.purpose === "SignalROnly") {
-          logicalOwner.pendingInterruption = identity;
-          dispatch({ type: "webRtcStatusChanged", generation: logicalOwner.generation, sessionId: logicalOwner.sessionId, participantId: logicalOwner.participantId, status: "temporarily_interrupted" });
-          return;
+        const currentSession = stateRef.current.session;
+        const replacementAlreadyAuthorized = !!currentSession && currentSession.sessionId === logicalOwner.sessionId &&
+          currentSession.participantId === logicalOwner.participantId && !currentSession.reconciliationRequired &&
+          snapshot.revision >= (currentSession.revision ?? 0) && snapshot.status === "Connected" && snapshot.permission === "Approved" && !!snapshot.transport &&
+          snapshot.transport.status === "Negotiating" && snapshot.recovery?.status === "Active" && snapshot.recovery.purpose === "Transport" &&
+          snapshot.recovery.replacementUsed && snapshot.recovery.authorizedNegotiationInitiator === "Creator" && !!snapshot.recovery.replacementDeadlineAt &&
+          Date.now() < Date.parse(snapshot.recovery.replacementDeadlineAt) && Date.now() < Date.parse(snapshot.recovery.deadlineAt) &&
+          (!logicalOwner.recoveryCycleId || logicalOwner.recoveryCycleId === snapshot.recovery.cycleId) &&
+          isCounterAdvanced(snapshot.transport.negotiationEpoch, peerOwner.identity.negotiationEpoch) &&
+          isCounterAdvanced(snapshot.transport.readinessGeneration, peerOwner.identity.readinessGeneration);
+        if (!snapshot.transport || (snapshot.transport.negotiationEpoch !== peerOwner.identity.negotiationEpoch && !replacementAlreadyAuthorized) ||
+            (foregroundAdoptionOnly && !replacementAlreadyAuthorized)) return;
+        if (!replacementAlreadyAuthorized) {
+          logicalOwner.readinessGeneration = snapshot.transport.readinessGeneration;
+          logicalOwner.negotiationEpoch = snapshot.transport.negotiationEpoch;
         }
         if (snapshot.recovery?.status === "Exhausted" && !explicitRetry) {
           retireUnusablePeer(logicalOwner, peerOwner);
@@ -1350,12 +1379,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         } else if (result.kind === "replacement_authorized") {
           const fresh = await owner.current.use(logicalOwner.sessionId, logicalOwner.participantId,
             (secret) => getSessionStatus(logicalOwner.sessionId, secret));
+          if (fresh && isTerminalStatus(fresh.status) && webRtcSessionOwner.current === logicalOwner && logicalOwner.generation === generationRef.current) {
+            clearSensitiveSession(null, true, outcomeForTerminalStatus(fresh.status));
+            return;
+          }
           if (!fresh || webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current !== peerOwner || logicalOwner.disposed ||
               fresh.status !== "Connected" || fresh.permission !== "Approved" || fresh.revision < result.revision ||
-              fresh.recovery?.cycleId !== result.cycle.cycleId || fresh.recovery.status !== "Active" || !fresh.recovery.replacementUsed ||
+              fresh.recovery?.cycleId !== result.cycle.cycleId || fresh.recovery.status !== "Active" || fresh.recovery.purpose !== "Transport" ||
+              !fresh.recovery.replacementUsed || fresh.recovery.authorizedNegotiationInitiator !== "Creator" ||
               fresh.transport?.status !== "Negotiating" || fresh.transport.negotiationEpoch !== result.transport.negotiationEpoch ||
               fresh.transport.readinessGeneration !== result.transport.readinessGeneration ||
-              Date.now() >= Date.parse(result.cycle.replacementDeadlineAt ?? "") || Date.now() >= Date.parse(result.cycle.deadlineAt)) return;
+              !fresh.recovery.replacementDeadlineAt || Date.now() >= Date.parse(fresh.recovery.replacementDeadlineAt) ||
+              Date.now() >= Date.parse(fresh.recovery.deadlineAt) || Date.now() >= Date.parse(result.cycle.replacementDeadlineAt ?? "") ||
+              Date.now() >= Date.parse(result.cycle.deadlineAt)) {
+            if (fresh && webRtcSessionOwner.current === logicalOwner && webRtcOwner.current === peerOwner && !logicalOwner.disposed &&
+                fresh.status === "Connected" && fresh.transport?.negotiationEpoch !== peerOwner.identity.negotiationEpoch)
+              retireUnusablePeer(logicalOwner, peerOwner);
+            return;
+          }
           dispatch({ type: "realtimeSnapshotReceived", generation: logicalOwner.generation, snapshot: fresh });
           replaceAuthorizedPeerRef.current(logicalOwner, peerOwner, result);
         } else if (result.kind === "exhausted" && (result.reason === "deadline" || result.reason === "backend_exhausted")) {
@@ -1368,6 +1409,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           clearSensitiveSession(error.kind);
       }
     })();
+    logicalOwner.recoveryWorkflow = work;
+    void work.then(() => {
+      if (logicalOwner.recoveryWorkflow === work) logicalOwner.recoveryWorkflow = null;
+    }, () => {
+      if (logicalOwner.recoveryWorkflow === work) logicalOwner.recoveryWorkflow = null;
+    });
+    return work;
   }, [clearSensitiveSession, createWebRtcRecoveryDependencies, dispatch, retireUnusablePeer]);
 
   const reportWebRtcReadiness = useCallback((logicalOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner) => {
@@ -1380,13 +1428,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const replaceAuthorizedPeer = useCallback((logicalOwner: WebRtcSessionOwner, oldPeer: WebRtcOwner | null,
     authorization: Extract<WebRtcRecoveryResult, { kind: "replacement_authorized" }> | Extract<WebRtcPeerlessRecoveryResult, { kind: "replacement_authorized" }>) => {
     const current = stateRef.current.session;
+    const now = Date.now();
     if (webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current !== oldPeer || logicalOwner.disposed || !current ||
         current.sessionId !== logicalOwner.sessionId || current.participantId !== logicalOwner.participantId || current.status !== "Connected" ||
-        current.permission !== "Approved" || authorization.cycle.status !== "Active" || !authorization.cycle.replacementUsed ||
+        current.permission !== "Approved" || current.revision === null || current.revision < authorization.revision ||
+        current.recovery?.cycleId !== authorization.cycle.cycleId || current.recovery.status !== "Active" ||
+        current.recovery.purpose !== "Transport" || !current.recovery.replacementUsed ||
+        current.recovery.authorizedNegotiationInitiator !== "Creator" || !current.recovery.replacementDeadlineAt ||
+        now >= Date.parse(current.recovery.replacementDeadlineAt) || now >= Date.parse(current.recovery.deadlineAt) ||
+        authorization.cycle.status !== "Active" || !authorization.cycle.replacementUsed ||
         authorization.cycle.authorizedNegotiationInitiator !== "Creator" || authorization.transport.status !== "Negotiating" ||
         current.recovery?.cycleId !== authorization.cycle.cycleId || current.transport?.negotiationEpoch !== authorization.transport.negotiationEpoch ||
-        current.transport?.readinessGeneration !== authorization.transport.readinessGeneration || Date.now() >= Date.parse(authorization.cycle.deadlineAt) ||
-        !authorization.cycle.replacementDeadlineAt || Date.now() >= Date.parse(authorization.cycle.replacementDeadlineAt)) return;
+        current.transport?.readinessGeneration !== authorization.transport.readinessGeneration || now >= Date.parse(authorization.cycle.deadlineAt) ||
+        !authorization.cycle.replacementDeadlineAt || now >= Date.parse(authorization.cycle.replacementDeadlineAt)) return;
 
     const peerlessAuthorization = "owner" in authorization;
     const priorIdentity = oldPeer ? recoveryIdentityFor(oldPeer) : null;
@@ -1532,15 +1586,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     resumeWebRtcRecoveryRef.current = (key) => {
       const logicalOwner = webRtcSessionOwner.current;
       const peerOwner = webRtcOwner.current;
-      if (!logicalOwner || logicalOwner.key !== key || logicalOwner.disposed) return;
-      if (peerOwner && peerOwner.sessionOwner === logicalOwner && logicalOwner.pendingInterruption) {
-        startWebRtcRecoveryRef.current(logicalOwner, peerOwner, logicalOwner.pendingInterruption);
-        return;
-      }
-      const current = stateRef.current.session;
-      if (peerOwner || !current || current.recovery?.status !== "Active" || current.recovery.purpose !== "Transport" || !current.transport) return;
-      void owner.current.use(logicalOwner.sessionId, logicalOwner.participantId,
-        (secret) => getSessionStatus(logicalOwner.sessionId, secret)).then(async (fresh) => {
+      if (!logicalOwner || logicalOwner.key !== key || logicalOwner.disposed || logicalOwner.recoveryWorkflow) return;
+      const work = (async () => {
+        if (peerOwner && peerOwner.sessionOwner === logicalOwner) {
+          await startWebRtcRecoveryRef.current(logicalOwner, peerOwner, logicalOwner.pendingInterruption ?? recoveryIdentityFor(peerOwner), false,
+            logicalOwner.pendingInterruption === null);
+          return;
+        }
+        const current = stateRef.current.session;
+        if (!current || current.recovery?.status !== "Active" || current.recovery.purpose !== "Transport" || !current.transport) return;
+        const fresh = await owner.current.use(logicalOwner.sessionId, logicalOwner.participantId,
+          (secret) => getSessionStatus(logicalOwner.sessionId, secret));
         if (!fresh || webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current || logicalOwner.disposed) return;
         if (isTerminalStatus(fresh.status)) { clearSensitiveSession(null, true, outcomeForTerminalStatus(fresh.status)); return; }
         if (fresh.status !== "Connected" || fresh.permission !== "Approved" || fresh.recovery?.status !== "Active" ||
@@ -1554,12 +1610,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (result.kind !== "replacement_authorized" || webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current || logicalOwner.disposed) return;
         const confirmed = await owner.current.use(logicalOwner.sessionId, logicalOwner.participantId,
           (secret) => getSessionStatus(logicalOwner.sessionId, secret));
+        if (confirmed && isTerminalStatus(confirmed.status) && webRtcSessionOwner.current === logicalOwner && logicalOwner.generation === generationRef.current) {
+          clearSensitiveSession(null, true, outcomeForTerminalStatus(confirmed.status));
+          return;
+        }
         if (!confirmed || webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current || logicalOwner.disposed ||
             confirmed.status !== "Connected" || confirmed.permission !== "Approved" || confirmed.recovery?.cycleId !== result.cycle.cycleId ||
-            confirmed.transport?.negotiationEpoch !== result.transport.negotiationEpoch || confirmed.transport.readinessGeneration !== result.transport.readinessGeneration) return;
+            confirmed.recovery.status !== "Active" || confirmed.recovery.purpose !== "Transport" || !confirmed.recovery.replacementUsed ||
+            confirmed.recovery.authorizedNegotiationInitiator !== "Creator" || !confirmed.recovery.replacementDeadlineAt ||
+            Date.now() >= Date.parse(confirmed.recovery.replacementDeadlineAt) || Date.now() >= Date.parse(confirmed.recovery.deadlineAt) ||
+            confirmed.transport?.status !== "Negotiating" || confirmed.transport.negotiationEpoch !== result.transport.negotiationEpoch ||
+            confirmed.transport.readinessGeneration !== result.transport.readinessGeneration) return;
         dispatch({ type: "realtimeSnapshotReceived", generation: logicalOwner.generation, snapshot: confirmed });
         replaceAuthorizedPeerRef.current(logicalOwner, null, result);
-      }).catch(() => undefined);
+      })();
+      logicalOwner.recoveryWorkflow = work;
+      void work.then(() => {
+        if (logicalOwner.recoveryWorkflow === work) logicalOwner.recoveryWorkflow = null;
+      }, () => {
+        if (logicalOwner.recoveryWorkflow === work) logicalOwner.recoveryWorkflow = null;
+      });
     };
   }, [clearSensitiveSession, createPeerlessRecoveryDependencies, dispatch]);
 
@@ -1699,7 +1769,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       logicalOwner = { key: webRtcActivationKey, sessionId: current.sessionId, participantId: current.participantId, role: current.role,
         generation: stateRef.current.generation, coordinator: new WebRtcRecoveryCoordinator(), nextPeerGeneration: 0, currentPeerToken: null,
         negotiationEpoch: current.transport?.negotiationEpoch ?? "1", readinessGeneration: current.transport?.readinessGeneration ?? "1", recoveryCommandTail: Promise.resolve(),
-        recoveryCycleId: null, pendingInterruption: null, pendingReadinessPeerGeneration: null, disposed: false };
+        recoveryCycleId: null, pendingInterruption: null, pendingReadinessPeerGeneration: null, recoveryWorkflow: null, disposed: false };
       webRtcSessionOwner.current = logicalOwner;
     }
     const observed = connectingObservation.current;
@@ -1894,6 +1964,10 @@ function realtimeKey(generation: number, sessionId: string, participantId: strin
   return `${generation}:${sessionId}:${participantId}`;
 }
 
+function isCounterAdvanced(current: string, previous: string): boolean {
+  try { return BigInt(current) > BigInt(previous); } catch { return false; }
+}
+
 function recoveryIdentityFor(peerOwner: WebRtcOwner): WebRtcRecoveryIdentity {
   return { sessionId: peerOwner.identity.sessionId, sessionGeneration: peerOwner.identity.generation, peerGeneration: peerOwner.peerGeneration,
     epoch: peerOwner.identity.negotiationEpoch, readinessGeneration: peerOwner.sessionOwner.readinessGeneration };
@@ -1914,8 +1988,7 @@ async function withRecoveryCommand<T>(logicalOwner: WebRtcSessionOwner, operatio
     if (logicalOwner.disposed) throw new SessionApiError("caller_cancelled");
     const snapshot = await readStatus();
     const activeCycle = snapshot.recovery?.status === "Active" ? snapshot.recovery : null;
-    if ((operation === "startTransport" && activeCycle?.purpose === "SignalROnly") ||
-        (operation === "startSignalROnly" && activeCycle?.purpose === "Transport"))
+    if (operation === "startSignalROnly" && activeCycle?.purpose === "Transport")
       throw new SessionApiError("state_conflict", 409);
     return await execute();
   } finally { release(); }

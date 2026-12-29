@@ -27,6 +27,7 @@ public interface ISessionHubClient
     Task OfferReceived(SdpOfferReceived notification);
     Task AnswerReceived(SdpAnswerReceived notification);
     Task IceCandidateReceived(IceCandidateReceived notification);
+    Task ReplacementPeerReady(ReplacementPeerReadyNotification notification);
     Task PairingRequested(PairingRequestedNotification notification);
     Task PairingApproved(PairingApprovedNotification notification);
     Task PairingRejected(PairingRejectedNotification notification);

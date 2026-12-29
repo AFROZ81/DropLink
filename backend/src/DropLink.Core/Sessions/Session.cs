@@ -151,9 +151,20 @@ public sealed class Session
             return new(SessionError.InvalidState, Snapshot());
         if (role is not (ParticipantRole.Creator or ParticipantRole.Joiner)) return new(SessionError.Unauthorized, Snapshot());
         if (_recoveryCycle is { Status: RecoveryCycleStatus.Active } active)
-            return active.Purpose == purpose && (expectedRevision == active.StartRevision || expectedRevision == Revision)
-                ? new(SessionError.None, Snapshot(), false)
-                : new(SessionError.Conflict, Snapshot());
+        {
+            if (active.Purpose == purpose && (expectedRevision == active.StartRevision || expectedRevision == Revision))
+                return new(SessionError.None, Snapshot(), false);
+            if (purpose != RecoveryPurpose.Transport || active.Purpose != RecoveryPurpose.SignalROnly ||
+                TransportStatus == SessionTransportStatus.Ready || expectedRevision != Revision)
+                return new(SessionError.Conflict, Snapshot());
+
+            active.TransitionToTransport();
+            Revision++;
+            if (TransportStatus == SessionTransportStatus.Unavailable)
+                BeginPassiveTransportRecovery(NegotiationEpoch, ReadinessGeneration);
+            ProcessRecoveryDeadline(now);
+            return new(SessionError.None, Snapshot(), false);
+        }
         if (expectedRevision != Revision) return new(SessionError.Conflict, Snapshot());
         if (_recoveryCooldownUntil is { } cooldown && now < cooldown) return new(SessionError.Conflict, Snapshot());
         while (_recoveryCycleStarts.Count > 0 && now - _recoveryCycleStarts.Peek() >= TimeSpan.FromMinutes(5)) _recoveryCycleStarts.Dequeue();
@@ -185,8 +196,10 @@ public sealed class Session
     internal (bool Changed, TransferSnapshot? InterruptedTransfer) ReportRecoveryTransportLoss(Guid cycleId, long epoch, long generation,
         DateTimeOffset now, TransferOptions transferOptions)
     {
-        if (Terminal || _recoveryCycle is not { Status: RecoveryCycleStatus.Active, Purpose: RecoveryPurpose.Transport } cycle || cycle.Id != cycleId ||
+        if (Terminal || _recoveryCycle is not { Status: RecoveryCycleStatus.Active } cycle || cycle.Id != cycleId ||
             !ReportTransportLoss(epoch, generation)) return (false, null);
+        if (cycle.Purpose == RecoveryPurpose.SignalROnly) cycle.TransitionToTransport();
+        if (cycle.Purpose != RecoveryPurpose.Transport) return (false, null);
         if (!BeginPassiveTransportRecovery(NegotiationEpoch, ReadinessGeneration)) return (false, null);
         if (_activeTransfer is not { IsTerminal: false } transfer || transfer.Status == TransferStatus.Requested ||
             transfer.Status == TransferStatus.Verifying && transfer.HasSuccessfulOutcome)
@@ -196,6 +209,32 @@ public sealed class Session
         AdvanceTransferRevision(now, activity: false);
         RecordTransferMutation(transfer);
         return (true, transfer.Snapshot(Revision));
+    }
+
+    internal (bool Authorized, bool Changed) SettleSignalRRecoveryConnection(Guid cycleId, bool bothApprovedParticipantsConnected, DateTimeOffset now)
+    {
+        ProcessRecoveryDeadline(now);
+        if (Terminal || Status != SessionStatus.Connected || JoinerPermission != ParticipantPermission.Approved ||
+            _recoveryCycle is not { } cycle || cycle.Id != cycleId)
+            return (false, false);
+        if (cycle.Status == RecoveryCycleStatus.Completed) return (true, false);
+        if (cycle.Status != RecoveryCycleStatus.Active || now >= cycle.DeadlineAt) return (false, false);
+        if (cycle.Purpose == RecoveryPurpose.Transport) return (true, false);
+        if (cycle.Purpose != RecoveryPurpose.SignalROnly) return (false, false);
+
+        if (TransportStatus != SessionTransportStatus.Ready)
+        {
+            cycle.TransitionToTransport();
+            Revision++;
+            if (TransportStatus == SessionTransportStatus.Unavailable)
+                BeginPassiveTransportRecovery(NegotiationEpoch, ReadinessGeneration);
+            ProcessRecoveryDeadline(now);
+            return (true, true);
+        }
+
+        if (!bothApprovedParticipantsConnected) return (true, false);
+        FinishRecoveryCycle(RecoveryCycleStatus.Completed, now);
+        return (true, true);
     }
 
     internal bool ReportRecoveryReadiness(ParticipantRole role, Guid cycleId, long epoch, long generation, DateTimeOffset now)
@@ -330,7 +369,7 @@ internal sealed class RecoveryCycle(Guid id, RecoveryPurpose purpose, DateTimeOf
     private int _joinerTicketIssuances;
     internal Guid Id { get; } = id;
     internal long StartRevision { get; } = startRevision;
-    internal RecoveryPurpose Purpose { get; } = purpose;
+    internal RecoveryPurpose Purpose { get; private set; } = purpose;
     internal RecoveryCycleStatus Status { get; private set; } = RecoveryCycleStatus.Active;
     internal DateTimeOffset StartedAt { get; } = startedAt;
     internal DateTimeOffset DeadlineAt { get; } = deadlineAt;
@@ -344,6 +383,11 @@ internal sealed class RecoveryCycle(Guid id, RecoveryPurpose purpose, DateTimeOf
         return false;
     }
     internal void UseReplacement(DateTimeOffset deadline) { ReplacementUsed = true; ReplacementDeadlineAt = deadline; }
+    internal void TransitionToTransport()
+    {
+        if (Status == RecoveryCycleStatus.Active && Purpose == RecoveryPurpose.SignalROnly)
+            Purpose = RecoveryPurpose.Transport;
+    }
     internal void MarkPassiveExpired() => PassiveExpired = true;
     internal bool PassiveExpired { get; private set; }
     internal void SetStatus(RecoveryCycleStatus status) => Status = status;

@@ -23,6 +23,8 @@ public interface ISessionManager
     SessionOperationResult ReportRecoveryReadiness(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => SessionOperationResult.Fail(SessionError.InvalidState);
     SessionOperationResult RequestReplacementNegotiation(Guid sessionId, Guid participantId, string? credential, Guid cycleId, long epoch, long generation) => SessionOperationResult.Fail(SessionError.InvalidState);
     SessionOperationResult CompleteRecovery(Guid sessionId, Guid participantId, string? credential, Guid cycleId, bool exhausted) => SessionOperationResult.Fail(SessionError.InvalidState);
+    SessionOperationResult SettleSignalRRecoveryConnection(AuthenticatedParticipant participant, Guid cycleId,
+        IReadOnlyCollection<Guid> currentlyConnectedParticipantIds) => SessionOperationResult.Fail(SessionError.InvalidState);
     SessionOperationResult ReadRecoveryState(Guid sessionId, Guid participantId, string? credential) => SessionOperationResult.Fail(SessionError.InvalidState);
     bool TryUseRecoveryTicketBudget(Guid sessionId, Guid participantId, string? credential, Guid cycleId) => false;
     RecoveryOperationResult ExecuteRecoveryOperation(Guid sessionId, Guid participantId, string? credential, RecoveryOperationCommand command) => new(SessionError.InvalidState);

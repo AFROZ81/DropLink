@@ -194,6 +194,7 @@ public sealed class SessionHostingTests
     {
         public ConnectionTicketIssueResult Issue(AuthenticatedParticipant participant, Guid? recoveryCycleId = null) => new(ConnectionTicketIssueError.Unauthorized);
         public AuthenticatedParticipant? Consume(Guid sessionId, string? ticket) => null;
+        public ConsumedConnectionTicket? ConsumeForConnection(Guid sessionId, string? ticket) => null;
         public int RevokeParticipant(Guid sessionId, Guid participantId) => 0;
         public int RevokeSession(Guid sessionId) => 0;
         public int CleanupExpired() => 0;

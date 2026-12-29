@@ -23,10 +23,9 @@ export function SessionStatusPanel({ state, onRetryConnection }: { state: Sessio
   const transportReady = session?.transport?.status === "Ready";
   const sharingReady = session?.status === "Connected" && session.permission === "Approved" && !session.reconciliationRequired &&
     transportReady && state.webRtc === "connected" && state.signalR === "transport_connected";
-  const copy = statusCopyFor(session?.status ?? null, state.webRtc, state.signalR, transportReady, sharingReady, session?.recovery?.status ?? null);
-
   const retryAvailable = session?.status === "Connected" && session.permission === "Approved" && !session.reconciliationRequired &&
     (session.recovery?.status === "Active" && session.recovery.purpose === "Transport" || session.recoveryRetryEligible === true);
+  const copy = statusCopyFor(session?.status ?? null, state.webRtc, state.signalR, transportReady, sharingReady, session?.recovery?.status ?? null, retryAvailable);
   async function run(kind: "refresh" | "reconnect" | "retry" | "close") {
     if (working) return;
     setWorking(kind);
@@ -91,15 +90,21 @@ function signalRDescription(status: SessionState["signalR"]): string {
 }
 
 function statusCopyFor(status: SessionStatus | null, webRtc: SessionState["webRtc"], signalR: SessionState["signalR"],
-  transportReady: boolean, sharingReady: boolean, recoveryStatus: RecoveryCycleStatusResponse["status"] | null): { title: string; detail: string } | null {
+  transportReady: boolean, sharingReady: boolean, recoveryStatus: RecoveryCycleStatusResponse["status"] | null, retryAvailable: boolean): { title: string; detail: string } | null {
   switch (status) {
     case "Connecting": return statusCopy.Connecting;
     case "Connected": return sharingReady
       ? { title: "Connected — Ready to share", detail: "Your session and peer connection are ready." }
       : recoveryStatus === "Active" || signalR === "recovery_in_progress"
-        ? { title: "Reconnecting…", detail: "Your session is still active while automatic recovery continues." }
-        : webRtc === "temporarily_interrupted" || webRtc === "failed"
-          ? { title: "Connection interrupted", detail: "Automatic recovery could not restore the connection. Your session remains active." }
+        ? { title: "Reconnecting…", detail: "Automatic recovery is in progress. Your session remains active." }
+        : recoveryStatus === "Exhausted"
+          ? retryAvailable
+            ? { title: "Connection interrupted", detail: "Automatic recovery ended. You can retry the connection; your session remains active." }
+            : { title: "Connection interrupted", detail: "Automatic recovery ended and another attempt is not currently available. Your session remains active." }
+        : webRtc === "temporarily_interrupted"
+          ? { title: "Connection interrupted", detail: "The peer connection is temporarily interrupted. Your session remains active." }
+          : webRtc === "failed"
+            ? { title: "Connection interrupted", detail: "Automatic recovery could not restore the connection. Your session remains active." }
           : signalR !== "transport_connected"
             ? { title: "Control connection unavailable", detail: "Your session remains active. Live updates are unavailable, so sharing is paused." }
             : transportReady && webRtc === "connected"
@@ -122,7 +127,7 @@ function webRtcDescription(status: SessionState["webRtc"]): string {
     case "local_ready": return "Ready locally; reporting to the session";
     case "awaiting_peer_confirmation": return "Locally ready; awaiting peer confirmation";
     case "connected": return "Peer connection and data channel are locally ready";
-    case "temporarily_interrupted": return "Temporarily interrupted; no automatic reconnection is attempted";
+    case "temporarily_interrupted": return "Peer connection is temporarily interrupted";
     case "failed": return "Connection failed; start a new session";
     case "terminated": return "Connection terminated";
   }

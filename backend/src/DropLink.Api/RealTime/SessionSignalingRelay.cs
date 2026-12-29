@@ -142,6 +142,45 @@ public sealed class SessionSignalingRelay(
             cancellationToken);
     }
 
+    public async Task<ReplacementPeerReadyResult> AnnounceReplacementPeerReadyAsync(
+        SignalingParticipantIdentity identity,
+        string connectionId,
+        ReplacementPeerReadyRequest? request,
+        CancellationToken cancellationToken)
+    {
+        var authorization = Authorize(identity, connectionId, allowConnected: true);
+        var negotiationId = ValidateReplacementReadiness(identity, request, authorization.Context);
+        EnsureContextCurrent(authorization.Context);
+        var result = connections.TryMarkReplacementPeerReady(identity.SessionId, identity.ParticipantId, connectionId,
+            authorization.Context.Recipient.ParticipantId, identity.Role, request!.RecoveryCycleId,
+            authorization.Context.NegotiationEpoch, authorization.Context.ReadinessGeneration, negotiationId);
+        if (!result.Accepted) throw SignalFailure(SignalingErrorCodes.Unauthorized);
+        EnsureContextCurrent(authorization.Context);
+
+        if (result.BothParticipantsReady && result.CounterpartConnectionId is { } counterpartConnectionId)
+        {
+            if (result.NegotiationId is not { } readyNegotiationId) throw SignalFailure(SignalingErrorCodes.InvalidState);
+            var notification = new ReplacementPeerReadyNotification(identity.SessionId, request.RecoveryCycleId,
+                authorization.Context.NegotiationEpoch.ToString(CultureInfo.InvariantCulture),
+                authorization.Context.ReadinessGeneration.ToString(CultureInfo.InvariantCulture), readyNegotiationId.ToString("D"));
+            try
+            {
+                await hub.Clients.Client(counterpartConnectionId).SendAsync("ReplacementPeerReady", notification, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // The notification only wakes the counterpart. Its next idempotent readiness
+                // announcement revalidates both exact current connections and backend bindings.
+            }
+        }
+
+        return new(result.BothParticipantsReady, result.BothParticipantsReady ? result.NegotiationId?.ToString("D") : null);
+    }
+
     public void RemoveParticipant(Guid sessionId, Guid participantId)
     {
         lock (_gate) _calls.Remove(new ParticipantKey(sessionId, participantId));
@@ -313,16 +352,25 @@ public sealed class SessionSignalingRelay(
             var initialNegotiation = context.Status == SessionStatus.Connecting && context.TransportStatus == SessionTransportStatus.Negotiating;
             var replacementNegotiation = context.Status == SessionStatus.Connected &&
                 context.TransportStatus == SessionTransportStatus.Negotiating &&
+                context.RecoveryActive && context.RecoveryCycleId is not null && context.ReplacementUsed &&
                 context.AuthorizedNegotiationInitiator == ParticipantRole.Creator &&
                 context.NegotiationDeadline is { } replacementDeadline && replacementDeadline > timeProvider.GetUtcNow();
             if (!initialNegotiation && !replacementNegotiation)
                 throw SignalFailure(SignalingErrorCodes.InvalidState);
+
             if (_negotiations.TryGetValue(context.SessionId, out var existing))
             {
                 if (existing.NegotiationId == negotiationId && existing.NegotiationEpoch == context.NegotiationEpoch)
                     throw SignalFailure(SignalingErrorCodes.DuplicateOffer);
                 throw SignalFailure(SignalingErrorCodes.NegotiationConflict);
             }
+            if (_recentNegotiationIdSets.TryGetValue(context.SessionId, out var usedIds) && usedIds.Contains(negotiationId))
+                throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
+            if (replacementNegotiation && !connections.AreReplacementPeersReady(context.SessionId,
+                    context.Sender.Role == ParticipantRole.Creator ? context.Sender.ParticipantId : context.Recipient.ParticipantId,
+                    context.Sender.Role == ParticipantRole.Joiner ? context.Sender.ParticipantId : context.Recipient.ParticipantId,
+                    context.RecoveryCycleId!.Value, context.NegotiationEpoch, context.ReadinessGeneration, negotiationId))
+                throw SignalFailure(SignalingErrorCodes.InvalidState);
             if (_negotiations.Count >= _maximumSessions) throw SignalFailure(SignalingErrorCodes.CapacityReached);
             var deadline = initialNegotiation ? context.ConnectionDeadline : context.NegotiationDeadline;
             if (deadline is not { } currentDeadline || currentDeadline <= timeProvider.GetUtcNow())
@@ -346,6 +394,7 @@ public sealed class SessionSignalingRelay(
             var initialNegotiation = context.Status == SessionStatus.Connecting && context.TransportStatus == SessionTransportStatus.Negotiating;
             var replacementNegotiation = context.Status == SessionStatus.Connected &&
                 context.TransportStatus == SessionTransportStatus.Negotiating &&
+                context.RecoveryActive && context.RecoveryCycleId is not null && context.ReplacementUsed &&
                 context.AuthorizedNegotiationInitiator == ParticipantRole.Creator &&
                 context.NegotiationDeadline is { } replacementDeadline && replacementDeadline > timeProvider.GetUtcNow();
             if (!initialNegotiation && !replacementNegotiation)
@@ -496,7 +545,39 @@ public sealed class SessionSignalingRelay(
         current.NegotiationEpoch == expected.NegotiationEpoch && current.ReadinessGeneration == expected.ReadinessGeneration &&
         current.TransportStatus == expected.TransportStatus &&
         current.AuthorizedNegotiationInitiator == expected.AuthorizedNegotiationInitiator &&
-        current.NegotiationDeadline == expected.NegotiationDeadline;
+        current.NegotiationDeadline == expected.NegotiationDeadline && current.RecoveryCycleId == expected.RecoveryCycleId &&
+        current.RecoveryActive == expected.RecoveryActive && current.ReplacementUsed == expected.ReplacementUsed;
+
+    private Guid? ValidateReplacementReadiness(SignalingParticipantIdentity identity, ReplacementPeerReadyRequest? request,
+        SignalingParticipantContext context)
+    {
+        if (request is null || request.SessionId == Guid.Empty || request.SessionId != identity.SessionId || request.RecoveryCycleId == Guid.Empty)
+            throw SignalFailure(request?.SessionId != identity.SessionId ? SignalingErrorCodes.Unauthorized : SignalingErrorCodes.InvalidPayload);
+        if (context.Status != SessionStatus.Connected || context.TransportStatus != SessionTransportStatus.Negotiating ||
+            !context.RecoveryActive || !context.ReplacementUsed || context.RecoveryCycleId != request.RecoveryCycleId ||
+            context.AuthorizedNegotiationInitiator != ParticipantRole.Creator || context.NegotiationDeadline is not { } deadline ||
+            deadline <= timeProvider.GetUtcNow())
+            throw SignalFailure(SignalingErrorCodes.InvalidState);
+        ValidateCanonicalCounter(request.NegotiationEpoch, context.NegotiationEpoch);
+        ValidateCanonicalCounter(request.ReadinessGeneration, context.ReadinessGeneration);
+        if (identity.Role == ParticipantRole.Creator)
+        {
+            if (request.NegotiationId is null || !Guid.TryParseExact(request.NegotiationId, "D", out var negotiationId) || negotiationId == Guid.Empty ||
+                !string.Equals(negotiationId.ToString("D"), request.NegotiationId, StringComparison.OrdinalIgnoreCase))
+                throw SignalFailure(SignalingErrorCodes.InvalidPayload);
+            return negotiationId;
+        }
+        if (request.NegotiationId is not null) throw SignalFailure(SignalingErrorCodes.Unauthorized);
+        return null;
+    }
+
+    private static void ValidateCanonicalCounter(string? value, long expected)
+    {
+        if (value is null || !long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) || parsed <= 0 ||
+            parsed > 9_007_199_254_740_991 || !string.Equals(parsed.ToString(CultureInfo.InvariantCulture), value, StringComparison.Ordinal))
+            throw SignalFailure(SignalingErrorCodes.InvalidPayload);
+        if (parsed != expected) throw SignalFailure(SignalingErrorCodes.StaleNegotiation);
+    }
 
     private static string ValidateSdp(string? sdp)
     {

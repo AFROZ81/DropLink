@@ -13,7 +13,7 @@ const cycle: RecoveryCycleStatusResponse = { cycleId: "22222222-2222-4222-8222-2
 const requestId = "44444444-4444-4444-8444-444444444444";
 function operation(request: { requestId: string }, recovery: RecoveryCycleStatusResponse = cycle, generation = "3"): RecoveryOperationResponse {
   return { requestId: request.requestId, sessionId: identity.sessionId, status: "Connected", revision: 5,
-    transport: { status: "Unavailable", negotiationEpoch: identity.epoch, readinessGeneration: generation, participantReady: false }, recovery, replay: false };
+    transport: { status: "Negotiating", negotiationEpoch: identity.epoch, readinessGeneration: generation, participantReady: false }, recovery, replay: false };
 }
 
 function replacementOperation(request: { requestId: string }, overrides: Partial<RecoveryOperationResponse> = {}): RecoveryOperationResponse {
@@ -25,7 +25,7 @@ function replacementOperation(request: { requestId: string }, overrides: Partial
 function status(overrides: Partial<SessionStatusResponse> = {}): SessionStatusResponse {
   return { sessionId: identity.sessionId, status: "Connected", participantId: "33333333-3333-4333-8333-333333333333", role: "Creator", permission: "Approved",
     createdAt: "2030-01-01T00:00:00Z", revision: 4, pendingParticipantId: null,
-    transport: { status: "Unavailable", negotiationEpoch: identity.epoch, readinessGeneration: identity.readinessGeneration, participantReady: false },
+    transport: { status: "Negotiating", negotiationEpoch: identity.epoch, readinessGeneration: identity.readinessGeneration, participantReady: false },
     recovery: cycle, recoveryRetryEligible: true, ...overrides };
 }
 
@@ -138,7 +138,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const startedCycle = { ...cycle, cycleId: "88888888-8888-4888-8888-888888888888", replacementEligible: true, replacementUsed: false };
     const command = vi.fn()
       .mockImplementationOnce(async (request: { requestId: string }) => ({ requestId: request.requestId, sessionId: identity.sessionId, status: "Connected", revision: 5,
-        transport: { status: "Unavailable" as const, negotiationEpoch: "4", readinessGeneration: "2", participantReady: false }, recovery: startedCycle, replay: false }))
+        transport: { status: "Negotiating" as const, negotiationEpoch: "4", readinessGeneration: "2", participantReady: false }, recovery: startedCycle, replay: false }))
       .mockImplementationOnce(async (request: { requestId: string }) => replacementOperation(request, { revision: 6, recovery: { ...cycle,
         cycleId: startedCycle.cycleId, replacementUsed: true, replacementDeadlineAt: "2030-01-01T00:01:00Z" } }));
     const f = fixture({ now: () => Date.parse("2030-01-01T00:00:40Z"), isLogicalOwnerCurrent: () => true, command,
@@ -195,23 +195,48 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
       revision: 5, transport: { status: "Ready" as const, negotiationEpoch: identity.epoch, readinessGeneration: identity.readinessGeneration, participantReady: true },
       recovery: transportCycle, replay: false }));
     const reportReadiness = vi.fn(async (request: { requestId: string }) => ({ requestId: request.requestId, sessionId: identity.sessionId, status: "Connected" as const,
-      revision: 6, transport: { status: "Unavailable" as const, negotiationEpoch: identity.epoch, readinessGeneration: "3", participantReady: false },
+      revision: 6, transport: { status: "Negotiating" as const, negotiationEpoch: identity.epoch, readinessGeneration: "3", participantReady: false },
       recovery: transportCycle, replay: false }));
     const f = fixture({ reconcile, command, reportReadiness });
 
     await expect(new WebRtcRecoveryCoordinator().run(identity, f.deps)).resolves.toMatchObject({ kind: "passive_recovery", cycle: transportCycle,
-      transport: { status: "Unavailable", readinessGeneration: "3" } });
+      transport: { status: "Negotiating", readinessGeneration: "3" } });
     expect(command).toHaveBeenCalledOnce();
     expect(command).toHaveBeenCalledWith(expect.objectContaining({ operation: "startTransport", recoveryCycleId: null }), expect.any(AbortSignal));
     expect(reportReadiness).toHaveBeenCalledOnce();
     expect(reportReadiness).toHaveBeenCalledWith(expect.objectContaining({ report: "transportLost", recoveryCycleId: transportCycle.cycleId }), expect.any(AbortSignal));
   });
 
+  it.each(["peer", "peerless"] as const)("transitions an active SignalR-only cycle to Transport when %s observes transport loss", async (ownerKind) => {
+    const signalCycle: RecoveryCycleStatusResponse = { ...cycle, cycleId: "66666666-6666-4666-8666-666666666666", purpose: "SignalROnly", status: "Active" };
+    const transportCycle: RecoveryCycleStatusResponse = { ...signalCycle, purpose: "Transport" };
+    const reconcile = vi.fn(async () => status({ recovery: signalCycle,
+      transport: { status: "Ready", negotiationEpoch: identity.epoch, readinessGeneration: identity.readinessGeneration, participantReady: true } }));
+    const command = vi.fn(async () => { throw new Error("existing cycle must be joined"); });
+    const reportReadiness = vi.fn(async (request: { requestId: string; recoveryCycleId: string }) => ({ requestId: request.requestId,
+      sessionId: identity.sessionId, status: "Connected" as const, revision: 5,
+      transport: { status: "Negotiating" as const, negotiationEpoch: identity.epoch, readinessGeneration: "3", participantReady: false },
+      recovery: transportCycle, replay: false }));
+    const f = fixture({ reconcile, command, reportReadiness, isLogicalOwnerCurrent: () => true });
+    const coordinator = new WebRtcRecoveryCoordinator();
+    const pending = ownerKind === "peer" ? coordinator.run(identity, f.deps) : coordinator.runPeerless(peerless, f.deps);
+
+    await vi.waitFor(() => expect(reportReadiness).toHaveBeenCalledOnce());
+    expect(reportReadiness).toHaveBeenCalledWith(expect.objectContaining({ report: "transportLost", recoveryCycleId: signalCycle.cycleId }), expect.any(AbortSignal));
+    expect(command).not.toHaveBeenCalled();
+    if (ownerKind === "peer") await expect(pending).resolves.toMatchObject({ kind: "passive_recovery", cycle: transportCycle,
+      transport: { status: "Negotiating", readinessGeneration: "3" } });
+    else {
+      coordinator.cancel();
+      await expect(pending).resolves.toMatchObject({ kind: "exhausted", reason: "cancelled" });
+    }
+  });
+
   it("starts one passive recovery workflow for a valid established interruption", async () => {
     const f = fixture();
     const result = await new WebRtcRecoveryCoordinator().run(identity, f.deps);
     expect(result).toEqual({ kind: "passive_recovery", revision: 4, cycle,
-      transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "2", participantReady: false } });
+      transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "2", participantReady: false } });
     expect(f.deps.reconcile).toHaveBeenCalledOnce();
     expect(f.onState).toHaveBeenLastCalledWith("passive_recovery", cycle);
   });
@@ -388,7 +413,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
 
   it("does not let readiness reconciliation for another generation consume pending authorization", async () => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     const currentIdentity = { ...identity, readinessGeneration: "3" };
@@ -424,7 +449,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const f = fixture({ now: () => now, reconcile: vi.fn(() => pending), reportReadiness });
     const result = new WebRtcRecoveryCoordinator().reportNativeReadiness({ ...identity, readinessGeneration: "3" }, cycle.cycleId, f.deps);
     now = Date.parse("2030-01-01T00:00:31Z");
-    resolve(status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
+    resolve(status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
     await expect(result).resolves.toBe(false);
     expect(reportReadiness).not.toHaveBeenCalled();
   });
@@ -505,7 +530,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const completed = { ...cycle, status: "Completed" as const };
     const f = fixture({ reconcile: vi.fn(async () => {
       reconciliations++;
-      if (reconciliations === 1) return status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
+      if (reconciliations === 1) return status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
       releaseSecond();
       return ending === "cancelled" ? second : status({ status: "Expired", revision: 6 });
     }), reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
@@ -531,7 +556,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const completed = { ...cycle, status: "Completed" as const };
     const f = fixture({ now: () => now, reconcile: vi.fn(async () => {
       reconciliations++;
-      if (reconciliations === 1) return status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
+      if (reconciliations === 1) return status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
       releaseSecond();
       return second;
     }), reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
@@ -573,7 +598,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
   });
 
   it("reports valid fresh native readiness once without declaring recovery successful", async () => {
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await expect(coordinator.run(identity, f.deps)).resolves.toMatchObject({ kind: "passive_recovery", cycle: { cycleId: cycle.cycleId } });
@@ -584,20 +609,53 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     expect(report).toHaveBeenCalledWith(expect.objectContaining({ report: "participantReady", recoveryCycleId: cycle.cycleId, readinessGeneration: "3" }), expect.any(AbortSignal));
   });
 
-  it("keeps accepted participantReady pending while authoritative transport remains Unavailable", async () => {
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
-      reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
+  it.each(["Creator", "Joiner"] as const)("reports locally recovered readiness for backend passive Negotiating as %s", async (role) => {
+    const passive = status({ role, revision: 5, transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
+    const localReady = status({ role, revision: 6, transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: true } });
+    const reconcile = vi.fn().mockResolvedValueOnce(passive).mockResolvedValueOnce(passive).mockResolvedValue(localReady);
+    const report = vi.fn(async (request: { requestId: string }) => ({ ...operation(request, cycle, "3"),
+      transport: { status: "Negotiating" as const, negotiationEpoch: "4", readinessGeneration: "3", participantReady: true } }));
+    const f = fixture({ reconcile, reportReadiness: report });
+    const coordinator = new WebRtcRecoveryCoordinator();
+    await expect(coordinator.run(identity, f.deps)).resolves.toMatchObject({ kind: "passive_recovery", transport: passive.transport });
+    const readyIdentity = { ...identity, readinessGeneration: "3" };
+    await expect(coordinator.reportNativeReadiness(readyIdentity, cycle.cycleId, f.deps)).resolves.toBe(true);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ report: "participantReady", recoveryCycleId: cycle.cycleId,
+      negotiationEpoch: "4", readinessGeneration: "3" }), expect.any(AbortSignal));
+    expect(f.onState).not.toHaveBeenCalledWith("recovered", expect.anything());
+  });
+
+  it("keeps accepted participantReady pending until the backend confirms both participants", async () => {
+    const before = status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } });
+    const afterOneParticipant = status({ revision: 6, transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: true } });
+    const reconcile = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValue(afterOneParticipant);
+    const f = fixture({ reconcile,
+      reportReadiness: vi.fn(async (request: { requestId: string }) => ({ ...operation(request, cycle, "3"),
+        transport: { status: "Negotiating" as const, negotiationEpoch: "4", readinessGeneration: "3", participantReady: true } })) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
     const readyIdentity = { ...identity, readinessGeneration: "3" };
     const result = await coordinator.reportNativeReadiness(readyIdentity, cycle.cycleId, f.deps);
     expect(result).toBe(true);
     expect(f.onState).not.toHaveBeenCalledWith("recovered", expect.anything());
+    await expect(coordinator.reconcileAuthoritativeStatus(readyIdentity, status({ revision: 6, recovery: { ...cycle, status: "Completed" },
+      transport: { status: "Ready", negotiationEpoch: "4", readinessGeneration: "3", participantReady: true } }))).resolves.toMatchObject({ kind: "recovered" });
+  });
+
+  it("does not treat replacement negotiation as passive readiness without an ownership transition", async () => {
+    const replacementCycle = { ...cycle, replacementUsed: true, replacementEligible: false,
+      replacementDeadlineAt: "2030-01-01T00:01:00Z" };
+    const nextIdentity = { ...identity, peerGeneration: 9, epoch: "5", readinessGeneration: "3" };
+    const report = vi.fn();
+    const f = fixture({ reconcile: vi.fn(async () => status({ recovery: replacementCycle,
+      transport: { status: "Negotiating", negotiationEpoch: "5", readinessGeneration: "3", participantReady: false } })), reportReadiness: report });
+    await expect(new WebRtcRecoveryCoordinator().reportNativeReadiness(nextIdentity, cycle.cycleId, f.deps)).resolves.toBe(false);
+    expect(report).not.toHaveBeenCalled();
   });
 
   it("publishes passive recovery after matching Completed cycle and authoritative Ready transport", async () => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -611,7 +669,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
 
   it("publishes matching Ready snapshots only once", async () => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -625,7 +683,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
 
   it("invalidates old authorization when a newer snapshot supersedes its recovery cycle", async () => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -644,7 +702,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
 
   it("ignores an older mismatched-cycle snapshot without invalidating current pending authorization", async () => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -658,14 +716,14 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
   });
 
   it("does not publish or label the superseding cycle exhausted when old authorization is invalidated", async () => {
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
     const readyIdentity = { ...identity, readinessGeneration: "3" };
     await coordinator.reportNativeReadiness(readyIdentity, cycle.cycleId, f.deps);
     const superseding = status({ revision: 6, recovery: { ...cycle, cycleId: "55555555-5555-4555-8555-555555555555" },
-      transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "4", participantReady: false } });
+      transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "4", participantReady: false } });
     await expect(coordinator.reconcileAuthoritativeStatus(readyIdentity, superseding)).resolves.toEqual({ kind: "exhausted", reason: "stale" });
     expect(f.onState).not.toHaveBeenCalledWith("exhausted");
     await expect(coordinator.reconcileAuthoritativeStatus(readyIdentity, status({ revision: 7, recovery: { ...cycle, status: "Completed" },
@@ -678,7 +736,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     ["readiness generation", { negotiationEpoch: "4", readinessGeneration: "4" }],
   ] as const)("rejects a mismatched %s without consuming pending authorization", async (_label, counters) => {
     const completed = { ...cycle, status: "Completed" as const };
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -694,7 +752,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
   it.each(["session", "peer"] as const)("rejects completion after %s owner becomes obsolete", async (owner) => {
     const completed = { ...cycle, status: "Completed" as const };
     let current = true;
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")),
       isSessionOwnerCurrent: () => owner === "session" ? current : true, isPeerOwnerCurrent: () => owner === "peer" ? current : true });
     const coordinator = new WebRtcRecoveryCoordinator();
@@ -709,7 +767,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
   });
 
   it("does not let an older revision override pending readiness or publish success", async () => {
-    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
+    const f = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } })),
       reportReadiness: vi.fn(async (request: { requestId: string }) => operation(request, cycle, "3")) });
     const coordinator = new WebRtcRecoveryCoordinator();
     await coordinator.run(identity, f.deps);
@@ -729,7 +787,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const readyIdentity = { ...identity, readinessGeneration: "3" };
     const one = coordinator.reportNativeReadiness(readyIdentity, cycle.cycleId, f.deps);
     const two = coordinator.reportNativeReadiness(readyIdentity, cycle.cycleId, f.deps);
-    resolve(status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
+    resolve(status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
     expect(await one).toBe(true); expect(await two).toBe(false); expect(report).toHaveBeenCalledOnce();
   });
 
@@ -738,7 +796,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const f = fixture({ isPeerOwnerCurrent: () => false, reportReadiness: report });
     const coordinator = new WebRtcRecoveryCoordinator();
     await expect(coordinator.reportNativeReadiness({ ...identity, readinessGeneration: "3" }, cycle.cycleId, f.deps)).resolves.toBe(false);
-    const stale = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "4", participantReady: false } })), reportReadiness: report });
+    const stale = fixture({ reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "4", participantReady: false } })), reportReadiness: report });
     await expect(coordinator.reportNativeReadiness({ ...identity, readinessGeneration: "3" }, cycle.cycleId, stale.deps)).resolves.toBe(false);
     expect(report).not.toHaveBeenCalled();
   });
@@ -750,7 +808,7 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
     const f = fixture({ reconcile: vi.fn(() => pending), reportReadiness: report });
     const coordinator = new WebRtcRecoveryCoordinator();
     const result = coordinator.reportNativeReadiness({ ...identity, readinessGeneration: "3" }, cycle.cycleId, f.deps);
-    coordinator.cancel(); resolve(status({ transport: { status: "Unavailable", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
+    coordinator.cancel(); resolve(status({ transport: { status: "Negotiating", negotiationEpoch: "4", readinessGeneration: "3", participantReady: false } }));
     await expect(result).resolves.toBe(false); expect(report).not.toHaveBeenCalled();
   });
 

@@ -188,14 +188,27 @@ export class SignalRRecoveryCoordinator {
           signal.removeEventListener("abort", abortAttempt);
         }
         if (!current(dependencies, signal)) return result(signal.aborted ? "cancelled" : "owner_changed");
-        if (now() >= Date.parse(cycle.deadlineAt)) return result("deadline");
         if (connected) {
           const finalStatus = await dependencies.getStatus(signal);
           if (!current(dependencies, signal)) return result(signal.aborted ? "cancelled" : "owner_changed");
           if (isTerminal(finalStatus.status)) return result("terminal");
           if (finalStatus.status !== "Connected" || finalStatus.permission !== "Approved") return result("unauthorized");
+          const finalCycle = finalStatus.recovery;
+          if (!finalCycle || finalCycle.cycleId !== cycle.cycleId) return result("stale_revision");
+          if (Date.parse(finalCycle.deadlineAt) !== Date.parse(cycle.deadlineAt)) return result("malformed");
+          if (finalCycle.status === "Exhausted") return result("deadline");
+          if (finalCycle.status === "Completed" && finalStatus.transport?.status !== "Ready") return result("malformed");
+          if (finalCycle.status !== "Active" && finalCycle.status !== "Completed") return result("malformed");
+          if (finalCycle.purpose !== "SignalROnly" && finalCycle.purpose !== "Transport") return result("malformed");
+          if (finalCycle.status === "Active" && finalCycle.purpose === "SignalROnly" && finalStatus.transport?.status !== "Ready")
+            return result("malformed");
+          // The server may have settled the exact cycle before its deadline while this
+          // response was delayed. A completed authoritative result remains valid; an active
+          // cycle past its deadline does not authorize a successful client result.
+          if (finalCycle.status === "Active" && now() >= Date.parse(finalCycle.deadlineAt)) return result("deadline");
           return { kind: "reconnected", cycleId: cycle.cycleId, attempts: attempts.value };
         }
+        if (now() >= Date.parse(cycle.deadlineAt)) return result("deadline");
       }
       return attempts.value >= SIGNALR_RECOVERY_MAX_ATTEMPTS ? result("attempt_limit") : result("ticket_budget");
     } catch (error) {
