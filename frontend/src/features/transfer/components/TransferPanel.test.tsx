@@ -20,12 +20,16 @@ function renderPanel(overrides: Partial<SessionContextValue> = {}) {
     role: "Creator", permission: "Approved", status: "Connected", revision: 3, pendingParticipantId: null, createdAt: "2026-01-01T00:00:00Z",
     pairingCode: null, pairingCodeExpiresAt: null, reconciliationRequired: false, terminalStatus: null,
     transport: { status: "Ready" as const, negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } };
+  const sessionId = state.session.sessionId;
+  const participantId = state.session.participantId;
   let context: SessionContextValue = { state, transferState: { ...createInitialTransferState(), generation: 0,
-    sessionId: state.session.sessionId, participantId: state.session.participantId, localTransportReady: true,
+    sessionId, participantId, localTransportReady: true,
     admissionSequence: 1, sessionRevision: 3, selectedFile: { name: "photo.png", size: 0, mimeHint: null } },
     completedFileOwner: new CompletedFileOwner(), close: vi.fn(async () => true), reset: vi.fn(), create: vi.fn(async () => true), join: vi.fn(async () => true), refreshStatus: vi.fn(async () => true),
     approvePending: vi.fn(async () => true), rejectPending: vi.fn(async () => true), withdraw: vi.fn(async () => true), reconnectRealtime: vi.fn(async () => true),
-    retryConnection: vi.fn(async () => true), outgoingSharingAvailable: true, dismissOutcome: vi.fn(), fileQueue: emptyQueue, addFilesToQueue: vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map((_, index) => `item-${index}`), skippedDuplicates: 0 })),
+    retryConnection: vi.fn(async () => true), outgoingSharingAvailable: true, localPreparationAvailable: true,
+    beginFileSelection: () => ({ sessionId, participantId, generation: state.generation }),
+    dismissOutcome: vi.fn(), fileQueue: emptyQueue, addFilesToQueue: vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map((_, index) => `item-${index}`), skippedDuplicates: 0 })),
     removeQueuedFile: vi.fn(() => true), startFileQueue: vi.fn(async () => true), continueFileQueue: vi.fn(async () => true),
     cancelRemainingFiles: vi.fn(() => true), discardFileQueue: vi.fn(() => true), clearFileQueue: vi.fn(() => true), reconcileFileQueue: vi.fn(async () => true),
     ...overrides };
@@ -105,16 +109,17 @@ describe("TransferPanel", () => {
     expect(zone).toHaveAttribute("data-drag-active", "false");
   });
 
-  it("prevents file-drop navigation and disables selection while busy", () => {
-    const file = new File(["hello"], "drop.txt"); const addFilesToQueue = vi.fn();
+  it("allows local file preparation while a transfer mutation is busy without initiating another transfer", () => {
+    const file = new File(["hello"], "drop.txt");
+    const addFilesToQueue = vi.fn(() => ({ kind: "added" as const, itemIds: ["queued"], skippedDuplicates: 0 }));
     const transferState = { ...createInitialTransferState(), mutation: "admission" as const };
     renderPanel({ transferState, addFilesToQueue });
     const zone = screen.getByTestId("file-dropzone");
     const dataTransfer = { types: ["Files"], items: [{ kind: "file", getAsFile: () => file }], files: [file] };
     fireEvent.dragEnter(zone, { dataTransfer });
     fireEvent.drop(zone, { dataTransfer });
-    expect(addFilesToQueue).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("Choose files")).toBeDisabled();
+    expect(addFilesToQueue).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText("Choose files")).toBeEnabled();
   });
 
   it("offers explicit text and link sharing with concise size guidance", () => {
@@ -133,10 +138,10 @@ describe("TransferPanel", () => {
     expect(screen.getByRole("button", { name: "Request transfer" })).toBeDisabled();
   });
 
-  it("preserves a text draft while authoritative admission becomes unavailable and disables every outgoing entry point", () => {
+  it("keeps local preparation available while blocking network transfer requests", () => {
     const selectTransferText = vi.fn(() => true);
     const requestTransfer = vi.fn(async () => true);
-    const addFilesToQueue = vi.fn();
+    const addFilesToQueue = vi.fn(() => ({ kind: "added" as const, itemIds: ["prepared"], skippedDuplicates: 0 }));
     const view = renderPanel({ selectTransferText, requestTransfer, addFilesToQueue });
     fireEvent.click(screen.getByRole("button", { name: "Text" }));
     const text = screen.getByLabelText("Text to share");
@@ -145,20 +150,44 @@ describe("TransferPanel", () => {
     view.rerenderContext({ outgoingSharingAvailable: false });
 
     expect(screen.getByLabelText("Text to share")).toHaveValue("draft to keep");
-    expect(screen.getByRole("button", { name: "Text" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Link" })).toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent(/Sharing is paused/);
+    expect(screen.getByRole("button", { name: "Text" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Link" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Link" }));
+    fireEvent.change(screen.getByLabelText("HTTP or HTTPS link"), { target: { value: "https://example.test/prepared" } });
+    view.rerenderContext({ localPreparationAvailable: true, outgoingSharingAvailable: false });
+    expect(screen.getByLabelText("HTTP or HTTPS link")).toHaveValue("https://example.test/prepared");
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    expect(screen.getByLabelText("Choose files")).toBeEnabled();
+    expect(screen.getByText(/session is still active/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Choose files"), { target: { files: [new File(["x"], "prepared.txt")] } });
+    expect(addFilesToQueue).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    expect(screen.getByRole("button", { name: "Request transfer" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Request transfer" }));
     expect(selectTransferText).not.toHaveBeenCalled();
     expect(requestTransfer).not.toHaveBeenCalled();
-    expect(addFilesToQueue).not.toHaveBeenCalled();
     view.unmount();
     const retainedQueue: FileQueueSnapshot = { ...emptyQueue, status: "Ready",
       items: [{ id: "retained-item", fileName: "retained.txt", size: 12, mimeHint: "text/plain", status: "Queued" }],
       itemCount: 1, totalDeclaredBytes: 12, queuedCount: 1 };
     renderPanel({ outgoingSharingAvailable: false, fileQueue: retainedQueue });
-    expect(screen.getByLabelText("Choose files")).toBeDisabled();
+    expect(screen.getByLabelText("Choose files")).toBeEnabled();
     expect(screen.getByText("retained.txt")).toBeInTheDocument();
+  });
+
+  it("keeps local preparation available while authoritative status reconciliation is required", () => {
+    const state = createInitialSessionState();
+    state.session = { sessionId: "11111111-1111-4111-8111-111111111111", participantId: "33333333-3333-4333-8333-333333333333",
+      role: "Creator", permission: "Approved", status: "Connected", revision: 3, pendingParticipantId: null, createdAt: "2026-01-01T00:00:00Z",
+      pairingCode: null, pairingCodeExpiresAt: null, reconciliationRequired: true, terminalStatus: null,
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false } };
+    renderPanel({ state, localPreparationAvailable: true, outgoingSharingAvailable: false });
+    expect(screen.getByLabelText("Choose files")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    const draft = screen.getByLabelText("Text to share");
+    expect(draft).toBeEnabled();
+    fireEvent.change(draft, { target: { value: "keep this draft" } });
+    expect(screen.getByRole("button", { name: "Request transfer" })).toBeDisabled();
   });
 
   it("associates invalid text and link fields with their helper and error messages", () => {
@@ -370,7 +399,7 @@ describe("TransferPanel", () => {
     const pending = activeTransferState("sender", 10, 4, "transferring");
     pending.mutation = "cancel";
     renderPanel({ transferState: pending, cancelTransfer });
-    expect(screen.getByRole("status")).toHaveTextContent("Cancelling transfer...");
+    expect(screen.getAllByText("Cancelling transfer...")).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Cancelling transfer..." })).toBeDisabled();
     expect(screen.queryByText("The transfer was cancelled.")).toBeNull();
     expect(cancelTransfer).toHaveBeenCalledOnce();

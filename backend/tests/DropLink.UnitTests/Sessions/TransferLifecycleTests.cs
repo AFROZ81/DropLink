@@ -294,9 +294,9 @@ public sealed class TransferLifecycleTests
     }
 
     [Fact]
-    public void Active_transfer_suspends_idle_expiry_but_absolute_session_deadline_wins()
+    public void Active_transfer_keeps_its_own_bounded_deadlines_without_session_absolute_expiry()
     {
-        var f = Connected(TransferOptions.Default with { AbsoluteSessionLifetime = TimeSpan.FromMinutes(20) });
+        var f = Connected();
         var admitted = AdmitFile(f, 100); var accepted = Decide(f, admitted, TransferDecision.Accept);
         var started = f.Manager.StartTransfer(f.Creator.SessionId, f.Creator.ParticipantId, f.Creator.Credential,
             admitted.TransferId!.Value, BoundStart(1, accepted.Transfer!));
@@ -309,10 +309,10 @@ public sealed class TransferLifecycleTests
             Assert.True(progress.Succeeded); progressRevision = progress.Transfer!.TransferRevision;
         }
         Assert.Equal(SessionStatus.Connected, f.Manager.ReadStatus(f.Creator.SessionId, f.Creator.ParticipantId, f.Creator.Credential).Session!.Status);
-        f.Clock.Advance(TimeSpan.FromSeconds(20));
-        Assert.Equal(SessionError.NotFound, f.Manager.ReadStatus(f.Creator.SessionId, f.Creator.ParticipantId, f.Creator.Credential).Error);
+        f.Clock.Advance(TimeSpan.FromSeconds(60));
+        Assert.Equal(SessionStatus.Connected, f.Manager.ReadStatus(f.Creator.SessionId, f.Creator.ParticipantId, f.Creator.Credential).Session!.Status);
         var transition = Assert.Single(f.Manager.CleanupExpiredTransfersWithEvents());
-        Assert.Equal(TransferStatus.Failed, transition.Transfer.Status); Assert.Equal("absolute_session_expired", transition.ReasonCode);
+        Assert.Equal(TransferStatus.Failed, transition.Transfer.Status); Assert.Equal("transfer_inactivity", transition.ReasonCode);
     }
 
     [Theory]

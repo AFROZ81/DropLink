@@ -119,7 +119,7 @@ Backend credential revocation does not automatically close an already establishe
 
 Proposed configurable, unvalidated HTTP defaults: five session creations per minute per source IP; ten pairing attempts per minute per source IP. Add configurable code-scoped pairing protection and avoid permanent code lockouts that enable denial of service. HTTP limits do not constrain SignalR hub invocations; separately bound SignalR connections, invocation rates and message sizes. Also define participant/session operation limits, one pending pairing request per session, backend-authoritative one-transfer admission and global active-session capacity. Configure trusted proxies before using source IP for policy decisions. Exact limits and capacity are unresolved; graceful overload should fail closed for protected operations while returning meaningful non-sensitive errors.
 
-Bound long-running resource use with existing code, pairing, connection, session-inactivity and transfer-inactivity defaults. Do not invent maximum session lifetime or transfer duration. Verification and completion acknowledgement waits must be bounded, but their durations remain unresolved. Use chunking, bounded buffers and backpressure; heartbeats do not count as transfer progress. Release buffers/object URLs/session state when no longer required. Browser resource limits and background-tab behavior need testing.
+Bound long-running resource use with existing pairing, connection, recovery, transfer and 24-hour continuous SignalR-absence cleanup rules. Connected sessions have no ordinary inactivity or absolute lifetime; an active nonterminal transfer suppresses absence cleanup only under its own bounded deadlines. SignalR presence is authenticated registration state and must not be treated as WebRTC status. Use chunking, bounded buffers and backpressure; heartbeats do not count as transfer progress. Release buffers/object URLs/session state when no longer required. Browser resource limits and background-tab behavior need testing.
 
 ## 10. Privacy, lifecycle and logging
 
@@ -354,7 +354,7 @@ Future `TC-TH-*`, `TC-NFR-*` and `TC-SEC-*` identifiers are planning placeholder
 - Whether and how transfer inactivity is observed when content travels peer-to-peer; backend cannot verify each chunk. Define treatment of participant-reported progress and malicious clients.
 - Completion acknowledgement channel, bounded timeout values, status reconciliation and behavior after session closure.
 - Coordinated peer-connection closure after credential revocation/session termination and limits against modified clients.
-- Maximum session lifetime, maximum transfer duration, verification timeout and completion acknowledgement timeout.
+- Maximum transfer duration, verification timeout and completion acknowledgement timeout.
 - CORS, CSRF applicability, WebSocket origin validation, CSP, security headers, secrets management, dependency security and least-privilege deployment settings.
 - Operational/hosting log sources, retention, IP handling, incident response and aggregate metrics.
 - Browser/version matrix, real-device availability, background-tab behavior and accessibility verification scope.

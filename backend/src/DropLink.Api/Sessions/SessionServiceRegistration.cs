@@ -14,7 +14,6 @@ public static class SessionServiceRegistration
             ReadDuration(section, "PairingCodeLifetime", defaults.PairingCodeLifetime),
             ReadDuration(section, "ApprovalLifetime", defaults.ApprovalLifetime),
             ReadDuration(section, "ConnectionLifetime", defaults.ConnectionLifetime),
-            ReadDuration(section, "InactivityLifetime", defaults.InactivityLifetime),
             ReadInt(section, "MaximumSessions", defaults.MaximumSessions),
             ReadInt(section, "CodeAttempts", defaults.CodeAttempts));
         options.Validate();
@@ -31,7 +30,6 @@ public static class SessionServiceRegistration
             ReadDuration(transferSection, "AcknowledgementLifetime", transferDefaults.AcknowledgementLifetime),
             ReadDuration(transferSection, "ReconciliationLifetime", transferDefaults.ReconciliationLifetime),
             ReadDuration(transferSection, "MaximumTransferLifetime", transferDefaults.MaximumTransferLifetime),
-            ReadDuration(section, "AbsoluteLifetime", transferDefaults.AbsoluteSessionLifetime),
             ReadDuration(transferSection, "TerminalRetention", transferDefaults.TerminalRetention));
         transferOptions.Validate();
 

@@ -8,6 +8,8 @@ public interface ISessionManager
     SessionOperationResult Approve(Guid sessionId, Guid actorId, Guid pendingParticipantId, string? credential, bool approve);
     SessionOperationResult Withdraw(Guid sessionId, Guid participantId, string? credential);
     SessionOperationResult Connect(Guid sessionId, Guid participantId, string? credential);
+    /// <summary>Updates presence for the exact authenticated SignalR registration owner; presence does not count as session activity.</summary>
+    bool SetSignalRPresence(Guid sessionId, Guid participantId, bool connected) => false;
     int CleanupExpiredSessions();
     /// <summary>Expires current sessions and drains bounded transitions discovered by earlier operations.</summary>
     IReadOnlyList<SessionCleanupEvent> CleanupExpiredSessionsWithEvents();

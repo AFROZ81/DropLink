@@ -12,7 +12,7 @@ public sealed class SessionTransportLifecycleTests
         var creatorId = Guid.NewGuid();
         var joinerId = Guid.NewGuid();
         var creator = new SessionCredential(Guid.NewGuid(), creatorId, ParticipantRole.Creator, "creator-verifier");
-        var session = new Session(creator.SessionId, "123456", Now, creator, TimeSpan.FromMinutes(5), TimeSpan.FromHours(2));
+        var session = new Session(creator.SessionId, "123456", Now, creator, TimeSpan.FromMinutes(5));
         session.Reserve(joinerId, new SessionCredential(creator.SessionId, joinerId, ParticipantRole.Joiner, "joiner-verifier"), Now, TimeSpan.FromSeconds(60));
         session.Approve(Now, TimeSpan.FromSeconds(30));
         session.ReportConnected(ParticipantRole.Creator, Now);
@@ -24,7 +24,7 @@ public sealed class SessionTransportLifecycleTests
     public void Initial_state_and_bilateral_connection_establish_ready_transport()
     {
         var id = Guid.NewGuid();
-        var session = new Session(id, "123456", Now, new SessionCredential(id, Guid.NewGuid(), ParticipantRole.Creator, "v"), TimeSpan.FromMinutes(5), TimeSpan.FromHours(2));
+        var session = new Session(id, "123456", Now, new SessionCredential(id, Guid.NewGuid(), ParticipantRole.Creator, "v"), TimeSpan.FromMinutes(5));
         Assert.Equal(SessionTransportStatus.Unavailable, session.TransportStatus);
         Assert.Equal("0", session.Snapshot().Transport!.NegotiationEpoch);
         var joinerId = Guid.NewGuid();
@@ -197,15 +197,15 @@ public sealed class SessionTransportLifecycleTests
     }
 
     [Fact]
-    public void Recovery_cycle_respects_inactivity_deadline_and_does_not_refresh_it()
+    public void Recovery_cycle_keeps_its_bounded_deadline_without_refreshing_session_activity()
     {
         var session = CreateConnectedSession();
         var activity = session.LastActivityAt;
         var result = session.StartOrJoinRecovery(ParticipantRole.Creator, RecoveryPurpose.SignalROnly, session.Revision, Now, Now.AddSeconds(12));
         Assert.True(result.Succeeded);
-        Assert.Equal(Now.AddSeconds(12), result.Session!.Recovery!.DeadlineAt);
+        Assert.Equal(Now.AddSeconds(120), result.Session!.Recovery!.DeadlineAt);
         Assert.Equal(activity, session.LastActivityAt);
-        Assert.False(session.IssueRecoveryTicketBudget(ParticipantRole.Creator, Guid.Parse(result.Session.Recovery.CycleId), Now.AddSeconds(12)));
+        Assert.False(session.IssueRecoveryTicketBudget(ParticipantRole.Creator, Guid.Parse(result.Session.Recovery.CycleId), Now.AddSeconds(120)));
         Assert.Equal(SessionStatus.Connected, session.Status);
     }
 

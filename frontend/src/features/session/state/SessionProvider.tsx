@@ -27,6 +27,7 @@ import { WebRtcRecoveryCoordinator, type WebRtcPeerlessRecoveryIdentity, type We
 import { TransferCoordinator, type TransferAuthorizationCapability } from "../../transfer/state/transferCoordinator";
 import { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
 import { SequentialFileQueue } from "../../transfer/state/sequentialFileQueue";
+import type { FileQueueBinding } from "../../transfer/model/fileQueueState";
 
 interface ActiveOperation { id: number; generation: number; kind: SessionOperation; controller: AbortController; }
 interface RealtimeWork { key: string; serial: number; controller: AbortController; promise: Promise<boolean>; }
@@ -925,7 +926,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => { recoveryRunner.current = runSignalRRecovery; }, [runSignalRRecovery]);
 
   useEffect(() => {
-    if (state.session?.status === "Connected" && state.session.permission === "Approved" && !state.session.reconciliationRequired) {
+    if ((state.session?.status === "Connecting" || state.session?.status === "Connected") && state.session.permission === "Approved") {
       sequentialFileQueue.bind({ sessionId: state.session.sessionId, participantId: state.session.participantId, generation: state.generation });
       transferCoordinator.bind();
     } else {
@@ -933,7 +934,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       transferCoordinator.reset();
     }
   }, [state.generation, state.session?.sessionId, state.session?.participantId, state.session?.status,
-    state.session?.permission, state.session?.reconciliationRequired, state.webRtc, state.signalR, sequentialFileQueue, transferCoordinator]);
+    state.session?.permission, state.webRtc, state.signalR, sequentialFileQueue, transferCoordinator]);
 
   useEffect(() => {
     const handoff = earlySignalingHandoff.current;
@@ -1940,17 +1941,33 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       !peerOwner.abort.signal.aborted && !peerOwner.controller.isDisposed && peerOwner.controller.isLocallyReady;
   };
 
+  const preparationBinding = (): FileQueueBinding | null => {
+    const current = stateRef.current;
+    const session = current.session;
+    if (!session || (session.status !== "Connecting" && session.status !== "Connected") || session.permission !== "Approved") return null;
+    return Object.freeze({ sessionId: session.sessionId, participantId: session.participantId, generation: current.generation });
+  };
+
+  const localPreparationAvailable = !!state.session && (state.session.status === "Connecting" || state.session.status === "Connected") &&
+    state.session.permission === "Approved";
   const outgoingSharingAvailable = !!state.session && state.session.status === "Connected" && state.session.permission === "Approved" &&
     !state.session.reconciliationRequired && state.session.transport?.status === "Ready" && state.signalR === "transport_connected" &&
     state.webRtc === "connected";
   const value: SessionContextValue = {
     state,
+    localPreparationAvailable,
     outgoingSharingAvailable,
     transferState,
     completedFileOwner,
     fileQueue,
-    addFilesToQueue: (files) => isOutgoingAdmissionAvailable()
-      ? sequentialFileQueue.add(files) : { kind: "rejected", reason: "stale_binding" },
+    beginFileSelection: preparationBinding,
+    addFilesToQueue: (files, expectedOwner) => {
+      const currentOwner = preparationBinding();
+      if (!expectedOwner || !currentOwner || expectedOwner.sessionId !== currentOwner.sessionId ||
+          expectedOwner.participantId !== currentOwner.participantId || expectedOwner.generation !== currentOwner.generation)
+        return { kind: "rejected", reason: "stale_binding" };
+      return sequentialFileQueue.add(files);
+    },
     removeQueuedFile: (itemId) => sequentialFileQueue.remove(itemId),
     startFileQueue: () => isOutgoingAdmissionAvailable() ? sequentialFileQueue.start() : Promise.resolve(false),
     continueFileQueue: () => isOutgoingAdmissionAvailable() ? sequentialFileQueue.continue() : Promise.resolve(false),

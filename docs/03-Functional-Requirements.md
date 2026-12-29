@@ -288,7 +288,7 @@ Status: **PRD decision** means directly present as a decision in the baseline; *
 | BR-014 | If approval is rejected or times out while code remains valid, release reserved capacity; if code has expired, reject request and expire session. | Approved proposed rule |
 | BR-015 | Successful creator approval immediately invalidates the pairing code. | PRD decision/approved clarification |
 | BR-016 | Connection establishment has a separate 30-second timeout; failure terminates the session and users create a new one. | Proposed configurable default/approved decision |
-| BR-017 | Session inactivity expires after 15 minutes; an active transfer exempts ordinary session inactivity. | PRD draft default; exemption proposed |
+| BR-017 | An approved connected session is reclaimed after 24 continuous hours with neither approved participant having a current authenticated SignalR registration. A current registration resets the absence clock. Active nonterminal transfers suppress reclamation while their existing bounded deadlines remain valid. | Accepted Stage 2 policy; in-memory presence |
 | BR-018 | Session states and valid transitions are those in §4; `Expired`, `Failed` and `Closed` are terminal; no stale event may reopen a terminal session. A pending joiner is not an authorized participant and may withdraw only their pending request, releasing capacity if the code remains valid. | Proposed state model |
 | BR-019 | At most one active transfer per session; backend is authoritative for admission and temporary slot reservation. Concurrent competing offers are rejected as busy. Sender and receiver roles may switch between transfers. Slot is released on rejection, cancellation, completion, failure or timeout. | PRD draft default; backend admission direction proposed |
 | BR-020 | File size is at most 104,857,600 bytes (100 MiB), inclusive; zero-byte files are valid. | PRD draft default; zero-byte proposed |
@@ -325,7 +325,7 @@ Status: **PRD decision** means directly present as a decision in the baseline; *
 | AwaitingApproval | Connecting | Creator approves before both approval and code expiry | Immediately invalidate code; begin connection establishment. |
 | Connecting | Connected | Authenticated WebRTC peer connection and DataChannel are open within 30 seconds | Permit content offers. |
 | Connecting | Failed | 30 seconds elapse or connection irrecoverably fails | Terminate session; require new session. |
-| Connected | Expired | 15 minutes of inactivity with no active transfer | Close credentials/session and cleanup. |
+| Connected | Expired | Neither approved participant has a current authenticated SignalR registration for 24 continuous hours, and no nonterminal transfer remains active | Close credentials/session and cleanup. |
 | WaitingForPeer | Closed | Creator disconnects | Revoke credentials and clean up. |
 | AwaitingApproval | Closed | Creator disconnects | Reject pending join, revoke credentials and clean up. |
 | Connecting | Closed | Authorized participant disconnects | Stop connection attempt, revoke credentials and clean up. |
@@ -358,7 +358,7 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-`Expired`, `Failed` and `Closed` are terminal; no stale event may reopen a terminal session. A pending joiner is not an authorized participant and may withdraw only their pending request, releasing capacity if the code remains valid. Unused-code expiry is distinct from approval timeout, connection timeout and connected-session inactivity. Active transfers suspend only the ordinary session inactivity timer; the transfer's own inactivity timeout remains active.
+`Expired`, `Failed` and `Closed` are terminal; no stale event may reopen a terminal session. A pending joiner is not an authorized participant and may withdraw only their pending request, releasing capacity if the code remains valid. Unused-code expiry is distinct from approval timeout and connection timeout. After connection, only the 24-hour continuous absence policy reclaims an otherwise valid session. SignalR absence is not evidence that WebRTC is disconnected. A nonterminal transfer suppresses abandonment cleanup only while the transfer's own existing bounded deadlines remain active.
 
 ## 5. Transfer lifecycle
 
@@ -433,7 +433,7 @@ Cryptographic hash validation and automatic resumption are out of MVP. Confirmat
 | WebRTC establishment failure | Fail and terminate session after 30 seconds; no paid relay dependency. | 30-second proposed default |
 | Conflicting events/late messages | Correlate session and transfer IDs; apply only valid transition; ignore stale events; preserve terminal state. | Defined |
 | Completion confirmation lost | Receiver may have validated/assembled and acknowledged locally; sender must not report success absent confirmation. | Defined; bounded acknowledgement wait and reconciliation protocol/UX unresolved |
-| Inactivity | Session expires after 15 minutes unless transfer active; transfer fails after 60 seconds without actual forward progress. | Proposed configurable defaults |
+| Inactivity | Transfer fails after 60 seconds without actual forward progress. Connected-session cleanup uses authenticated SignalR absence for 24 continuous hours, with active nonterminal transfers suppressing reclamation. | Transfer timeout is configured; absence policy is fixed |
 
 Unresolved technical/product decisions include: backend transfer-slot coordination and reconciliation protocol; bounded verification and acknowledgement timeout values; collision retry bound; exact credential lifecycle and signaling authorization scheme; metadata schema and filename sanitization; exact rate limits; connection/transfer timeout configurability and user messaging; confirmation timeout/reconciliation UX; definition of session activity outside transfers; browser/network support matrix; performance conditions; and detailed resource limits for malformed or excessive data. These do not alter the approved scope in this draft.
 

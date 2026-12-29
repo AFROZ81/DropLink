@@ -69,7 +69,8 @@ public sealed class SessionHub(
         if (current is null ||
             !string.Equals(principal?.FindFirstValue(ClaimTypes.Role), current.Role.ToString(), StringComparison.Ordinal) ||
             !string.Equals(principal?.FindFirstValue("permission"), current.Permission.ToString(), StringComparison.Ordinal) ||
-            !connections.TryRegister(sessionId, participantId, Context.ConnectionId, CreateAbortAction(Context), Context.ConnectionAborted, recoveryCycleId))
+            !connections.TryRegister(sessionId, participantId, Context.ConnectionId, CreateAbortAction(Context), Context.ConnectionAborted,
+                recoveryCycleId, connected => { _ = sessions.SetSignalRPresence(sessionId, participantId, connected); }))
         {
             Context.Abort();
             return;

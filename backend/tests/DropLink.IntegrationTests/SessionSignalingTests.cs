@@ -971,11 +971,10 @@ public sealed class SessionSignalingTests
     }
 
     [Fact]
-    public async Task Connected_negotiation_metadata_expires_with_session_inactivity_without_candidate_refresh()
+    public async Task Connected_negotiation_metadata_remains_while_the_logical_session_is_live()
     {
         var clock = new TestClock();
-        var options = SessionOptions.Default with { InactivityLifetime = TimeSpan.FromSeconds(2) };
-        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: options));
+        using var setup = await CreateApprovedPairAsync(CreateFactory(clock: clock, sessionOptions: SessionOptions.Default));
         var negotiationId = Guid.NewGuid();
         Assert.Null(await setup.CreatorSocket.InvokeAsync("SendOffer", Offer(setup.Creator, negotiationId, ValidSdp)));
         Assert.Null(await setup.JoinerSocket.InvokeAsync("SendAnswer", Answer(setup.Joiner, negotiationId, ValidSdp)));
@@ -987,7 +986,7 @@ public sealed class SessionSignalingTests
 
         clock.Advance(TimeSpan.FromSeconds(2));
         setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().CleanupExpiredState();
-        Assert.Equal(0, setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().ActiveNegotiationCount);
+        Assert.Equal(1, setup.Factory.Services.GetRequiredService<SessionSignalingRelay>().ActiveNegotiationCount);
     }
 
     [Fact]

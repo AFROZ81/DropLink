@@ -10,10 +10,11 @@ function queue(overrides: Partial<FileQueueSnapshot> = {}): FileQueueSnapshot {
     activeItemId: null, pendingAdmissionItemId: null, uncertainItemId: null, stopAdvancement: false, pauseReason: null, ...overrides };
 }
 function renderQueue(snapshot: FileQueueSnapshot, overrides: Record<string, unknown> = {}) {
-  const actions = { addFiles: vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map(() => "new-item"), skippedDuplicates: 0 })),
+  const actions = { beginSelection: vi.fn(() => ({ sessionId: "session", participantId: "participant", generation: 1 })),
+    addFiles: vi.fn((files: readonly File[]) => ({ kind: "added" as const, itemIds: files.map(() => "new-item"), skippedDuplicates: 0 })),
     remove: vi.fn((itemId: string) => itemId.length > 0),
     start: vi.fn(async () => true), continueQueue: vi.fn(async () => true), cancelRemaining: vi.fn(() => true),
-    discard: vi.fn(() => true), clear: vi.fn(() => true), reconcile: vi.fn(async () => false), disabled: false,
+    discard: vi.fn(() => true), clear: vi.fn(() => true), reconcile: vi.fn(async () => false), disabled: false, preparationDisabled: false,
     activeTransferStatus: null, ...overrides };
   const view = render(<FileQueuePanel snapshot={snapshot} {...actions} />);
   return { ...view, actions };
@@ -44,6 +45,15 @@ describe("FileQueuePanel", () => {
     expect((picker as HTMLInputElement).value).toBe("");
   });
 
+  it("captures logical session ownership when the native picker opens and submits that binding on return", () => {
+    const { actions } = renderQueue(queue());
+    const picker = screen.getByLabelText("Choose files");
+    fireEvent.click(picker);
+    fireEvent.change(picker, { target: { files: [new File(["x"], "picked.bin")] } });
+    expect(actions.beginSelection).toHaveBeenCalledOnce();
+    expect(actions.addFiles).toHaveBeenCalledWith([expect.any(File)], { sessionId: "session", participantId: "participant", generation: 1 });
+  });
+
   it("visibly announces mixed duplicate success and duplicate-only outcomes with accurate counts", () => {
     const mixed = { addFiles: vi.fn(() => ({ kind: "added" as const, itemIds: ["unique-a", "unique-b"], skippedDuplicates: 1 })) };
     const ready = queue({ status: "Ready", items: [item("existing", "existing.bin")], itemCount: 1, queuedCount: 1, totalDeclaredBytes: 1_048_576 });
@@ -70,7 +80,8 @@ describe("FileQueuePanel", () => {
     const picker = screen.getByLabelText("Choose files");
     fireEvent.change(picker, { target: { files: [new File([], "same.bin")] } });
     expect(selectionFeedback()).toHaveTextContent("Duplicate file skipped");
-    view.rerender(<FileQueuePanel snapshot={ready} addFiles={addFiles} remove={() => true} start={async () => true}
+    view.rerender(<FileQueuePanel snapshot={ready} beginSelection={() => ({ sessionId: "session", participantId: "participant", generation: 1 })}
+      preparationDisabled={false} addFiles={addFiles} remove={() => true} start={async () => true}
       continueQueue={async () => true} cancelRemaining={() => true} discard={() => true} clear={() => true}
       reconcile={async () => false} disabled={false} activeTransferStatus={null} />);
     expect(selectionFeedback()).toBeVisible();
@@ -95,7 +106,7 @@ describe("FileQueuePanel", () => {
     fireEvent.drop(screen.getByTestId("file-dropzone"), { dataTransfer: {
       types: ["Files"], items: [{ kind: "file", getAsFile: () => dropped, webkitGetAsEntry: () => ({ isDirectory: false }) }], files: [dropped],
     } });
-    expect(addFiles).toHaveBeenCalledWith([dropped]);
+    expect(addFiles).toHaveBeenCalledWith([dropped], { sessionId: "session", participantId: "participant", generation: 1 });
     expect(selectionFeedback()).toHaveTextContent("Duplicate file skipped");
     expect(selectionFeedback()).toHaveTextContent("This file is already in your queue. No additional copy was added.");
   });
@@ -120,7 +131,8 @@ describe("FileQueuePanel", () => {
     const { rerender } = renderQueue(ready, { addFiles: vi.fn(() => ({ kind: "duplicates-only" as const, skippedDuplicates: 1 })) });
     fireEvent.change(screen.getByLabelText("Choose files"), { target: { files: [new File([], "same.bin")] } });
     expect(selectionFeedback()).toHaveTextContent("Duplicate file skipped");
-    rerender(<FileQueuePanel snapshot={queue()} addFiles={() => ({ kind: "duplicates-only", skippedDuplicates: 1 })}
+    rerender(<FileQueuePanel snapshot={queue()} beginSelection={() => ({ sessionId: "session", participantId: "participant", generation: 1 })}
+      preparationDisabled={false} addFiles={() => ({ kind: "duplicates-only", skippedDuplicates: 1 })}
       remove={() => false} start={async () => false} continueQueue={async () => false} cancelRemaining={() => false}
       discard={() => false} clear={() => true} reconcile={async () => false} disabled={false} activeTransferStatus={null} />);
     expect(screen.queryByRole("status", { name: "File selection feedback" })).toBeNull();
@@ -142,7 +154,9 @@ describe("FileQueuePanel", () => {
     fireEvent.change(screen.getByLabelText("Choose files"), { target: { files: [new File([], "same.bin")] } });
     fireEvent.click(screen.getByRole("button", { name: "Start sharing" }));
     expect(screen.queryByRole("status", { name: "File selection feedback" })).toBeNull();
-    view.rerender(<FileQueuePanel snapshot={queue({ status: "Invalidated" })} addFiles={() => ({ kind: "duplicates-only", skippedDuplicates: 1 })}
+    view.rerender(<FileQueuePanel snapshot={queue({ status: "Invalidated" })}
+      beginSelection={() => ({ sessionId: "session", participantId: "participant", generation: 1 })}
+      preparationDisabled={false} addFiles={() => ({ kind: "duplicates-only", skippedDuplicates: 1 })}
       remove={() => false} start={async () => false} continueQueue={async () => false} cancelRemaining={() => false}
       discard={() => false} clear={() => false} reconcile={async () => false} disabled={false} activeTransferStatus={null} />);
     expect(screen.getByText("File queue cleared when the session ended.")).toBeInTheDocument();

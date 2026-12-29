@@ -113,11 +113,11 @@ public sealed record TransferCleanupEvent(Guid SessionId, Guid TransferId, Trans
 
 public sealed record TransferOptions(TimeSpan ConsentLifetime, TimeSpan InactivityLifetime, TimeSpan VerificationLifetime,
     TimeSpan AcknowledgementLifetime, TimeSpan ReconciliationLifetime, TimeSpan MaximumTransferLifetime,
-    TimeSpan AbsoluteSessionLifetime, TimeSpan TerminalRetention)
+    TimeSpan TerminalRetention)
 {
     public static TransferOptions Default { get; } = new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60),
         TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30),
-        TimeSpan.FromMinutes(30), TimeSpan.FromHours(2), TimeSpan.FromSeconds(30));
+        TimeSpan.FromMinutes(30), TimeSpan.FromSeconds(30));
 
     public void Validate()
     {
@@ -127,7 +127,6 @@ public sealed record TransferOptions(TimeSpan ConsentLifetime, TimeSpan Inactivi
             AcknowledgementLifetime <= TimeSpan.Zero || AcknowledgementLifetime > TimeSpan.FromMinutes(1) ||
             ReconciliationLifetime <= TimeSpan.Zero || ReconciliationLifetime > TimeSpan.FromMinutes(5) ||
             MaximumTransferLifetime <= TimeSpan.Zero || MaximumTransferLifetime > TimeSpan.FromHours(2) ||
-            AbsoluteSessionLifetime <= TimeSpan.Zero || AbsoluteSessionLifetime > TimeSpan.FromDays(1) ||
             TerminalRetention <= TimeSpan.Zero || TerminalRetention > TimeSpan.FromSeconds(30))
             throw new ArgumentOutOfRangeException(nameof(TransferOptions), "Transfer deadlines must be positive and bounded; terminal retention may not exceed 30 seconds.");
     }

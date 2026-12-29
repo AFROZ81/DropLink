@@ -70,7 +70,7 @@ public sealed class RecoveryCycleManagerTests
     }
 
     [Fact]
-    public async Task Recovery_operation_and_cleanup_at_inactivity_deadline_preserve_expiry_precedence()
+    public async Task Recovery_operation_and_cleanup_do_not_expire_connected_session_at_former_inactivity_deadline()
     {
         var clock = new TestClock(Start);
         var manager = new InMemorySessionManager(SessionOptions.Default, clock, new FixedCode(), new CryptographicCredentialService());
@@ -87,8 +87,8 @@ public sealed class RecoveryCycleManagerTests
         var result = await recovery;
         await cleanup;
 
-        Assert.Equal(SessionError.NotFound, result.Error);
-        Assert.Equal(SessionError.NotFound, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
+        Assert.Equal(SessionError.None, result.Error);
+        Assert.Equal(SessionStatus.Connected, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Status);
     }
 
     [Fact]

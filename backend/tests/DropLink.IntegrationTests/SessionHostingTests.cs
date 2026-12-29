@@ -23,7 +23,7 @@ public sealed class SessionHostingTests
         Assert.Same(first, second);
         var options = factory.Services.GetRequiredService<SessionOptions>();
         Assert.Equal(TimeSpan.FromMinutes(5), options.PairingCodeLifetime); Assert.Equal(TimeSpan.FromSeconds(60), options.ApprovalLifetime);
-        Assert.Equal(TimeSpan.FromSeconds(30), options.ConnectionLifetime); Assert.Equal(TimeSpan.FromMinutes(15), options.InactivityLifetime);
+        Assert.Equal(TimeSpan.FromSeconds(30), options.ConnectionLifetime);
         Assert.Equal(TimeSpan.FromSeconds(30), factory.Services.GetRequiredService<SessionCleanupOptions>().Interval);
         Assert.Equal(System.Net.HttpStatusCode.OK, (await client.GetAsync("/health", TestContext.Current.CancellationToken)).StatusCode);
     }
@@ -58,7 +58,7 @@ public sealed class SessionHostingTests
     [Fact]
     public void Conservative_configuration_boundaries_are_accepted()
     {
-        var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { "DropLink:Sessions:MaximumSessions", "10000" }, { "DropLink:Sessions:CodeAttempts", "20" }, { "DropLink:Sessions:CleanupInterval", "00:05:00" }, { "DropLink:Sessions:PairingCodeLifetime", "01:00:00" }, { "DropLink:Sessions:ApprovalLifetime", "00:10:00" }, { "DropLink:Sessions:ConnectionLifetime", "00:10:00" }, { "DropLink:Sessions:InactivityLifetime", "1.00:00:00" } }).Build();
+        var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { "DropLink:Sessions:MaximumSessions", "10000" }, { "DropLink:Sessions:CodeAttempts", "20" }, { "DropLink:Sessions:CleanupInterval", "00:05:00" }, { "DropLink:Sessions:PairingCodeLifetime", "01:00:00" }, { "DropLink:Sessions:ApprovalLifetime", "00:10:00" }, { "DropLink:Sessions:ConnectionLifetime", "00:10:00" } }).Build();
         services.AddDropLinkSessions(config);
         Assert.Equal(10000, services.BuildServiceProvider().GetRequiredService<SessionOptions>().MaximumSessions);
     }
@@ -67,7 +67,6 @@ public sealed class SessionHostingTests
     [InlineData("PairingCodeLifetime", "01:00:01")]
     [InlineData("ApprovalLifetime", "00:10:01")]
     [InlineData("ConnectionLifetime", "00:10:01")]
-    [InlineData("InactivityLifetime", "1.00:00:01")]
     public void Excessive_session_lifetimes_are_rejected(string option, string value)
     {
         var services = new ServiceCollection(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { { $"DropLink:Sessions:{option}", value } }).Build();

@@ -98,12 +98,13 @@ public sealed class SessionStatusApiTests
     }
 
     [Fact]
-    public async Task Revoked_and_expired_credentials_fail_and_status_does_not_extend_inactivity()
+    public async Task Revoked_credentials_fail_and_connected_status_survives_former_inactivity_lifetime()
     {
         using var f=Create();using var client=f.Factory.CreateClient(ClientOptions);var creator=await CreateSession(client);var join=await Join(client,creator.Code);var manager=f.Factory.Services.GetRequiredService<ISessionManager>();
         Assert.True(manager.Approve(creator.SessionId,creator.ParticipantId,join.ParticipantId,creator.Credential,true).Succeeded);
         Assert.True(manager.Connect(creator.SessionId,creator.ParticipantId,creator.Credential).Succeeded);Assert.True(manager.Connect(join.SessionId,join.ParticipantId,join.Credential).Succeeded);
         f.Clock.Advance(TimeSpan.FromMinutes(14));using var status=await Status(client,creator.SessionId,creator.Credential);Assert.Equal(HttpStatusCode.OK,status.StatusCode);
+        f.Clock.Advance(TimeSpan.FromHours(23) + TimeSpan.FromMinutes(45));using var alive=await Status(client,creator.SessionId,creator.Credential);Assert.Equal(HttpStatusCode.OK,alive.StatusCode);
         f.Clock.Advance(TimeSpan.FromMinutes(1));using var expired=await Status(client,creator.SessionId,creator.Credential);Assert.Equal(HttpStatusCode.Unauthorized,expired.StatusCode);
         Assert.True(manager.Close(join.SessionId,join.ParticipantId,join.Credential).Error==SessionError.NotFound);
     }

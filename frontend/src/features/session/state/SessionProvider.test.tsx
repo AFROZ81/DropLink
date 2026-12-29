@@ -135,7 +135,7 @@ describe("SessionProvider", () => {
   it("exposes a render-safe queue contract and rejects queue files before an approved connected generation", async () => {
     const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
     expect(result.current.fileQueue).toMatchObject({ status: "Empty", itemCount: 0 });
-    expect(result.current.addFilesToQueue?.([new File([], "queued.bin")])).toEqual({ kind: "rejected", reason: "stale_binding" });
+    expect(result.current.addFilesToQueue?.([new File([], "queued.bin")], null)).toEqual({ kind: "rejected", reason: "stale_binding" });
     expect(result.current.selectTransferFile?.(new File([], "selected.bin"))).toBe(false);
     expect(result.current.selectTransferText?.("Text", "draft")).toBe(false);
     await act(async () => { expect(await result.current.requestTransfer?.()).toBe(false); });
@@ -164,7 +164,7 @@ describe("SessionProvider", () => {
     expect(new Headers(requests[1]?.init?.headers).get("Authorization")).toBe(`Bearer ${credential}`);
   });
 
-  it("activates the controller after approved Connecting and reports local readiness once through authenticated REST", async () => {
+  it("accepts a picker result for the same logical session after local transport interruption", async () => {
     let authoritativeStatus: "WaitingForPeer" | "Connecting" | "Connected" = "WaitingForPeer";
     let revision = 0;
     const pendingReport = deferred<Response>();
@@ -213,13 +213,32 @@ describe("SessionProvider", () => {
     pendingReport.resolve(json(status({ status: "Connecting", revision: 3 })));
     await waitFor(() => expect(result.current.state.session?.status).toBe("Connected"));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    const pickerOwner = result.current.beginFileSelection?.();
+    expect(pickerOwner).toEqual({ sessionId, participantId, generation: result.current.state.generation });
+
+    // Model the native picker returning after Android suspended the peer. The
+    // logical session owner is still current, but transport admission is not.
+    act(() => webRtcMock.activateReadiness[0]?.(false));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("temporarily_interrupted"));
+    expect(result.current.state.session?.status).toBe("Connected");
 
     let addResult: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
-    act(() => { addResult = result.current.addFilesToQueue?.([new File(["x"], "queued.bin")]); });
+    act(() => { addResult = result.current.addFilesToQueue?.([new File(["x"], "queued.bin")], pickerOwner ?? null); });
     expect(addResult?.kind).toBe("added");
     expect(result.current.selectTransferFile?.(new File(["y"], "other.bin"))).toBe(false);
     await act(async () => { expect(await result.current.requestTransfer?.()).toBe(false); });
     expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "POST" && String(url).includes("/transfers"))).toHaveLength(0);
+
+    const disconnectedPickerOwner = result.current.beginFileSelection?.();
+    expect(disconnectedPickerOwner).toEqual(pickerOwner);
+    let disconnectedAdd: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
+    act(() => { disconnectedAdd = result.current.addFilesToQueue?.([new File(["z"], "while-disconnected.bin")], disconnectedPickerOwner ?? null); });
+    expect(disconnectedAdd?.kind).toBe("added");
+
+    act(() => result.current.reset());
+    let lateAdd: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
+    act(() => { lateAdd = result.current.addFilesToQueue?.([new File(["q"], "late-result.bin")], pickerOwner ?? null); });
+    expect(lateAdd).toEqual({ kind: "rejected", reason: "stale_binding" });
   });
 
   it("reconnects signaling with a fresh cycle-bound ticket while preserving a healthy WebRTC owner", async () => {
@@ -613,6 +632,8 @@ describe("SessionProvider", () => {
     authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
     act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    const pickerOwner = result.current.beginFileSelection?.();
+    expect(pickerOwner).toMatchObject({ sessionId, participantId, generation: result.current.state.generation });
 
     const statusReadsBeforeForeground = fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length;
     holdForegroundSnapshot = true;
@@ -647,6 +668,9 @@ describe("SessionProvider", () => {
     expect(replacementRequests).toBe(0);
     expect(transportStarts).toBe(0);
     expect(webRtcMock.lifecycle.filter((event) => event === "dispose:1")).toHaveLength(1);
+    let preparedAfterExhaustion: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
+    act(() => { preparedAfterExhaustion = result.current.addFilesToQueue?.([new File(["offline"], "after-exhaustion.bin")], pickerOwner ?? null); });
+    expect(preparedAfterExhaustion?.kind).toBe("added");
 
     let firstRetry = false;
     let secondRetry = false;
@@ -669,6 +693,9 @@ describe("SessionProvider", () => {
     expect(webRtcMock.options[1]?.identity).toMatchObject({ peerGeneration: 2, negotiationEpoch: "2", readinessGeneration: "3" });
     act(() => webRtcMock.activateReadiness[1]?.(true));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    let preparedAfterReplacement: ReturnType<NonNullable<typeof result.current.addFilesToQueue>> | undefined;
+    act(() => { preparedAfterReplacement = result.current.addFilesToQueue?.([new File(["replacement"], "after-replacement.bin")], pickerOwner ?? null); });
+    expect(preparedAfterReplacement?.kind).toBe("added");
     expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/recovery/readiness") && init?.method === "POST" &&
       JSON.parse(String(init.body)).report === "participantReady")).toBe(true);
     expect(result.current.state.session?.status).toBe("Connected");

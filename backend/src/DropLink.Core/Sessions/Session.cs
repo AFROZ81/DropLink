@@ -3,7 +3,9 @@ namespace DropLink.Core.Sessions;
 public sealed class Session
 {
     private const long MaximumSafeClientCounter = 9_007_199_254_740_991;
+    internal static readonly TimeSpan SignalRAbsenceLifetime = TimeSpan.FromHours(24);
     private readonly Guid _creatorParticipantId;
+    private readonly HashSet<Guid> _signalRPresentParticipantIds = [];
     private readonly Dictionary<Guid, AdmissionReplay> _admissionReplays = [];
     private SessionTransfer? _activeTransfer;
     private SessionTransfer? _recentTerminalTransfer;
@@ -11,15 +13,15 @@ public sealed class Session
     private RecoveryCycle? _recoveryCycle;
     private DateTimeOffset? _recoveryCooldownUntil;
     private readonly Dictionary<Guid, RecoveryOperationReplay> _recoveryOperationReplays = [];
-    internal Session(Guid id, string code, DateTimeOffset now, SessionCredential creator, TimeSpan codeLifetime, TimeSpan absoluteLifetime)
-    { Id = id; Code = code; CreatedAt = LastActivityAt = now; PairingCodeExpiresAt = now + codeLifetime; AbsoluteExpiresAt = now + absoluteLifetime; Creator = creator; _creatorParticipantId = creator.ParticipantId; Status = SessionStatus.WaitingForPeer; }
+    internal Session(Guid id, string code, DateTimeOffset now, SessionCredential creator, TimeSpan codeLifetime)
+    { Id = id; Code = code; CreatedAt = LastActivityAt = now; PairingCodeExpiresAt = now + codeLifetime; Creator = creator; _creatorParticipantId = creator.ParticipantId; Status = SessionStatus.WaitingForPeer; }
     internal string Code { get; private set; }
     internal SessionCredential? JoinerCredential { get; private set; }
     public Guid Id { get; }
     public DateTimeOffset CreatedAt { get; }
     public DateTimeOffset PairingCodeExpiresAt { get; }
-    public DateTimeOffset AbsoluteExpiresAt { get; }
     public DateTimeOffset LastActivityAt { get; private set; }
+    internal DateTimeOffset? SignalRAbsentSince { get; private set; }
     public long Revision { get; private set; }
     public SessionStatus Status { get; private set; }
     internal SessionCredential? Creator { get; private set; }
@@ -75,10 +77,32 @@ public sealed class Session
     }
     public bool Terminal => Status is SessionStatus.Closed or SessionStatus.Expired or SessionStatus.Failed;
     internal void Reserve(Guid id, SessionCredential credential, DateTimeOffset now, TimeSpan timeout) { if (Terminal || Status != SessionStatus.WaitingForPeer || JoinerId is not null) throw new InvalidOperationException("Invalid reservation transition."); JoinerId = id; JoinerCredential = credential; ApprovalDeadline = now + timeout; Status = SessionStatus.AwaitingApproval; Touch(now); }
-    internal void Withdraw(DateTimeOffset now) { if (Terminal || Status != SessionStatus.AwaitingApproval) throw new InvalidOperationException("Invalid withdrawal transition."); JoinerId = null; JoinerCredential = null; JoinerPermission = ParticipantPermission.Pending; ApprovalDeadline = null; Status = SessionStatus.WaitingForPeer; Touch(now); }
-    internal void Approve(DateTimeOffset now, TimeSpan timeout) { if (Terminal || Status != SessionStatus.AwaitingApproval || JoinerId is null) throw new InvalidOperationException("Invalid approval transition."); JoinerPermission = ParticipantPermission.Approved; Code = string.Empty; ApprovalDeadline = null; ConnectionDeadline = now + timeout; Status = SessionStatus.Connecting; BeginInitialTransportNegotiation(); Touch(now); }
+    internal void Withdraw(DateTimeOffset now) { if (Terminal || Status != SessionStatus.AwaitingApproval) throw new InvalidOperationException("Invalid withdrawal transition."); if (JoinerId is { } joinerId) _signalRPresentParticipantIds.Remove(joinerId); JoinerId = null; JoinerCredential = null; JoinerPermission = ParticipantPermission.Pending; ApprovalDeadline = null; Status = SessionStatus.WaitingForPeer; SignalRAbsentSince = null; Touch(now); }
+    internal void Approve(DateTimeOffset now, TimeSpan timeout) { if (Terminal || Status != SessionStatus.AwaitingApproval || JoinerId is null) throw new InvalidOperationException("Invalid approval transition."); JoinerPermission = ParticipantPermission.Approved; Code = string.Empty; ApprovalDeadline = null; ConnectionDeadline = now + timeout; Status = SessionStatus.Connecting; BeginInitialTransportNegotiation(); RefreshSignalRAbsence(now); Touch(now); }
     internal bool HasReportedConnected(ParticipantRole role) => role == ParticipantRole.Creator ? CreatorReportedConnected : JoinerReportedConnected;
-    internal bool ReportConnected(ParticipantRole role, DateTimeOffset now) { if (Terminal || Status != SessionStatus.Connecting || JoinerPermission != ParticipantPermission.Approved || HasReportedConnected(role)) return false; if (role == ParticipantRole.Creator) { CreatorReportedConnected = true; CreatorTransportReady = true; } else { JoinerReportedConnected = true; JoinerTransportReady = true; } if (CreatorReportedConnected && JoinerReportedConnected) { Status = SessionStatus.Connected; ConnectionDeadline = null; TransportStatus = SessionTransportStatus.Ready; } Touch(now); return true; }
+    internal bool ReportConnected(ParticipantRole role, DateTimeOffset now) { if (Terminal || Status != SessionStatus.Connecting || JoinerPermission != ParticipantPermission.Approved || HasReportedConnected(role)) return false; if (role == ParticipantRole.Creator) { CreatorReportedConnected = true; CreatorTransportReady = true; } else { JoinerReportedConnected = true; JoinerTransportReady = true; } if (CreatorReportedConnected && JoinerReportedConnected) { Status = SessionStatus.Connected; ConnectionDeadline = null; TransportStatus = SessionTransportStatus.Ready; RefreshSignalRAbsence(now); } Touch(now); return true; }
+
+    internal bool SetSignalRPresence(Guid participantId, bool connected, DateTimeOffset now)
+    {
+        if (Terminal || (participantId != _creatorParticipantId && participantId != JoinerId)) return false;
+        var changed = connected ? _signalRPresentParticipantIds.Add(participantId) : _signalRPresentParticipantIds.Remove(participantId);
+        if (changed) RefreshSignalRAbsence(now);
+        return true;
+    }
+
+    private void RefreshSignalRAbsence(DateTimeOffset now)
+    {
+        if (Status != SessionStatus.Connected || JoinerPermission != ParticipantPermission.Approved)
+        {
+            SignalRAbsentSince = null;
+            return;
+        }
+
+        var creatorPresent = _signalRPresentParticipantIds.Contains(_creatorParticipantId);
+        var joinerPresent = JoinerId is { } joinerId && _signalRPresentParticipantIds.Contains(joinerId);
+        if (creatorPresent || joinerPresent) SignalRAbsentSince = null;
+        else SignalRAbsentSince ??= now;
+    }
 
     internal bool ReportTransportReadiness(ParticipantRole role, long epoch, long generation)
     {
@@ -169,7 +193,7 @@ public sealed class Session
         if (_recoveryCooldownUntil is { } cooldown && now < cooldown) return new(SessionError.Conflict, Snapshot());
         while (_recoveryCycleStarts.Count > 0 && now - _recoveryCycleStarts.Peek() >= TimeSpan.FromMinutes(5)) _recoveryCycleStarts.Dequeue();
         if (_recoveryCycleStarts.Count >= 3) return new(SessionError.Conflict, Snapshot());
-        var cycleDeadline = Min(now + TimeSpan.FromSeconds(120), Min(AbsoluteExpiresAt, logicalDeadline));
+        var cycleDeadline = now + TimeSpan.FromSeconds(120);
         var cycle = new RecoveryCycle(Guid.NewGuid(), purpose, now, cycleDeadline, Min(now + TimeSpan.FromSeconds(30), cycleDeadline), Revision);
         CompleteInitialTicketPhase();
         if (purpose == RecoveryPurpose.Transport && TransportStatus == SessionTransportStatus.Unavailable)

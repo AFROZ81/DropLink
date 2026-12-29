@@ -394,24 +394,24 @@ public sealed class ConnectionSecurityTests
     }
 
     [Fact]
-    public async Task Recovery_issuance_at_session_expiry_does_not_consume_budget()
+    public async Task Recovery_ticket_issuance_remains_valid_after_former_session_inactivity_deadline()
     {
         var clock = new TestClock();
         var manager = CreateManager(clock);
         var (creator, _) = CreateConnectedParticipants(manager);
         var tickets = new InMemoryConnectionTicketStore(2, clock, manager);
-        StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
-        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
         clock.Advance(TimeSpan.FromMinutes(15));
+        var cycleId = StartRecovery(manager, creator, RecoveryPurpose.SignalROnly);
+        var identity = manager.Authenticate(creator.SessionId, creator.Credential)!;
 
-        var issue = Task.Run(() => tickets.Issue(identity), TestContext.Current.CancellationToken);
+        var issue = Task.Run(() => tickets.Issue(identity, cycleId), TestContext.Current.CancellationToken);
         var cleanup = Task.Run(manager.CleanupExpiredSessions, TestContext.Current.CancellationToken);
         var result = await issue;
         await cleanup;
 
-        Assert.False(result.Succeeded);
-        Assert.Equal(0, tickets.ActiveCount);
-        Assert.Equal(SessionError.NotFound, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
+        Assert.True(result.Succeeded);
+        Assert.Equal(1, tickets.ActiveCount);
+        Assert.Equal(SessionStatus.Connected, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Status);
     }
 
     [Fact]

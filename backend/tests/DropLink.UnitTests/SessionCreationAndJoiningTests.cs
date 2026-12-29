@@ -7,7 +7,7 @@ namespace DropLink.UnitTests;
 public sealed class SessionCreationAndJoiningTests
 {
     private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-    private static InMemorySessionManager Manager(SequenceCodes codes, int capacity = 20) => new(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(15), capacity, 3), new Clock(Now), codes, new CryptographicCredentialService());
+    private static InMemorySessionManager Manager(SequenceCodes codes, int capacity = 20) => new(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), capacity, 3), new Clock(Now), codes, new CryptographicCredentialService());
     private static byte[] Decode(string value) => Convert.FromBase64String(value.Replace('-', '+').Replace('_', '/') + "=");
 
     [Fact]

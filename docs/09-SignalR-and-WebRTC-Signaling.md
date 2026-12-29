@@ -166,7 +166,7 @@ Only the approved joiner can answer the currently accepted offer, using the same
 
 ### `SendIceCandidate`
 
-Either approved participant may send candidates for the existing accepted negotiation while `Connecting`. Candidates may continue after `Connected` until the session inactivity deadline. Candidate traffic does not extend that deadline.
+Either approved participant may send candidates for the existing accepted negotiation while `Connecting` and after `Connected`, subject to current signaling authorization and recovery deadlines. Candidate traffic does not reset the 24-hour authenticated SignalR-absence clock or extend a recovery deadline.
 
 ```json
 {

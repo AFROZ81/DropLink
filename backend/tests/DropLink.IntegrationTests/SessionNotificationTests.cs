@@ -312,31 +312,52 @@ public sealed class SessionNotificationTests
     }
 
     [Fact]
-    public async Task Operation_level_inactivity_expiration_retains_terminal_processing_and_revokes_ticket_and_socket()
+    public async Task Authenticated_signalr_presence_keeps_connected_session_open_after_former_lifetimes()
     {
         var clock = new ControllableClock();
-        var options = SessionOptions.Default with { InactivityLifetime = TimeSpan.FromSeconds(2) };
-        using var factory = CreateFactory(clock, options);
+        using var factory = CreateFactory(clock, SessionOptions.Default);
         using var http = factory.CreateClient(ClientOptions);
         var creator = await Create(http);
         using var socket = await Connect(factory, creator);
-        var ticket = await IssueTicket(http, creator);
+        var joiner = await Join(http, creator.PairingCode);
+        using var joinerSocket = await Connect(factory, joiner);
+        using var pairingRequested = await ReceiveEvent(socket, "PairingRequested");
+        using var approved = await Lifecycle(http, creator, "approve", new { pendingParticipantId = joiner.ParticipantId });
+        using var creatorConnected = await Lifecycle(http, creator, "connected", null);
+        using var joinerConnected = await Lifecycle(http, joiner, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, creatorConnected.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, joinerConnected.StatusCode);
 
-        clock.Advance(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromHours(25));
         var manager = factory.Services.GetRequiredService<ISessionManager>();
         var status = manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential);
-        Assert.Equal(SessionError.NotFound, status.Error);
+        Assert.True(status.Succeeded);
+        Assert.Equal(SessionStatus.Connected, status.Session!.Status);
+        Assert.Empty(manager.CleanupExpiredSessionsWithEvents());
+    }
+
+    [Fact]
+    public async Task Twenty_four_hour_signalr_absence_expires_session_and_cleanup_revokes_connection_ticket()
+    {
+        var clock = new ControllableClock();
+        using var factory = CreateFactory(clock, SessionOptions.Default);
+        using var http = factory.CreateClient(ClientOptions);
+        var creator = await Create(http);
+        var joiner = await Join(http, creator.PairingCode);
+        using var approved = await Lifecycle(http, creator, "approve", new { pendingParticipantId = joiner.ParticipantId });
+        using var creatorConnected = await Lifecycle(http, creator, "connected", null);
+        using var joinerConnected = await Lifecycle(http, joiner, "connected", null);
+        Assert.Equal(HttpStatusCode.OK, creatorConnected.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, joinerConnected.StatusCode);
+        var ticket = await IssueTicket(http, creator);
+
+        clock.Advance(TimeSpan.FromHours(24));
+        var manager = factory.Services.GetRequiredService<ISessionManager>();
         var transition = Assert.Single(manager.CleanupExpiredSessionsWithEvents());
-        Assert.Equal("inactivity_expired", transition.Reason);
-        Assert.Equal(SessionStatus.Expired, transition.Session.Status);
-        Assert.Equal(1, transition.Session.Revision);
-        var terminalTask = ReceiveRevocationEventIfDeliveredAsync(socket, "SessionTerminated");
+        Assert.Equal("signalr_presence_absent_24_hours", transition.Reason);
         await factory.Services.GetRequiredService<SessionNotificationPublisher>().CleanupTransitionAsync(transition);
         Assert.Null(factory.Services.GetRequiredService<IConnectionTicketStore>().Consume(creator.SessionId, ticket));
-        using var terminal = await terminalTask;
-        if (terminal is not null)
-            Assert.Equal("Expired", terminal.RootElement.GetProperty("arguments")[0].GetProperty("state").GetString());
-        await AssertSocketTerminatedAsync(socket);
+        Assert.Equal(SessionError.NotFound, manager.Validate(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
     }
 
     private static WebApplicationFactory<Program> CreateFactory(ControllableClock? clock = null, SessionOptions? sessionOptions = null) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>

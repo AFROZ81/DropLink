@@ -3,7 +3,7 @@ import type { SessionState } from "../model/sessionState";
 import type { TransferState } from "../../transfer/model/transferState";
 import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionSignalingEvent, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
 import type { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
-import type { FileQueueAddResult, FileQueueSnapshot } from "../../transfer/model/fileQueueState";
+import type { FileQueueAddResult, FileQueueBinding, FileQueueSnapshot } from "../../transfer/model/fileQueueState";
 
 export type SessionSignalingHandoffFailure =
   | "early_offer_expired"
@@ -25,7 +25,8 @@ export interface SessionContextValue {
   transferState?: TransferState;
   completedFileOwner?: CompletedFileOwner;
   fileQueue?: FileQueueSnapshot;
-  addFilesToQueue?(files: readonly File[]): FileQueueAddResult;
+  beginFileSelection?(): FileQueueBinding | null;
+  addFilesToQueue?(files: readonly File[], expectedOwner: FileQueueBinding | null): FileQueueAddResult;
   removeQueuedFile?(itemId: string): boolean;
   startFileQueue?(): Promise<boolean>;
   continueFileQueue?(): Promise<boolean>;
@@ -50,6 +51,7 @@ export interface SessionContextValue {
   reconnectRealtime(): Promise<boolean>;
   retryConnection?(): Promise<boolean>;
   outgoingSharingAvailable?: boolean;
+  localPreparationAvailable?: boolean;
   /** Optional only to keep isolated component hook mocks minimal; SessionProvider always supplies these. */
   subscribeSignaling?(consumer: SessionSignalingConsumer): () => void;
   sendSignalingOffer?(request: SdpOfferRequest, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<SignalingInvocationOutcome>;

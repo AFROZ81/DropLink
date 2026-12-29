@@ -11,6 +11,34 @@ namespace DropLink.IntegrationTests;
 
 public sealed class ConnectionRevocationTests
 {
+    [Fact]
+    public void Stale_disconnect_cannot_mark_participant_absent_after_replacement_registration()
+    {
+        var time = new AdjustableTimeProvider();
+        var manager = new InMemorySessionManager(SessionOptions.Default, time, new SequentialCodes(), new CryptographicCredentialService());
+        var created = manager.Create();
+        var creator = created.IssuedCredential!;
+        var joiner = manager.Join(created.PairingCode).IssuedCredential!;
+        Assert.True(manager.Approve(creator.SessionId, creator.ParticipantId, joiner.ParticipantId, creator.Credential, true).Succeeded);
+        Assert.True(manager.Connect(creator.SessionId, creator.ParticipantId, creator.Credential).Succeeded);
+        Assert.True(manager.Connect(joiner.SessionId, joiner.ParticipantId, joiner.Credential).Succeeded);
+
+        var registry = new ParticipantConnectionRegistry(4);
+        Action<bool> presence = connected => { _ = manager.SetSignalRPresence(creator.SessionId, creator.ParticipantId, connected); };
+        Assert.True(registry.TryRegister(creator.SessionId, creator.ParticipantId, "old", static () => { }, TestContext.Current.CancellationToken, null, presence));
+        Assert.True(registry.TryRemove("old", creator.SessionId, creator.ParticipantId, out _));
+        Assert.True(registry.TryRegister(creator.SessionId, creator.ParticipantId, "replacement", static () => { }, TestContext.Current.CancellationToken, null, presence));
+
+        Assert.False(registry.TryRemove("old", creator.SessionId, creator.ParticipantId, out _));
+        time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(SessionStatus.Connected, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Session!.Status);
+
+        Assert.True(registry.TryRemove("replacement", creator.SessionId, creator.ParticipantId, out _));
+        time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(SessionError.NotFound, manager.ReadStatus(creator.SessionId, creator.ParticipantId, creator.Credential).Error);
+        Assert.Equal("signalr_presence_absent_24_hours", Assert.Single(manager.CleanupExpiredSessionsWithEvents()).Reason);
+    }
+
     [Theory]
     [InlineData(DeliveryFailure.Throw)]
     [InlineData(DeliveryFailure.Cancel)]
@@ -52,6 +80,13 @@ public sealed class ConnectionRevocationTests
     private sealed class FixedTimeProvider : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => new(2026, 12, 15, 0, 0, 0, TimeSpan.Zero);
+    }
+
+    private sealed class AdjustableTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 12, 15, 0, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan duration) => _now += duration;
     }
 
     private sealed class SequentialCodes : IPairingCodeGenerator

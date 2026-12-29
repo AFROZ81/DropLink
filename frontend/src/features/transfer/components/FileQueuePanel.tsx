@@ -1,10 +1,11 @@
 import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { FILE_QUEUE_LIMITS, type FileQueueAddResult, type FileQueueItemSnapshot, type FileQueueSnapshot } from "../model/fileQueueState";
+import { FILE_QUEUE_LIMITS, type FileQueueAddResult, type FileQueueBinding, type FileQueueItemSnapshot, type FileQueueSnapshot } from "../model/fileQueueState";
 import { droppedFiles, fileDropFailureMessage } from "./fileDrop";
 
 interface FileQueuePanelProps {
   snapshot: FileQueueSnapshot;
-  addFiles(files: readonly File[]): FileQueueAddResult;
+  beginSelection(): FileQueueBinding | null;
+  addFiles(files: readonly File[], expectedOwner: FileQueueBinding | null): FileQueueAddResult;
   remove(itemId: string): boolean;
   start(): Promise<boolean>;
   continueQueue(): Promise<boolean>;
@@ -13,6 +14,7 @@ interface FileQueuePanelProps {
   clear(): boolean;
   reconcile(): Promise<boolean>;
   disabled: boolean;
+  preparationDisabled: boolean;
   activeTransferStatus: string | null;
 }
 
@@ -22,18 +24,19 @@ interface QueueFeedback {
 }
 
 export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueue, cancelRemaining, discard, clear, reconcile,
-  disabled, activeTransferStatus }: FileQueuePanelProps) {
+  beginSelection, disabled, preparationDisabled, activeTransferStatus }: FileQueuePanelProps) {
   const input = useRef<HTMLInputElement>(null);
+  const pickerOwner = useRef<FileQueueBinding | null>(null);
   const dragDepth = useRef(0);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<QueueFeedback | null>(null);
   const canStage = snapshot.status === "Empty" || snapshot.status === "Ready";
-  const canAdd = !disabled && canStage;
+  const canAdd = !preparationDisabled && canStage;
   const visibleFeedback = feedback && snapshot.status !== "Empty" && snapshot.status !== "Invalidated" ? feedback : null;
 
-  const processFiles = (files: readonly File[]) => {
-    const result = addFiles(files);
+  const processFiles = (files: readonly File[], expectedOwner: FileQueueBinding | null) => {
+    const result = addFiles(files, expectedOwner);
     if (result.kind === "added") {
       setError(null);
       setFeedback({ title: "Files added", message: addedFilesMessage(result.itemIds.length, result.skippedDuplicates) });
@@ -47,8 +50,10 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
   };
   const handleSelection = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
+    const expectedOwner = pickerOwner.current;
+    pickerOwner.current = null;
     setFeedback(null);
-    if (files.length > 0) processFiles(files);
+    if (files.length > 0) processFiles(files, expectedOwner);
     event.currentTarget.value = "";
   };
   const isFileDrag = (event: DragEvent<HTMLDivElement>) => event.dataTransfer.types.includes("Files") ||
@@ -76,9 +81,11 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
     dragDepth.current = 0;
     setDragActive(false);
     if (!canAdd) return;
+    const expectedOwner = beginSelection();
+    if (!expectedOwner) return;
     const result = droppedFiles(event.dataTransfer.items, event.dataTransfer.files);
     if (result.failure) { setFeedback(null); setError(fileDropFailureMessage(result.failure)); return; }
-    if (result.files) processFiles(result.files);
+    if (result.files) processFiles(result.files, expectedOwner);
   };
 
   const canClear = (snapshot.status === "Finished" || snapshot.status === "Cancelled" || snapshot.status === "Paused" && snapshot.queuedCount === 0) &&
@@ -116,7 +123,7 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
       <p id="transfer-file-help" className="text-sm text-[var(--muted)]">Choose several files or drop them here. Selection does not start sharing.</p>
       <label htmlFor="transfer-files">Choose files</label>
       <input ref={input} id="transfer-files" type="file" multiple aria-describedby={`transfer-file-help${error ? " transfer-file-error" : ""}`}
-        disabled={!canAdd} onChange={handleSelection} className="block w-full text-sm" />
+        disabled={!canAdd} onClick={() => { pickerOwner.current = beginSelection(); }} onChange={handleSelection} className="block w-full text-sm" />
       <p className="dl-queue-limits">Up to {FILE_QUEUE_LIMITS.maxItems} files · {formatSize(FILE_QUEUE_LIMITS.maxAggregateBytes)} combined · {formatSize(FILE_QUEUE_LIMITS.maxFileBytes)} each.</p>
       <p className="dl-queue-limits">Each file needs separate receiver approval. Receiver storage limits may be lower than this selection limit.</p>
       {error ? <p id="transfer-file-error" role="alert">{error}</p> : null}

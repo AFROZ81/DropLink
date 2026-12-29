@@ -73,8 +73,6 @@ export class SequentialFileQueue {
     const owner = this.currentOwner();
     const binding = this.currentBinding();
     if (!owner || !binding) return { kind: "rejected", reason: "stale_binding" };
-    const transfer = this.coordinator.getSnapshot();
-    if (transfer.selectedFile !== null || transfer.selectedText !== null) return { kind: "rejected", reason: "invalid_state" };
     return owner.add(files, binding);
   }
 

@@ -231,8 +231,8 @@ flowchart LR
 - **Goal:** Expire unused or inactive sessions safely.
 - **Trigger:** Unused-code, approval, or session-inactivity timer fires.
 - **Preconditions:** Corresponding session state and timer are active.
-- **Main success flow:** 1. System checks state, timer identity and guard. 2. At five minutes, unused code/session expires. 3. Pending approval is rejected if code expires; a 60-second approval timeout releases capacity only if code is still valid. 4. Connected session expires after 15 minutes inactivity only when no active transfer. 5. System invalidates credentials and cleans temporary state.
-- **Alternative flows:** Active transfer exempts ordinary session inactivity; transfer inactivity timer continues independently.
+- **Main success flow:** 1. System checks state, timer identity and guard. 2. At five minutes, unused code/session expires. 3. Pending approval is rejected if code expires; a 60-second approval timeout releases capacity only if code is still valid. 4. An approved connected session is reclaimed after 24 continuous hours with neither approved participant holding a current authenticated SignalR registration, provided no nonterminal transfer remains active. 5. System invalidates credentials and cleans temporary state.
+- **Alternative flows:** A current authenticated registration by either approved participant resets the continuous-absence clock. Active transfer deadlines continue independently and suppress abandonment only while a nonterminal transfer remains active. Presence does not describe WebRTC connectivity.
 - **Exception flows:** Stale timer for a replaced/terminal state is ignored idempotently; peer notification is best effort.
 - **Postconditions:** Expired session is terminal and cannot accept operations.
 - **Related requirements:** FR-005, FR-013, FR-014–FR-016.

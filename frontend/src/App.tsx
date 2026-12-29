@@ -51,7 +51,7 @@ function SessionExperience() {
         expectedParticipantId={session.pendingParticipantId} isCurrentRequest={creatorApproval}
         signalR={state.signalR} operationPending={state.pendingOperations.length > 0} /> : null}
       {session !== null && !creatorWaiting && !joinerWaiting && !creatorApproval ? <SessionStatusPanel state={state} onRetryConnection={retryConnection} /> : null}
-      {session?.status === "Connected" && session.permission === "Approved" ? <TransferPanel /> : null}
+      {(session?.status === "Connecting" || session?.status === "Connected") && session.permission === "Approved" ? <TransferPanel /> : null}
       {completedFileOwner ? <CompletedFilePanel owner={completedFileOwner} /> : null}
     </>
   );

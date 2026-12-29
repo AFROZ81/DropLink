@@ -107,7 +107,7 @@ public sealed class SessionCreationApiTests
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<ISessionManager>();
-            services.AddSingleton<ISessionManager>(new InMemorySessionManager(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(15), maximumSessions, 3), clock, codes, new CryptographicCredentialService()));
+                services.AddSingleton<ISessionManager>(new InMemorySessionManager(new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30), maximumSessions, 3), clock, codes, new CryptographicCredentialService()));
         }));
         return new(factory, clock);
     }

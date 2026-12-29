@@ -68,7 +68,7 @@ Enable convenient browser-based sharing of files, text and URLs between two devi
 | Maximum file size | 100 MiB (104857600 bytes) |
 | Concurrent transfers | One per session |
 | Maximum text length | 10000 characters; counting convention to be defined |
-| Inactive session timeout | 15 minutes |
+| Connected-session abandonment | 24 continuous hours with neither approved participant having a current authenticated SignalR registration; any such registration resets the clock. Active nonterminal transfers suppress cleanup while their existing deadlines remain valid. |
 | Automatic acceptance | Disabled |
 | Accounts, database, history | Not required in MVP |
 

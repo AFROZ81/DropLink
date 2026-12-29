@@ -8,7 +8,8 @@ public sealed record ParticipantConnection(
     string ConnectionId,
     Action Abort,
     CancellationToken Revoked = default,
-    Guid? RecoveryCycleId = null)
+    Guid? RecoveryCycleId = null,
+    Action<bool>? PresenceChanged = null)
 {
     internal bool RecoverySettlementAttempted { get; set; }
     internal bool RecoverySettlementConfirmed { get; set; }
@@ -39,6 +40,10 @@ public sealed class ParticipantConnectionRegistry
 
     public bool TryRegister(Guid sessionId, Guid participantId, string connectionId, Action abort,
         CancellationToken revoked, Guid? recoveryCycleId)
+        => TryRegister(sessionId, participantId, connectionId, abort, revoked, recoveryCycleId, null);
+
+    public bool TryRegister(Guid sessionId, Guid participantId, string connectionId, Action abort,
+        CancellationToken revoked, Guid? recoveryCycleId, Action<bool>? presenceChanged)
     {
         if (sessionId == Guid.Empty || participantId == Guid.Empty || string.IsNullOrWhiteSpace(connectionId) || abort is null) return false;
         lock (_gate)
@@ -46,8 +51,11 @@ public sealed class ParticipantConnectionRegistry
             var key = new ParticipantKey(sessionId, participantId);
             if (_byParticipant.ContainsKey(key) || _byConnection.ContainsKey(connectionId) || _byConnection.Count >= _capacity)
                 return false;
-            _byParticipant.Add(key, new ParticipantConnection(sessionId, participantId, connectionId, abort, revoked, recoveryCycleId));
+            _byParticipant.Add(key, new ParticipantConnection(sessionId, participantId, connectionId, abort, revoked, recoveryCycleId, presenceChanged));
             _byConnection.Add(connectionId, key);
+            // Registration ownership and presence transition share this lock. A stale disconnect
+            // cannot report absence after a newer connection has become current.
+            presenceChanged?.Invoke(true);
             return true;
         }
     }
@@ -69,6 +77,7 @@ public sealed class ParticipantConnectionRegistry
             _byConnection.Remove(connectionId);
             _byParticipant.Remove(key);
             connection = registeredConnection;
+            registeredConnection.PresenceChanged?.Invoke(false);
             return true;
         }
     }

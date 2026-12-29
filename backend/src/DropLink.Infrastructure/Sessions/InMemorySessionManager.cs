@@ -30,7 +30,7 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
                 var code = codes.Generate(); if (code.Length != 6 || code.Any(c => c < '0' || c > '9')) continue;
                 if (_codes.ContainsKey(code)) continue;
                 var id = Guid.NewGuid(); var pid = Guid.NewGuid(); var issued = credentials.Issue(id, pid, ParticipantRole.Creator);
-                var session = new Session(id, code, now, issued.StoredCredential, options.PairingCodeLifetime, transferOptions.AbsoluteSessionLifetime); _sessions.Add(id, session); _codes.Add(code, id);
+                var session = new Session(id, code, now, issued.StoredCredential, options.PairingCodeLifetime); _sessions.Add(id, session); _codes.Add(code, id);
                 return new(SessionError.None, session.Snapshot(), new(id, pid, issued.RawCredential, session.Snapshot()), code);
             }
             return SessionOperationResult.Fail(SessionError.CodeUnavailable);
@@ -81,6 +81,15 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
             if (session.Status != SessionStatus.Connecting) return SessionOperationResult.Fail(SessionError.InvalidState);
             if (!session.ReportConnected(role, now)) return SessionOperationResult.Fail(SessionError.InvalidState);
             return new(SessionError.None, session.Snapshot());
+        }
+    }
+    public bool SetSignalRPresence(Guid sessionId, Guid participantId, bool connected)
+    {
+        lock (Gate)
+        {
+            var now = time.GetUtcNow();
+            Sweep(now);
+            return _sessions.TryGetValue(sessionId, out var session) && session.SetSignalRPresence(participantId, connected, now);
         }
     }
     public SessionOperationResult Validate(Guid sessionId, Guid participantId, string? credential)
@@ -134,10 +143,12 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
             var sender = participantId == creator.ParticipantId ? creatorParticipant : participantId == joinerId ? joinerParticipant : null;
             if (sender is null) return null;
             var recipient = sender.Role == ParticipantRole.Creator ? joinerParticipant : creatorParticipant;
+            var recovery = session.RecoverySnapshot;
             var signalingDeadline = session.Status == SessionStatus.Connecting
                 ? session.ConnectionDeadline ?? time.GetUtcNow()
-                : session.LastActivityAt + options.InactivityLifetime;
-            var recovery = session.RecoverySnapshot;
+                : recovery is { Status: RecoveryCycleStatus.Active } activeCycle
+                    ? activeCycle.DeadlineAt
+                    : DateTimeOffset.MaxValue;
             var replacementDeadline = recovery is { Purpose: RecoveryPurpose.Transport, Status: RecoveryCycleStatus.Active,
                 ReplacementUsed: true, ReplacementDeadlineAt: { } deadline } && session.TransportStatus == SessionTransportStatus.Negotiating
                 ? deadline
@@ -182,8 +193,7 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
             var now = time.GetUtcNow(); Sweep(now);
             if (!_sessions.TryGetValue(sessionId, out var session)) return new(SessionError.NotFound);
             if (!TryAuthorizedRole(session, participantId, credential, out var role)) return new(SessionError.Unauthorized);
-            var logicalDeadline = session.LastActivityAt + options.InactivityLifetime;
-            return session.StartOrJoinRecovery(role, purpose, expectedRevision, now, logicalDeadline);
+            return session.StartOrJoinRecovery(role, purpose, expectedRevision, now, DateTimeOffset.MaxValue);
         }
     }
 
@@ -231,7 +241,7 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
                         {
                             var started = session.StartOrJoinRecovery(role,
                                 command.Kind == RecoveryOperationKind.StartSignalROnly ? RecoveryPurpose.SignalROnly : RecoveryPurpose.Transport,
-                                command.ExpectedRevision, now, session.LastActivityAt + options.InactivityLifetime);
+                                command.ExpectedRevision, now, DateTimeOffset.MaxValue);
                             error = started.Error;
                             cycleCreated = started.CycleCreated;
                         }
@@ -758,14 +768,6 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
         {
             if (s.Terminal) { _sessions.Remove(s.Id); _pendingTransportNotifications.Remove(s.Id); RemoveCode(s.Id); continue; }
             s.PruneRecoveryOperationReplays(now);
-            if (now >= s.AbsoluteExpiresAt)
-            {
-                var transfer = s.Terminate(SessionStatus.Expired, now, transferOptions);
-                if (transfer is not null) RecordTransferTransition(new(s.Id, transfer.TransferId, transfer, "absolute_session_expired"));
-                RecordTransition(new(s.Snapshot(), s.JoinerId, "absolute_session_expired"), transitions);
-                RemoveCode(s.Id);
-                continue;
-            }
             // The original code deadline takes precedence over a pending approval deadline.
             if ((s.Status is SessionStatus.WaitingForPeer or SessionStatus.AwaitingApproval) && now >= s.PairingCodeExpiresAt)
             {
@@ -802,11 +804,12 @@ public sealed class InMemorySessionManager : ISessionManager, ISessionSynchroniz
             }
 
             SweepTransfer(s, now);
-            if (s.Status != SessionStatus.Connecting && !s.HasActiveTransfer && now - s.LastActivityAt >= options.InactivityLifetime)
+            if (s.Status == SessionStatus.Connected && s.SignalRAbsentSince is { } absentSince &&
+                !s.HasActiveTransfer && now - absentSince >= Session.SignalRAbsenceLifetime)
             {
                 var transfer = s.Terminate(SessionStatus.Expired, now, transferOptions);
                 if (transfer is not null) RecordTransferTransition(new(s.Id, transfer.TransferId, transfer, "session_terminated"));
-                RecordTransition(new(s.Snapshot(), null, "inactivity_expired"), transitions);
+                RecordTransition(new(s.Snapshot(), null, "signalr_presence_absent_24_hours"), transitions);
                 RemoveCode(s.Id);
             }
         }
