@@ -5,7 +5,7 @@ import { WebRtcRecoveryCoordinator } from "./webrtcRecoveryCoordinator";
 
 const identity: WebRtcRecoveryIdentity = { sessionId: "11111111-1111-4111-8111-111111111111", sessionGeneration: 3, peerGeneration: 8, epoch: "4", readinessGeneration: "2" };
 const peerless: WebRtcPeerlessRecoveryIdentity = { sessionId: identity.sessionId, sessionGeneration: identity.sessionGeneration, epoch: identity.epoch,
-  readinessGeneration: identity.readinessGeneration, nextPeerGeneration: 9 };
+  readinessGeneration: identity.readinessGeneration, nextPeerGeneration: 9, previousPeerBinding: { epoch: identity.epoch, readinessGeneration: identity.readinessGeneration } };
 const cycle: RecoveryCycleStatusResponse = { cycleId: "22222222-2222-4222-8222-222222222222", purpose: "Transport", status: "Active",
   startedAt: "2030-01-01T00:00:00Z", deadlineAt: "2030-01-01T00:02:00Z", passiveDeadlineAt: "2030-01-01T00:00:30Z",
   replacementDeadlineAt: "2030-01-01T00:01:00Z", replacementUsed: false, replacementEligible: true,
@@ -48,6 +48,22 @@ describe("WebRtcRecoveryCoordinator ownership foundation", () => {
       transport: { status: "Negotiating", negotiationEpoch: "5", readinessGeneration: "3" } });
     expect(peerCheck).not.toHaveBeenCalled();
     expect(command).toHaveBeenCalledOnce();
+  });
+
+  it("discovers replacement authorization already present when peerless identity uses refreshed authoritative counters", async () => {
+    const authorizedCycle = { ...cycle, replacementUsed: true, replacementEligible: false,
+      replacementDeadlineAt: "2030-01-01T00:01:00Z", authorizedNegotiationInitiator: "Creator" as const };
+    const currentBinding: WebRtcPeerlessRecoveryIdentity = { ...peerless, epoch: "5", readinessGeneration: "3",
+      previousPeerBinding: { epoch: "4", readinessGeneration: "2" } };
+    const command = vi.fn();
+    const f = fixture({ isLogicalOwnerCurrent: () => true, command,
+      reconcile: vi.fn(async () => status({ transport: { status: "Negotiating", negotiationEpoch: "5", readinessGeneration: "3", participantReady: false },
+        recovery: authorizedCycle })) });
+
+    await expect(new WebRtcRecoveryCoordinator().runPeerless(currentBinding, f.deps)).resolves.toMatchObject({
+      kind: "replacement_authorized", owner: currentBinding, transport: { negotiationEpoch: "5", readinessGeneration: "3" },
+    });
+    expect(command).not.toHaveBeenCalled();
   });
 
   it("rejects peerless retry when the backend denies replacement eligibility", async () => {

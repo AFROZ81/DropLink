@@ -55,6 +55,7 @@ describe("SessionStatusPanel", () => {
     render(<SessionStatusPanel state={state} />);
     expect(screen.getByRole("heading", { name: "Connection interrupted" })).toBeInTheDocument();
     expect(screen.getByText(/Automatic recovery could not restore the connection/)).toBeInTheDocument();
+    expect(screen.getByText(/Peer connection: Peer connection is unavailable; the logical session may remain active/)).toBeInTheDocument();
   });
 
   it("distinguishes active recovery from an exhausted cycle with an eligible explicit retry", () => {
@@ -75,13 +76,15 @@ describe("SessionStatusPanel", () => {
     expect(screen.getByRole("button", { name: "Retry connection" })).toBeInTheDocument();
   });
 
-  it("does not imply retry availability after exhausted recovery when the backend denies it", () => {
+  it("offers a fresh eligibility check after exhausted recovery without claiming retry is currently permitted", async () => {
     const state = sessionState("Connected");
     state.webRtc = "temporarily_interrupted";
     state.session!.recovery = recoveryCycle("Exhausted");
-    render(<SessionStatusPanel state={state} onRetryConnection={vi.fn(async () => true)} />);
-    expect(screen.getByText("Automatic recovery ended and another attempt is not currently available. Your session remains active.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Retry connection" })).not.toBeInTheDocument();
+    const retry = vi.fn(async () => false);
+    render(<SessionStatusPanel state={state} onRetryConnection={retry} />);
+    expect(screen.getByText("Automatic recovery ended. Refresh status or retry to check whether the server permits another attempt; your session remains active.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    await waitFor(() => expect(retry).toHaveBeenCalledOnce());
   });
 
   it("describes temporary peer interruption without claiming automatic recovery is disabled", () => {
@@ -92,10 +95,57 @@ describe("SessionStatusPanel", () => {
     expect(screen.queryByText(/no automatic reconnection is attempted/i)).not.toBeInTheDocument();
   });
 
+  it("distinguishes status refresh in progress and failure while retaining a manual refresh action", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    state.statusRead = "checking";
+    const { rerender } = render(<SessionStatusPanel state={state} />);
+    expect(screen.getByText("Refreshing current session statusâ€¦")).toBeInTheDocument();
+    state.statusRead = "failed";
+    rerender(<SessionStatusPanel state={state} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Session status could not be refreshed");
+    expect(screen.getByRole("button", { name: "Refresh status" })).toBeInTheDocument();
+  });
+
+  it("offers SignalR recovery after automatic recovery exhaustion", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    state.signalR = "recovery_exhausted";
+    state.session!.recoveryRetryEligible = false;
+    render(<SessionStatusPanel state={state} onRetryConnection={vi.fn(async () => false)} />);
+    expect(screen.getByRole("button", { name: "Reconnect live updates" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeInTheDocument();
+  });
+
+  it("distinguishes local SignalR attempt exhaustion from backend ticket-budget exhaustion", () => {
+    const state = sessionState("Connected");
+    state.webRtc = "temporarily_interrupted";
+    state.signalR = "recovery_exhausted";
+    state.signalRRecoveryResult = { kind: "exhausted", reason: "attempt_limit", cycleId: "33333333-3333-4333-8333-333333333333", attempts: 6 };
+    const { rerender } = render(<SessionStatusPanel state={state} />);
+    expect(screen.getByText(/This browser reached its bounded reconnect attempt limit/)).toBeInTheDocument();
+    expect(screen.queryByText(/no connection-ticket issuances remaining/)).not.toBeInTheDocument();
+
+    state.signalRRecoveryResult = { ...state.signalRRecoveryResult, reason: "ticket_budget" };
+    rerender(<SessionStatusPanel state={state} />);
+    expect(screen.getByText(/server reports that this recovery cycle has no connection-ticket issuances remaining/)).toBeInTheDocument();
+    expect(screen.queryByText(/This browser reached its bounded reconnect attempt limit/)).not.toBeInTheDocument();
+  });
+
   it("offers explicit retry only when the authoritative snapshot says it is eligible", async () => {
     const state = sessionState("Connected");
     state.webRtc = "failed";
     state.session!.recoveryRetryEligible = true;
+    const retryConnection = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+    render(<SessionStatusPanel state={state} onRetryConnection={retryConnection} />);
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    await waitFor(() => expect(retryConnection).toHaveBeenCalledOnce());
+  });
+
+  it("keeps Retry available during required reconciliation so the provider can perform a fresh eligibility read", async () => {
+    const state = sessionState("Connected");
+    state.webRtc = "failed";
+    state.session!.reconciliationRequired = true;
     const retryConnection = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
     render(<SessionStatusPanel state={state} onRetryConnection={retryConnection} />);
     fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));

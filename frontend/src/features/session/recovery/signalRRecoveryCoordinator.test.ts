@@ -63,6 +63,26 @@ describe("SignalRRecoveryCoordinator", () => {
     expect(fixture.requestTicket).toHaveBeenCalledWith(cycleId, expect.any(AbortSignal));
   });
 
+  it("joins a Transport cycle discovered by one authoritative reconciliation after startSignalROnly conflicts", async () => {
+    const transportCycle = cycle({ purpose: "Transport", participantTicketIssuancesRemaining: 5 });
+    const fixture = dependencies();
+    let reads = 0;
+    fixture.getStatus.mockImplementation(async () => {
+      reads += 1;
+      if (reads === 1) return status({ recovery: null });
+      if (reads === 2 || reads === 3) return status({ recovery: transportCycle });
+      return status({ recovery: { ...transportCycle, status: "Completed" } });
+    });
+    fixture.executeCommand.mockRejectedValueOnce(new SessionApiError("state_conflict", 409));
+
+    await expect(new SignalRRecoveryCoordinator().run("owner-1", fixture.deps))
+      .resolves.toEqual({ kind: "reconnected", cycleId, attempts: 1 });
+    expect(fixture.executeCommand).toHaveBeenCalledOnce();
+    expect(fixture.executeCommand).toHaveBeenCalledWith(expect.objectContaining({ operation: "startSignalROnly" }), expect.any(AbortSignal));
+    expect(fixture.getStatus).toHaveBeenCalledTimes(4);
+    expect(fixture.requestTicket).toHaveBeenCalledWith(cycleId, expect.any(AbortSignal));
+  });
+
   it("accepts server-confirmed SignalR cycle completion after the registered connection returns", async () => {
     const fixture = dependencies();
     let statusCalls = 0;

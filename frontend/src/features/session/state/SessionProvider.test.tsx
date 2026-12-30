@@ -590,6 +590,130 @@ describe("SessionProvider", () => {
     expect(webRtcMock.lifecycle.filter((event) => event === "dispose:1")).toHaveLength(1);
   });
 
+  it("adopts a replacement already authorized before foreground reconciliation rebases peerless identity", async () => {
+    const now = Date.now();
+    const cycleId = "abababab-abab-4bab-8bab-abababababab";
+    const exhausted = { cycleId, purpose: "Transport", status: "Exhausted", startedAt: new Date(now - 30_000).toISOString(),
+      deadlineAt: new Date(now).toISOString(), passiveDeadlineAt: new Date(now - 1_000).toISOString(), replacementDeadlineAt: null,
+      replacementUsed: false, replacementEligible: false, participantTicketIssuancesRemaining: 6, cooldownUntil: null, retryEligible: false,
+      authorizedNegotiationInitiator: "Creator" };
+    const authorized = { ...exhausted, status: "Active", deadlineAt: new Date(now + 90_000).toISOString(),
+      replacementDeadlineAt: new Date(now + 30_000).toISOString(), replacementUsed: true, authorizedNegotiationInitiator: "Creator" };
+    let authoritative = status({ status: "WaitingForPeer", revision: 1,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false } });
+    let realtime!: RealtimeOptionsForTest;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4,
+          transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (init?.method === "GET") return json(authoritative);
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => { realtime = options as RealtimeOptionsForTest; await realtime.getFreshTicket(); return { connected: true }; });
+    const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2,
+      transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+
+    authoritative = status({ status: "Connected", revision: 5,
+      transport: { status: "Unavailable", negotiationEpoch: "1", readinessGeneration: "2", participantReady: false }, recovery: exhausted });
+    act(() => webRtcMock.interrupt[0]?.("connection_failed"));
+    await waitFor(() => expect((webRtcMock.controllers[0] as { isDisposed: boolean }).isDisposed).toBe(true));
+    expect(result.current.state.session?.status).toBe("Connected");
+
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    visibility.mockReturnValue("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    authoritative = status({ status: "Connected", revision: 8,
+      transport: { status: "Negotiating", negotiationEpoch: "2", readinessGeneration: "3", participantReady: false }, recovery: authorized });
+    visibility.mockReturnValue("visible");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(2));
+    visibility.mockRestore();
+
+    expect(webRtcMock.options[1]?.identity).toMatchObject({ peerGeneration: 2, negotiationEpoch: "2", readinessGeneration: "3" });
+    expect(webRtcMock.lifecycle.filter((event) => event === "dispose:1")).toHaveLength(1);
+    expect(webRtcMock.lifecycle.filter((event) => event === "start-replacement:2")).toHaveLength(1);
+    expect(result.current.state.session?.status).toBe("Connected");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+  });
+
+  it("does not recover after failed foreground reconciliation and permits a later explicit fresh retry", async () => {
+    let authoritative = status({ status: "WaitingForPeer", revision: 1,
+      transport: { status: "Unavailable", negotiationEpoch: "0", readinessGeneration: "0", participantReady: false }, recovery: null });
+    let realtime!: RealtimeOptionsForTest;
+    let failNextStatusRead = false;
+    let recoveryCommands = 0;
+    let statusReads = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions") return json(created, 201);
+      if (url.endsWith("/connection-ticket")) return json({ ticket: "T".repeat(43), expiresAt: "2030-01-01T00:00:30Z" });
+      if (url.endsWith("/connected")) {
+        authoritative = status({ status: "Connected", revision: 4,
+          transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+        return json(authoritative);
+      }
+      if (url.endsWith("/recovery") && init?.method === "POST") {
+        recoveryCommands += 1;
+        return new Response(null, { status: 409 });
+      }
+      if (init?.method === "GET") {
+        statusReads += 1;
+        if (failNextStatusRead) { failNextStatusRead = false; throw new Error("synthetic status read failure"); }
+        return json(authoritative);
+      }
+      return json(authoritative);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    realtimeMock.start.mockImplementation(async (options) => {
+      realtime = options as RealtimeOptionsForTest;
+      await realtime.getFreshTicket();
+      return { connected: true };
+    });
+    const { result } = renderHook(() => useSession(), { wrapper: strictWrapper });
+    await act(async () => { expect(await result.current.create()).toBe(true); });
+    await waitFor(() => expect(result.current.state.signalR).toBe("transport_connected"));
+    authoritative = status({ status: "Connecting", revision: 2,
+      transport: { status: "Negotiating", negotiationEpoch: "1", readinessGeneration: "1", participantReady: false } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connecting", revision: 2 }));
+    await waitFor(() => expect(webRtcMock.controllers).toHaveLength(1));
+    act(() => webRtcMock.activateReadiness[0]?.(true));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("awaiting_peer_confirmation"));
+    authoritative = status({ status: "Connected", revision: 4,
+      transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
+    act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
+    await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    failNextStatusRead = true;
+    visibility.mockReturnValue("visible");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(result.current.state.statusRead).toBe("failed"));
+    expect(recoveryCommands).toBe(0);
+    expect(result.current.state.session?.status).toBe("Connected");
+
+    const readsBeforeExplicitRetry = statusReads;
+    let retried = false;
+    await act(async () => { retried = await (result.current.retryConnection?.() ?? Promise.resolve(false)); });
+    expect(retried).toBe(true);
+    expect(statusReads).toBe(readsBeforeExplicitRetry + 1);
+    expect(recoveryCommands).toBe(0);
+    visibility.mockRestore();
+  });
+
   it("retires an exhausted peer on foreground, then uses one eligible retry and coalesces explicit Retry", async () => {
     const documentAdd = vi.spyOn(document, "addEventListener");
     const documentRemove = vi.spyOn(document, "removeEventListener");
@@ -674,6 +798,8 @@ describe("SessionProvider", () => {
     window.dispatchEvent(new Event("pageshow"));
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length)
       .toBe(statusReadsBeforeForeground + 1));
+    expect(transportStarts).toBe(0);
+    expect(replacementRequests).toBe(0);
     foregroundSnapshot.resolve(json(authoritative));
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) => init?.method === "GET" && String(url).endsWith(`/api/sessions/${sessionId}`)).length)
       .toBe(statusReadsBeforeForeground + 2));

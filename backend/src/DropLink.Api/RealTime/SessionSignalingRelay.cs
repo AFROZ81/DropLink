@@ -148,7 +148,7 @@ public sealed class SessionSignalingRelay(
         ReplacementPeerReadyRequest? request,
         CancellationToken cancellationToken)
     {
-        var authorization = Authorize(identity, connectionId, allowConnected: true);
+        var authorization = AuthorizeParticipant(identity, connectionId, allowConnected: true);
         var negotiationId = ValidateReplacementReadiness(identity, request, authorization.Context);
         EnsureContextCurrent(authorization.Context);
         var result = connections.TryMarkReplacementPeerReady(identity.SessionId, identity.ParticipantId, connectionId,
@@ -231,6 +231,15 @@ public sealed class SessionSignalingRelay(
 
     private AuthorizedPeer Authorize(SignalingParticipantIdentity identity, string connectionId, bool allowConnected = false)
     {
+        var authorization = AuthorizeParticipant(identity, connectionId, allowConnected);
+        if (!connections.TryGet(authorization.Context.SessionId, authorization.Context.Recipient.ParticipantId, out var recipientConnection) || recipientConnection is null)
+            throw SignalFailure(SignalingErrorCodes.PeerUnavailable);
+        return new(authorization.Context, authorization.SenderConnection, recipientConnection);
+    }
+
+    private (SignalingParticipantContext Context, ParticipantConnection SenderConnection) AuthorizeParticipant(
+        SignalingParticipantIdentity identity, string connectionId, bool allowConnected)
+    {
         if (identity.SessionId == Guid.Empty || identity.ParticipantId == Guid.Empty ||
             !Enum.IsDefined(identity.Role) ||
             !connections.TryGet(identity.SessionId, identity.ParticipantId, out var senderConnection) ||
@@ -258,10 +267,7 @@ public sealed class SessionSignalingRelay(
         if (context.SignalingDeadline <= timeProvider.GetUtcNow())
             throw SignalFailure(SignalingErrorCodes.InvalidState);
 
-        if (!connections.TryGet(context.SessionId, context.Recipient.ParticipantId, out var recipientConnection) || recipientConnection is null)
-            throw SignalFailure(SignalingErrorCodes.PeerUnavailable);
-
-        return new(context, senderConnection!, recipientConnection);
+        return (context, senderConnection!);
     }
 
     private async Task SendAsync(

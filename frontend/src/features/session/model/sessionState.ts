@@ -5,6 +5,7 @@ export type SessionOperation = "create" | "join" | "refresh" | "approve" | "reje
 export type SessionWebRtcStatus = "not_started" | "waiting_for_approval" | "establishing" | "negotiating" | "opening_data_channel" | "local_ready" | "awaiting_peer_confirmation" | "connected" | "temporarily_interrupted" | "failed" | "terminated";
 export type SessionTerminalStatus = Extract<SessionStatus, "Closed" | "Expired" | "Failed">;
 export type SessionRealtimeStatus = "not_started" | "connecting" | "transport_connected" | "disconnected" | "recovery_in_progress" | "recovery_exhausted" | "failed";
+export type SessionStatusReadState = "idle" | "checking" | "failed" | "completed";
 export type SessionRealtimeFailure = "ticket_unavailable" | "connection_failed" | "connection_timeout" | "shutdown_timeout";
 export type SessionRealtimeRecoveryResult =
   | { kind: "reconnected"; cycleId: string; attempts: number }
@@ -50,12 +51,13 @@ export interface SessionState {
   signalR: SessionRealtimeStatus;
   signalRFailure: SessionRealtimeFailure | null;
   signalRRecoveryResult: SessionRealtimeRecoveryResult | null;
+  statusRead: SessionStatusReadState;
   webRtc: SessionWebRtcStatus;
 }
 
 export function createInitialSessionState(generation = 0): SessionState {
   return { generation, session: null, pendingOperations: [], error: null, errorStatus: null, retryAfterMs: null, errorOperation: null,
-    outcome: null, signalR: "not_started", signalRFailure: null, signalRRecoveryResult: null, webRtc: "not_started" };
+    outcome: null, signalR: "not_started", signalRFailure: null, signalRRecoveryResult: null, statusRead: "idle", webRtc: "not_started" };
 }
 
 export function isTerminalStatus(status: SessionStatus | null): status is SessionTerminalStatus {

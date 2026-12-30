@@ -205,6 +205,27 @@ describe("SessionRealtimeClient", () => {
     expect(connection.invokeMock).toHaveBeenCalledTimes(2);
   });
 
+  it("uses only a bounded number of idempotent rendezvous reannouncements when notifications are lost", async () => {
+    vi.useFakeTimers();
+    const connections: FakeConnection[] = [];
+    const client = new SessionRealtimeClient(factoryFor(connections));
+    await client.start({ sessionId, getFreshTicket: async () => "recovery-ticket", onNotification: vi.fn(), onClosed: vi.fn(), generation: 81 });
+    const connection = connections[0]!;
+    connection.invokeMock.mockReset().mockResolvedValue({ bothParticipantsReady: false, negotiationId: null });
+    const request = { sessionId, recoveryCycleId: pendingId, negotiationEpoch: "2", readinessGeneration: "3", negotiationId };
+    const waiting = client.waitForReplacementPeerReadiness(request, new Date(Date.now() + 20_000).toISOString(), { generation: 81 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(connection.invokeMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(connection.invokeMock).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(waiting).resolves.toEqual({ ready: false });
+    expect(connection.invokeMock).toHaveBeenCalledTimes(4);
+    await client.stop();
+  });
+
   it("rejects stale readiness notices and cancels an outstanding rendezvous with its owner", async () => {
     const connections: FakeConnection[] = [];
     const client = new SessionRealtimeClient(factoryFor(connections));

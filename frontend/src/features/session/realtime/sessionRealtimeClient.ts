@@ -26,6 +26,7 @@ import {
   type ReplacementPeerReadyRequest,
   type ReplacementPeerReadinessResult,
 } from "./sessionRealtimeContracts";
+import { recordDiagnosticEvent } from "../../diagnostics/runtimeDiagnostics";
 
 export const SESSION_REALTIME_START_TIMEOUT_MS = 20_000;
 export const SESSION_REALTIME_STOP_TIMEOUT_MS = 5_000;
@@ -85,9 +86,10 @@ interface ReplacementReadinessWaiter {
   version: number;
   active: boolean;
   timer: ReturnType<typeof setTimeout>;
+  reannouncements: number;
   resolve(value: ReplacementPeerReadinessResult): void;
   wake(): void;
-  waitForChange(version: number): Promise<void>;
+  waitForChange(version: number, timeoutMs: number): Promise<void>;
 }
 
 type DeadlineResult<T> = { kind: "completed"; value: T } | { kind: "failed" } | { kind: "timeout" } | { kind: "cancelled" };
@@ -97,6 +99,8 @@ const lifecycleEventNames: readonly SessionRealtimeEventName[] = [
   "TransferRequested", "TransferStateChanged", "TransferProgress",
 ];
 const signalingEventNames: readonly SessionSignalingEventName[] = ["OfferReceived", "AnswerReceived", "IceCandidateReceived"];
+const REPLACEMENT_READINESS_REANNOUNCE_MS = 2_000;
+const MAX_REPLACEMENT_READINESS_REANNOUNCEMENTS = 3;
 const eventNames: readonly SessionRealtimeHubEventName[] = [...lifecycleEventNames, ...signalingEventNames, "ReplacementPeerReady"];
 
 export function createSignalRConnection(url: string, options: IHttpConnectionOptions): HubConnection {
@@ -168,6 +172,8 @@ export class SessionRealtimeClient {
     const key = replacementReadinessKey(request);
     const existing = attempt.replacementReadinessWaiters.get(key);
     if (existing) return existing.expectedNegotiationId === request.negotiationId ? existing.promise : Promise.resolve({ ready: false });
+    recordDiagnosticEvent("replacement_rendezvous", { operation: "rendezvous", result: "started", bindingSource: "authoritative",
+      epoch: request.negotiationEpoch, readinessGeneration: request.readinessGeneration, authoritativeReady: false });
 
     let finish!: (value: ReplacementPeerReadinessResult) => void;
     let wakeVersion = 0;
@@ -182,22 +188,30 @@ export class SessionRealtimeClient {
         attempt.replacementReadinessWaiters.delete(key);
         for (const wake of waiters) wake();
         waiters.clear();
+        recordDiagnosticEvent("replacement_rendezvous", { operation: "rendezvous", result: value.ready ? "accepted" : "failed",
+          bindingSource: "authoritative", epoch: request.negotiationEpoch, readinessGeneration: request.readinessGeneration, authoritativeReady: false });
         resolve(value);
       };
     });
     const timer = setTimeout(() => finish({ ready: false }), Math.max(1, deadline - Date.now()));
     const onAbort = () => finish({ ready: false });
     const waiter: ReplacementReadinessWaiter = {
-      promise, deadlineAt: deadline, expectedNegotiationId: request.negotiationId, version: wakeVersion, active: true, timer, resolve: finish,
+      promise, deadlineAt: deadline, expectedNegotiationId: request.negotiationId, version: wakeVersion, active: true, timer, reannouncements: 0, resolve: finish,
       wake: () => {
         wakeVersion += 1;
         waiter.version = wakeVersion;
         for (const wake of waiters) wake();
         waiters.clear();
       },
-      waitForChange: (version) => waiter.version !== version || !waiter.active
+      waitForChange: (version, timeoutMs) => waiter.version !== version || !waiter.active
         ? Promise.resolve()
-        : new Promise<void>((resolve) => waiters.add(resolve)),
+        : new Promise<void>((resolve) => {
+          let wake = () => {};
+          const complete = () => { clearTimeout(delay); waiters.delete(wake); resolve(); };
+          const delay = setTimeout(complete, Math.max(1, timeoutMs));
+          wake = complete;
+          waiters.add(wake);
+        }),
     };
     attempt.replacementReadinessWaiters.set(key, waiter);
     options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -206,6 +220,8 @@ export class SessionRealtimeClient {
     void (async () => {
       while (waiter.active && !attempt.obsolete && this.current === attempt && Date.now() < deadline) {
         const version = waiter.version;
+        recordDiagnosticEvent("replacement_rendezvous", { operation: "rendezvous", result: "started", bindingSource: "authoritative",
+          epoch: request.negotiationEpoch, readinessGeneration: request.readinessGeneration, reannouncementCount: waiter.reannouncements, authoritativeReady: false });
         let invocation: Promise<unknown>;
         try { invocation = Promise.resolve(attempt.connection.invoke<unknown>("AnnounceReplacementPeerReady", request)); }
         catch { finish({ ready: false }); return; }
@@ -221,9 +237,19 @@ export class SessionRealtimeClient {
           finish(result);
           return;
         }
-        // The first participant waits for a best-effort notification. Foreground reconciliation
-        // signals the same waiter, which re-announces and asks the server for authoritative state.
-        await waiter.waitForChange(version);
+        recordDiagnosticEvent("replacement_rendezvous", { operation: "rendezvous", result: "waiting", bindingSource: "authoritative",
+          epoch: request.negotiationEpoch, readinessGeneration: request.readinessGeneration, authoritativeReady: false });
+        // Notifications are best effort. Perform only a few idempotent, current-connection
+        // announcements while the original backend deadline remains in force; foreground
+        // reconciliation can wake the same single waiter immediately.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { finish({ ready: false }); return; }
+        if (waiter.reannouncements < MAX_REPLACEMENT_READINESS_REANNOUNCEMENTS) {
+          waiter.reannouncements += 1;
+          await waiter.waitForChange(version, Math.min(REPLACEMENT_READINESS_REANNOUNCE_MS, remaining));
+        } else {
+          await waiter.waitForChange(version, remaining);
+        }
       }
       finish({ ready: false });
     })().catch(() => finish({ ready: false }));

@@ -44,6 +44,24 @@ describe("runtime diagnostics", () => {
     expect(report).not.toContain("ticket-secret");
   });
 
+  it("records safe recovery operation and rendezvous evidence without identifiers or request details", () => {
+    configureRuntimeDiagnostics(true);
+    recordDiagnosticEvent("status_read_finished", { operation: "read", result: "failed", httpStatus: 503, errorCode: "service_unavailable",
+      sessionId: "synthetic-session-id", credential: "synthetic-credential" } as never);
+    recordDiagnosticEvent("replacement_rendezvous", { operation: "rendezvous", result: "waiting", epoch: "2", readinessGeneration: "3",
+      authoritativeReady: false, negotiationId: "synthetic-negotiation-id" } as never);
+    recordDiagnosticEvent("recovery_operation_finished", { operation: "signalr_recovery", result: "exhausted", reason: "ticket_budget",
+      recoveryPurpose: "SignalROnly", eligibilitySource: "fresh" });
+    const report = exportDiagnosticReport();
+    expect(report).toContain("status_read_finished");
+    expect(report).toContain("replacement_rendezvous");
+    expect(report).toContain("ticket_budget");
+    expect(report).toContain("service_unavailable");
+    expect(report).not.toContain("synthetic-session-id");
+    expect(report).not.toContain("synthetic-credential");
+    expect(report).not.toContain("synthetic-negotiation-id");
+  });
+
   it("explains sharing eligibility with stable reason codes", () => {
     const unavailable = explainSharingEligibility({ sessionState: "Connected", approved: true, reconciliationRequired: false, transportReady: true,
       signalRReady: false, peerReady: true, localPreparationEligible: true, mutationActive: false, activeTransfer: false, queueOwned: false,

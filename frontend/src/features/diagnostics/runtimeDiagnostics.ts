@@ -4,6 +4,7 @@ export type DiagnosticEventName =
   | "picker_opened" | "picker_result" | "visibility_changed" | "page_hidden" | "page_shown" | "window_focused" | "window_blurred"
   | "file_drop_received" | "file_queue_add_result"
   | "execution_gap_observed" | "foreground_reconciliation_started" | "foreground_reconciliation_finished"
+  | "recovery_operation_started" | "recovery_operation_finished" | "status_read_finished" | "replacement_rendezvous"
   | "session_snapshot_changed" | "peer_created" | "peer_retired" | "peer_replacement_started" | "peer_replacement_finished"
   | "transport_interrupted" | "recovery_state_changed" | "signalr_state_changed" | "transfer_subscription_attached" | "transfer_subscription_retired"
   | "sharing_eligibility_changed" | "sharing_click_received" | "sharing_click_handler_entered" | "queue_start_invoked" | "admission_guard_evaluated"
@@ -25,6 +26,9 @@ export interface DiagnosticFields {
   readonly transport?: string | null;
   readonly epoch?: string | null;
   readonly readinessGeneration?: string | null;
+  readonly previousEpoch?: string | null;
+  readonly previousReadinessGeneration?: string | null;
+  readonly reannouncementCount?: number | null;
   readonly peerGeneration?: number | null;
   readonly connection?: string | null;
   readonly ice?: string | null;
@@ -57,6 +61,8 @@ export interface DiagnosticFields {
   readonly transferKind?: string | null;
   readonly direction?: string | null;
   readonly operation?: string | null;
+  readonly bindingSource?: string | null;
+  readonly eligibilitySource?: string | null;
 }
 
 export interface DiagnosticSnapshot extends DiagnosticFields {
@@ -121,6 +127,7 @@ export interface DiagnosticView {
 const names = new Set<DiagnosticEventName>([
   "picker_opened", "picker_result", "file_drop_received", "file_queue_add_result", "visibility_changed", "page_hidden", "page_shown", "window_focused", "window_blurred", "execution_gap_observed",
   "foreground_reconciliation_started", "foreground_reconciliation_finished", "session_snapshot_changed", "peer_created", "peer_retired",
+  "recovery_operation_started", "recovery_operation_finished", "status_read_finished", "replacement_rendezvous",
   "peer_replacement_started", "peer_replacement_finished", "transport_interrupted", "recovery_state_changed", "signalr_state_changed",
   "transfer_subscription_attached", "transfer_subscription_retired", "sharing_eligibility_changed", "sharing_click_received", "sharing_click_handler_entered",
   "queue_start_invoked", "admission_guard_evaluated", "admission_request_started", "admission_response", "admission_result", "admission_reconciled",
@@ -133,6 +140,7 @@ const phaseNames: Record<DiagnosticEventName, DiagnosticCategory> = {
   picker_opened: "lifecycle", picker_result: "lifecycle", file_drop_received: "queue", file_queue_add_result: "queue", visibility_changed: "lifecycle", page_hidden: "lifecycle", page_shown: "lifecycle",
   window_focused: "lifecycle", window_blurred: "lifecycle", execution_gap_observed: "lifecycle", foreground_reconciliation_started: "lifecycle",
   foreground_reconciliation_finished: "lifecycle", session_snapshot_changed: "session", peer_created: "transport", peer_retired: "transport",
+  recovery_operation_started: "recovery", recovery_operation_finished: "recovery", status_read_finished: "recovery", replacement_rendezvous: "recovery",
   peer_replacement_started: "transport", peer_replacement_finished: "transport", transport_interrupted: "transport", recovery_state_changed: "recovery",
   signalr_state_changed: "recovery", transfer_subscription_attached: "transfer", transfer_subscription_retired: "transfer", sharing_eligibility_changed: "sharing",
   sharing_click_received: "sharing", sharing_click_handler_entered: "sharing", queue_start_invoked: "queue", admission_guard_evaluated: "queue",
@@ -144,10 +152,11 @@ const phaseNames: Record<DiagnosticEventName, DiagnosticCategory> = {
   transfer_engine_disposed: "transfer", transfer_http_response: "transfer", transfer_operation_failed: "transfer", transfer_reconciled: "transfer", queue_settled: "queue", instrumentation_error: "diagnostics",
 };
 const fieldNames = new Set<keyof DiagnosticFields>([
-  "sessionState", "role", "transport", "epoch", "readinessGeneration", "peerGeneration", "connection", "ice", "signaling", "dataChannel", "signalR",
+  "sessionState", "role", "transport", "epoch", "readinessGeneration", "previousEpoch", "previousReadinessGeneration", "reannouncementCount", "peerGeneration", "connection", "ice", "signaling", "dataChannel", "signalR",
   "recoveryPurpose", "recoveryPhase", "recoveryEligible", "deadlineRemainingMs", "passiveRemainingMs", "replacementRemainingMs", "localReady",
   "authoritativeReady", "queueState", "queueCount", "queuedCount", "active", "pendingAdmission", "localPreparationEligible", "outgoingEligible",
   "httpStatus", "errorCode", "result", "reason", "elapsedMs", "executionGapMs", "progressBucket", "transferStatus", "transferKind", "direction", "operation",
+  "bindingSource", "eligibilitySource",
 ]);
 const enums: Partial<Record<keyof DiagnosticFields, readonly string[]>> = {
   sessionState: ["WaitingForPeer", "AwaitingApproval", "Connecting", "Connected", "Closed", "Expired", "Failed"],
@@ -161,14 +170,17 @@ const enums: Partial<Record<keyof DiagnosticFields, readonly string[]>> = {
   recoveryPhase: ["idle", "reconciling", "passive_recovery", "passive", "replacement", "replacement_authorized", "recovered", "exhausted", "cancelled", "terminal", "stale", "command_failed", "unknown"],
   queueState: ["Empty", "Ready", "Starting", "Running", "Paused", "Uncertain", "Finished", "Cancelled", "Invalidated", "unknown"],
   errorCode: ["network", "timeout", "unauthorized", "forbidden", "conflict", "rate_limited", "service_unavailable", "unexpected_response", "unknown"],
-  result: ["accepted", "rejected", "uncertain", "completed", "failed", "cancelled", "started", "not_started", "success", "unavailable", "unknown", "added", "duplicates_only"],
+  result: ["accepted", "rejected", "uncertain", "completed", "failed", "cancelled", "started", "not_started", "success", "unavailable", "unknown", "added", "duplicates_only", "reconnected", "waiting", "adopted", "stale", "exhausted", "passive_recovery", "replacement_authorized"],
   reason: ["session_not_connected", "permission_not_approved", "reconciliation_required", "transport_not_ready", "signalr_unavailable", "peer_not_ready",
     "transfer_contention", "queue_owned", "queue_empty", "queue_not_ready", "mutation_active", "admission_cursor_missing", "content_invalid",
     "preparation_unavailable", "no_session", "owner_changed", "deadline", "transport_interrupted", "capacity_exhausted", "receiver_rejected",
-    "http_error", "native_failure", "connection_failed", "ice_failed", "data_channel_failed", "grace_expired", "visible", "hidden", "pagehide", "pageshow", "focus", "blur", "visibility", "unknown"],
+    "http_error", "native_failure", "connection_failed", "ice_failed", "data_channel_failed", "grace_expired", "visible", "hidden", "pagehide", "pageshow", "focus", "blur", "visibility",
+    "attempt_limit", "ticket_budget", "cooldown", "rate_limited", "unauthorized", "terminal", "malformed", "stale_revision", "ambiguous_ticket", "service_unavailable", "owner_changed", "connection_failed", "cancelled", "invalid_owner", "deadline", "backend_exhausted", "stale", "command_failed", "unknown"],
   transferStatus: ["Requested", "Accepted", "Transferring", "Verifying", "Completed", "Rejected", "Cancelled", "Failed", "unknown"],
   transferKind: ["File", "Text", "Link"], direction: ["sender", "receiver"],
-  operation: ["admission", "read", "decision", "start", "progress", "verifying", "outcome", "cancel", "current"],
+  operation: ["admission", "read", "decision", "start", "progress", "verifying", "outcome", "cancel", "current", "transport_recovery", "signalr_recovery", "ticket", "reconcile", "rendezvous",
+    "startSignalROnly", "startTransport", "requestReplacementNegotiation", "transportLost", "participantReady"],
+  bindingSource: ["previous_peer", "authoritative", "peerless"], eligibilitySource: ["fresh", "cached"],
 };
 
 let enabled = false;
@@ -215,11 +227,13 @@ function sanitizeField(key: string, value: unknown): unknown {
   const field = key as keyof DiagnosticFields;
   if (["recoveryEligible", "localReady", "authoritativeReady", "active", "pendingAdmission", "localPreparationEligible", "outgoingEligible"].includes(key))
     return typeof value === "boolean" ? value : undefined;
-  if (["epoch", "readinessGeneration"].includes(key)) return typeof value === "string" && /^(0|[1-9][0-9]{0,15})$/u.test(value) ? value : undefined;
-  if (field === "peerGeneration" || field === "httpStatus" || field === "progressBucket") {
+  if (["epoch", "readinessGeneration", "previousEpoch", "previousReadinessGeneration"].includes(key))
+    return typeof value === "string" && /^(0|[1-9][0-9]{0,15})$/u.test(value) ? value : undefined;
+  if (field === "peerGeneration" || field === "httpStatus" || field === "progressBucket" || field === "reannouncementCount") {
     if (typeof value !== "number" || !Number.isSafeInteger(value)) return undefined;
     if (field === "httpStatus") return value >= 100 && value <= 599 ? value : undefined;
     if (field === "progressBucket") return [0, 25, 50, 75, 100].includes(value) ? value : undefined;
+    if (field === "reannouncementCount") return value >= 0 && value <= 3 ? value : undefined;
     return value >= 0 ? value : undefined;
   }
   if (["queueCount", "queuedCount", "deadlineRemainingMs", "passiveRemainingMs", "replacementRemainingMs", "elapsedMs", "executionGapMs"].includes(key))

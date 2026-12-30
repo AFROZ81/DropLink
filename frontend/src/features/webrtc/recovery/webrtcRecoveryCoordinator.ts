@@ -13,7 +13,11 @@ export type WebRtcPeerlessRecoveryResult =
 
 export interface WebRtcRecoveryIdentity { sessionId: string; sessionGeneration: number; peerGeneration: number; epoch: string; readinessGeneration: string; }
 /** Logical-session-only ownership. It deliberately contains no peer generation or native-resource identity. */
-export interface WebRtcPeerlessRecoveryIdentity { sessionId: string; sessionGeneration: number; epoch: string; readinessGeneration: string; nextPeerGeneration: number; }
+export interface WebRtcPeerlessRecoveryIdentity {
+  sessionId: string; sessionGeneration: number; epoch: string; readinessGeneration: string; nextPeerGeneration: number;
+  /** Last binding held by a native peer, retained separately from the latest authoritative counters. */
+  previousPeerBinding?: { epoch: string; readinessGeneration: string } | null;
+}
 export interface WebRtcRecoveryDependencies {
   isSessionOwnerCurrent(identity: WebRtcRecoveryIdentity): boolean;
   isPeerOwnerCurrent(identity: WebRtcRecoveryIdentity): boolean;
@@ -77,9 +81,10 @@ export class WebRtcRecoveryCoordinator {
     authorization: Extract<WebRtcPeerlessRecoveryResult, { kind: "replacement_authorized" }>, deps: WebRtcRecoveryDependencies): boolean {
     const now = (deps.now ?? Date.now)();
     const adoptionKey = `${owner.sessionId}:${owner.sessionGeneration}:${authorization.cycle.cycleId}`;
+    const previousBinding = owner.previousPeerBinding;
     if (this.peerlessAdoptions.has(adoptionKey) || !samePeerlessIdentity(owner, authorization.owner) || next.sessionId !== owner.sessionId || next.sessionGeneration !== owner.sessionGeneration ||
-        next.peerGeneration < owner.nextPeerGeneration || !this.isCounterAdvanced(next.epoch, owner.epoch) ||
-        !this.isCounterAdvanced(next.readinessGeneration, owner.readinessGeneration) || next.epoch !== authorization.transport.negotiationEpoch ||
+        next.peerGeneration < owner.nextPeerGeneration || !previousBinding || !this.isCounterAdvanced(next.epoch, previousBinding.epoch) ||
+        !this.isCounterAdvanced(next.readinessGeneration, previousBinding.readinessGeneration) || next.epoch !== authorization.transport.negotiationEpoch ||
         next.readinessGeneration !== authorization.transport.readinessGeneration || authorization.cycle.status !== "Active" ||
         authorization.cycle.purpose !== "Transport" || !authorization.cycle.replacementUsed ||
         authorization.cycle.authorizedNegotiationInitiator !== "Creator" || authorization.transport.status !== "Negotiating" ||
@@ -116,6 +121,20 @@ export class WebRtcRecoveryCoordinator {
       }
       let transport = status.transport;
       let cycle = status.recovery;
+      // The provider can rebase its logical identity from this same fresh snapshot
+      // before calling us. In that case the authorized counters already equal the
+      // identity, so detect a replacement against the separately retained native
+      // binding before the ordinary counter-mismatch path below.
+      const previousBinding = identity.previousPeerBinding;
+      if (cycle?.status === "Active" && cycle.purpose === "Transport" && cycle.replacementUsed &&
+          transport.status === "Negotiating" && transport.negotiationEpoch === identity.epoch &&
+          transport.readinessGeneration === identity.readinessGeneration && previousBinding &&
+          this.isCounterAdvanced(transport.negotiationEpoch, previousBinding.epoch) &&
+          this.isCounterAdvanced(transport.readinessGeneration, previousBinding.readinessGeneration) &&
+          cycle.authorizedNegotiationInitiator === "Creator" && cycle.replacementDeadlineAt &&
+          now() < Date.parse(cycle.replacementDeadlineAt) && now() < Date.parse(cycle.deadlineAt)) {
+        return { kind: "replacement_authorized", owner: identity, revision: status.revision, cycle, transport };
+      }
       if (transport.negotiationEpoch !== identity.epoch || transport.readinessGeneration !== identity.readinessGeneration) {
         if (cycle?.status === "Active" && cycle.purpose === "Transport" && cycle.replacementUsed && transport.status === "Negotiating" &&
             this.isCounterAdvanced(transport.negotiationEpoch, identity.epoch) && this.isCounterAdvanced(transport.readinessGeneration, identity.readinessGeneration) &&
@@ -514,7 +533,8 @@ function sameIdentity(a: WebRtcRecoveryIdentity, b: WebRtcRecoveryIdentity): boo
 }
 function samePeerlessIdentity(a: WebRtcRecoveryIdentity | WebRtcPeerlessRecoveryIdentity, b: WebRtcPeerlessRecoveryIdentity): boolean {
   return !('peerGeneration' in a) && a.sessionId === b.sessionId && a.sessionGeneration === b.sessionGeneration && a.epoch === b.epoch &&
-    a.readinessGeneration === b.readinessGeneration && a.nextPeerGeneration === b.nextPeerGeneration;
+    a.readinessGeneration === b.readinessGeneration && a.nextPeerGeneration === b.nextPeerGeneration &&
+    a.previousPeerBinding?.epoch === b.previousPeerBinding?.epoch && a.previousPeerBinding?.readinessGeneration === b.previousPeerBinding?.readinessGeneration;
 }
 function identityKey(identity: WebRtcRecoveryIdentity): string {
   return `${identity.sessionId}:${identity.sessionGeneration}:${identity.peerGeneration}:${identity.epoch}:${identity.readinessGeneration}`;

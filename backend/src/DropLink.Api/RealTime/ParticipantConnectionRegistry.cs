@@ -106,15 +106,24 @@ public sealed class ParticipantConnectionRegistry
             var senderKey = new ParticipantKey(sessionId, participantId);
             var counterpartKey = new ParticipantKey(sessionId, counterpartParticipantId);
             if (!_byConnection.TryGetValue(connectionId, out var registeredKey) || registeredKey != senderKey ||
-                !_byParticipant.TryGetValue(senderKey, out var sender) || sender.ConnectionId != connectionId || sender.Revoked.IsCancellationRequested ||
-                !_byParticipant.TryGetValue(counterpartKey, out var counterpart) || counterpart.Revoked.IsCancellationRequested)
+                !_byParticipant.TryGetValue(senderKey, out var sender) || sender.ConnectionId != connectionId || sender.Revoked.IsCancellationRequested)
                 return new(false, false, null, null);
+
+            var hasCounterpart = _byParticipant.TryGetValue(counterpartKey, out var counterpart) && !counterpart.Revoked.IsCancellationRequested &&
+                _byConnection.TryGetValue(counterpart.ConnectionId, out var registeredCounterpartKey) && registeredCounterpartKey == counterpartKey;
 
             var senderBasis = sender.ReplacementReadiness is { } prior && prior.CycleId == cycleId &&
                 prior.NegotiationEpoch == negotiationEpoch && prior.ReadinessGeneration == readinessGeneration ? prior : null;
             if ((role == ParticipantRole.Creator && negotiationId is null) || (role == ParticipantRole.Joiner && negotiationId is not null) ||
                 (senderBasis?.NegotiationId is { } existingId && negotiationId is { } requestedId && existingId != requestedId))
                 return new(false, false, null, null);
+
+            if (!hasCounterpart || counterpart is null)
+            {
+                var pendingNegotiationId = role == ParticipantRole.Creator ? negotiationId : senderBasis?.NegotiationId;
+                sender.ReplacementReadiness = new ReplacementPeerReadiness(cycleId, negotiationEpoch, readinessGeneration, pendingNegotiationId);
+                return new(true, false, null, pendingNegotiationId);
+            }
 
             var counterpartBasis = counterpart.ReplacementReadiness is { } counterpartPrior && counterpartPrior.CycleId == cycleId &&
                 counterpartPrior.NegotiationEpoch == negotiationEpoch && counterpartPrior.ReadinessGeneration == readinessGeneration
