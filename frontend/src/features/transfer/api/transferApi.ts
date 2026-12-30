@@ -2,7 +2,7 @@ import { SESSION_REQUEST_TIMEOUT_MS, parseRetryAfter } from "../../session/api/s
 import { isSessionApiErrorCode, SessionApiError } from "../../session/api/sessionApiErrors";
 import { parseTransferMutation, parseTransferReconciliation, transportCounterToWireNumber, type CreateTransferRequest, type TransferDecisionRequest, type BoundTransferOperationRequest, type TransferOperationRequest, type TransferOutcomeRequest, type TransferProgressRequest, type TransferReconciliation, type TransferMutationResult } from "../model/transferContracts";
 
-export interface TransferRequestOptions { signal?: AbortSignal; }
+export interface TransferRequestOptions { signal?: AbortSignal; onResponseStatus?(status: number): void; }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const transferApi = {
@@ -77,6 +77,7 @@ async function request(url: string, method: string, credential: string, body: ob
     const response = await fetch(url, { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal,
       headers: { Authorization: `Bearer ${credential}`, ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}) });
+    try { options?.onResponseStatus?.(response.status); } catch { /* Optional observers cannot affect requests. */ }
     if (!response.ok) throw await httpError(response);
     if (expectedStatuses && !expectedStatuses.includes(response.status)) throw new SessionApiError("unexpected_response", response.status);
     try { return await response.json() as unknown; } catch { throw new SessionApiError("unexpected_response", response.status); }

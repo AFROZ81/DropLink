@@ -1,6 +1,7 @@
 import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { FILE_QUEUE_LIMITS, type FileQueueAddResult, type FileQueueBinding, type FileQueueItemSnapshot, type FileQueueSnapshot } from "../model/fileQueueState";
 import { droppedFiles, fileDropFailureMessage } from "./fileDrop";
+import { createDiagnosticFlow, recordDiagnosticEvent } from "../../diagnostics/runtimeDiagnostics";
 
 interface FileQueuePanelProps {
   snapshot: FileQueueSnapshot;
@@ -27,6 +28,8 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
   beginSelection, disabled, preparationDisabled, activeTransferStatus }: FileQueuePanelProps) {
   const input = useRef<HTMLInputElement>(null);
   const pickerOwner = useRef<FileQueueBinding | null>(null);
+  const pickerStartedAt = useRef<number | null>(null);
+  const pickerDiagnosticFlow = useRef<number | null>(null);
   const dragDepth = useRef(0);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,8 +38,10 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
   const canAdd = !preparationDisabled && canStage;
   const visibleFeedback = feedback && snapshot.status !== "Empty" && snapshot.status !== "Invalidated" ? feedback : null;
 
-  const processFiles = (files: readonly File[], expectedOwner: FileQueueBinding | null) => {
+  const processFiles = (files: readonly File[], expectedOwner: FileQueueBinding | null, flow: number | null = null) => {
     const result = addFiles(files, expectedOwner);
+    recordDiagnosticEvent("file_queue_add_result", { result: result.kind === "added" ? "added" : result.kind === "duplicates-only" ? "duplicates_only" : "rejected",
+      queueCount: files.length }, flow);
     if (result.kind === "added") {
       setError(null);
       setFeedback({ title: "Files added", message: addedFilesMessage(result.itemIds.length, result.skippedDuplicates) });
@@ -51,9 +56,14 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
   const handleSelection = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
     const expectedOwner = pickerOwner.current;
+    const flow = pickerDiagnosticFlow.current;
+    const elapsedMs = pickerStartedAt.current === null ? null : Math.max(0, Math.trunc(safePerformanceNow() - pickerStartedAt.current));
     pickerOwner.current = null;
+    pickerStartedAt.current = null;
+    pickerDiagnosticFlow.current = null;
+    recordDiagnosticEvent("picker_result", { queueCount: files.length, elapsedMs, result: files.length > 0 ? "accepted" : "not_started" }, flow);
     setFeedback(null);
-    if (files.length > 0) processFiles(files, expectedOwner);
+    if (files.length > 0) processFiles(files, expectedOwner, flow);
     event.currentTarget.value = "";
   };
   const isFileDrag = (event: DragEvent<HTMLDivElement>) => event.dataTransfer.types.includes("Files") ||
@@ -83,9 +93,11 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
     if (!canAdd) return;
     const expectedOwner = beginSelection();
     if (!expectedOwner) return;
+    const flow = createDiagnosticFlow();
+    recordDiagnosticEvent("file_drop_received", { queueCount: event.dataTransfer.files.length }, flow);
     const result = droppedFiles(event.dataTransfer.items, event.dataTransfer.files);
     if (result.failure) { setFeedback(null); setError(fileDropFailureMessage(result.failure)); return; }
-    if (result.files) processFiles(result.files, expectedOwner);
+    if (result.files) processFiles(result.files, expectedOwner, flow);
   };
 
   const canClear = (snapshot.status === "Finished" || snapshot.status === "Cancelled" || snapshot.status === "Paused" && snapshot.queuedCount === 0) &&
@@ -123,7 +135,12 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
       <p id="transfer-file-help" className="text-sm text-[var(--muted)]">Choose several files or drop them here. Selection does not start sharing.</p>
       <label htmlFor="transfer-files">Choose files</label>
       <input ref={input} id="transfer-files" type="file" multiple aria-describedby={`transfer-file-help${error ? " transfer-file-error" : ""}`}
-        disabled={!canAdd} onClick={() => { pickerOwner.current = beginSelection(); }} onChange={handleSelection} className="block w-full text-sm" />
+        disabled={!canAdd} onClick={() => {
+          pickerOwner.current = beginSelection();
+          pickerStartedAt.current = safePerformanceNow();
+          pickerDiagnosticFlow.current = createDiagnosticFlow();
+          recordDiagnosticEvent("picker_opened", { result: "started" }, pickerDiagnosticFlow.current);
+        }} onChange={handleSelection} className="block w-full text-sm" />
       <p className="dl-queue-limits">Up to {FILE_QUEUE_LIMITS.maxItems} files · {formatSize(FILE_QUEUE_LIMITS.maxAggregateBytes)} combined · {formatSize(FILE_QUEUE_LIMITS.maxFileBytes)} each.</p>
       <p className="dl-queue-limits">Each file needs separate receiver approval. Receiver storage limits may be lower than this selection limit.</p>
       {error ? <p id="transfer-file-error" role="alert">{error}</p> : null}
@@ -144,7 +161,15 @@ export function FileQueuePanel({ snapshot, addFiles, remove, start, continueQueu
 
     <div className="dl-queue-actions">
       {snapshot.status === "Ready" ? <button type="button" className="dl-button dl-button--primary" disabled={disabled || snapshot.queuedCount === 0}
-        onClick={() => { setFeedback(null); void start(); }}>Start sharing</button> : null}
+        onClick={() => {
+          const flow = createDiagnosticFlow();
+          recordDiagnosticEvent("sharing_click_received", { result: "accepted" }, flow);
+          recordDiagnosticEvent("sharing_click_handler_entered", { result: "started" }, flow);
+          recordDiagnosticEvent("queue_start_invoked", { queueState: snapshot.status, queuedCount: snapshot.queuedCount }, flow);
+          setFeedback(null);
+          void start().then((started) => recordDiagnosticEvent("admission_result", { result: started ? "started" : "not_started" }, flow),
+            () => recordDiagnosticEvent("admission_result", { result: "failed", errorCode: "unknown" }, flow));
+        }}>Start sharing</button> : null}
       {snapshot.status === "Starting" ? <span className="dl-queue-action-note">Starting the next file request…</span> : null}
       {snapshot.status === "Paused" && snapshot.queuedCount > 0 && snapshot.activeItemId === null && snapshot.pendingAdmissionItemId === null ? <button type="button" className="dl-button dl-button--primary" disabled={disabled}
         onClick={() => { setFeedback(null); void continueQueue(); }}>Continue sharing</button> : null}
@@ -243,3 +268,5 @@ function formatSize(bytes: number): string {
   if (bytes >= 1_024) return `${(bytes / 1_024).toFixed(1)} KiB`;
   return `${bytes.toLocaleString()} bytes`;
 }
+
+function safePerformanceNow(): number { try { return typeof performance !== "undefined" ? performance.now() : 0; } catch { return 0; } }

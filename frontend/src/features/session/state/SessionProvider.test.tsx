@@ -5,6 +5,7 @@ import { SessionApiError } from "../api/sessionApiErrors";
 import type { SessionRealtimeNotification, SessionSignalingEvent } from "../realtime/sessionRealtimeContracts";
 import { useSession } from "./useSession";
 import { SessionProvider } from "./SessionProvider";
+import { configureRuntimeDiagnostics, exportDiagnosticReport, getDiagnosticView } from "../../diagnostics/runtimeDiagnostics";
 
 const realtimeMock = vi.hoisted(() => ({
   start: vi.fn<(options: unknown) => Promise<unknown>>(),
@@ -131,7 +132,7 @@ beforeEach(() => {
   realtimeMock.sendAnswer.mockReset().mockResolvedValue({ kind: "accepted" });
   realtimeMock.sendIceCandidate.mockReset().mockResolvedValue({ kind: "accepted" });
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); vi.restoreAllMocks(); configureRuntimeDiagnostics(false); });
 
 interface RealtimeOptionsForTest {
   sessionId: string;
@@ -311,6 +312,7 @@ describe("SessionProvider", () => {
   });
 
   it("routes an established interruption through one passive recovery workflow and requires authoritative bilateral Ready", async () => {
+    configureRuntimeDiagnostics(true);
     const cycleId = "77777777-7777-4777-8777-777777777777";
     const startedAt = Date.now();
     const cycle = { cycleId, purpose: "Transport", status: "Active", startedAt: new Date(startedAt).toISOString(),
@@ -368,6 +370,15 @@ describe("SessionProvider", () => {
     authoritative = status({ status: "Connected", revision: 4, transport: { status: "Ready", negotiationEpoch: "1", readinessGeneration: "1", participantReady: true } });
     act(() => realtime.onNotification({ event: "SessionStateChanged", sessionId, state: "Connected", revision: 4 }));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    act(() => { window.dispatchEvent(new Event("blur")); window.dispatchEvent(new Event("pagehide")); });
+    expect(getDiagnosticView().events.some((event) => event.name === "window_blurred")).toBe(true);
+    expect(getDiagnosticView().events.some((event) => event.name === "page_hidden")).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/close"))).toBe(false);
+    expect(recoveryStarts).toBe(0);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    await waitFor(() => expect(getDiagnosticView().events.some((event) => event.name === "foreground_reconciliation_finished")).toBe(true));
+    expect(getDiagnosticView().events.some((event) => event.name === "page_shown")).toBe(true);
+    expect(recoveryStarts).toBe(0);
 
     act(() => { webRtcMock.activateReadiness[0]?.(false); webRtcMock.interrupt[0]?.("connection_failed"); webRtcMock.interrupt[0]?.("grace_expired"); });
     await waitFor(() => expect(lossReports).toBe(1));
@@ -380,6 +391,10 @@ describe("SessionProvider", () => {
     act(() => webRtcMock.activateReadiness[0]?.(true));
     await waitFor(() => expect(readinessReports).toBe(1));
     await waitFor(() => expect(result.current.state.webRtc).toBe("connected"));
+    expect(getDiagnosticView().events.some((event) => event.name === "transport_interrupted")).toBe(true);
+    expect(getDiagnosticView().events.some((event) => event.name === "recovery_state_changed")).toBe(true);
+    expect(exportDiagnosticReport()).not.toContain(sessionId);
+    expect(exportDiagnosticReport()).not.toContain(participantId);
     expect((webRtcMock.controllers[0] as { acknowledgeAuthoritativeRecovery: ReturnType<typeof vi.fn> }).acknowledgeAuthoritativeRecovery)
       .toHaveBeenCalledWith("1", "2");
     expect((webRtcMock.controllers[0] as { dispose: ReturnType<typeof vi.fn> }).dispose).not.toHaveBeenCalled();

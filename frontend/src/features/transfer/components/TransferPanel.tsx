@@ -1,16 +1,17 @@
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { TransferSnapshot } from "../model/transferContracts";
 import { validateLinkContent, validateTextContent } from "../model/contentValidation";
 import type { TransferState } from "../model/transferState";
 import { useSession } from "../../session/state/useSession";
 import { FileQueuePanel } from "./FileQueuePanel";
 import { inspectBrowserCapabilities } from "../../webrtc/model/browserCapabilities";
+import { createDiagnosticFlow, explainSharingEligibility, isRuntimeDiagnosticsEnabled, publishDiagnosticEligibility, recordDiagnosticEvent } from "../../diagnostics/runtimeDiagnostics";
 
 export function TransferPanel() {
   const { state, transferState, completedFileOwner, fileQueue, addFilesToQueue, removeQueuedFile, startFileQueue, continueFileQueue,
     cancelRemainingFiles, discardFileQueue, clearFileQueue, reconcileFileQueue, selectTransferText, requestTransfer,
     acceptTransfer, rejectTransfer, cancelTransfer, refreshTransfer, outgoingSharingAvailable = false, localPreparationAvailable = false,
-    beginFileSelection } = useSession();
+    beginFileSelection, getDiagnosticSnapshot } = useSession();
   useSyncExternalStore(completedFileOwner?.subscribe ?? noopSubscribe, completedFileOwner?.getSnapshot ?? noCompletedFile, completedFileOwner?.getSnapshot ?? noCompletedFile);
   const [now, setNow] = useState(() => Date.now());
   const [mode, setMode] = useState<"File" | "Text" | "Link">("File");
@@ -33,14 +34,39 @@ export function TransferPanel() {
     return () => window.clearInterval(timer);
   }, [incoming, remaining, refreshTransfer]);
 
+  const terminal = !!transfer && ["Completed", "Rejected", "Cancelled", "Failed"].includes(transfer.status);
+  const busy = transferState?.mutation !== undefined && transferState.mutation !== "none";
+  const queueSnapshot = fileQueue;
+  const queueOwned = !!queueSnapshot && queueSnapshot.status !== "Empty" && queueSnapshot.status !== "Invalidated";
+  const diagnosticSnapshot = (() => {
+    if (!isRuntimeDiagnosticsEnabled()) return null;
+    try { return getDiagnosticSnapshot?.() ?? null; } catch { return null; }
+  })();
+  const diagnosticEligibility = explainSharingEligibility({ sessionState: session?.status ?? null, approved: session?.permission === "Approved",
+    reconciliationRequired: session?.reconciliationRequired ?? false, transportReady: session?.transport?.status === "Ready",
+    signalRReady: state.signalR === "transport_connected", peerReady: state.webRtc === "connected" && diagnosticSnapshot?.localReady === true, localPreparationEligible: localPreparationAvailable,
+    mutationActive: busy, activeTransfer: !!transfer && !terminal, queueOwned, queueState: queueSnapshot?.status ?? null,
+    queueCount: queueSnapshot?.itemCount ?? 0, queuedCount: queueSnapshot?.queuedCount ?? 0,
+    pendingAdmission: queueSnapshot?.pendingAdmissionItemId !== null && queueSnapshot?.pendingAdmissionItemId !== undefined,
+    admissionCursorReady: typeof transferState?.admissionSequence === "number" && typeof transferState.sessionRevision === "number",
+    contentValid: mode === "File" || (mode === "Text" ? validateTextContent(draft).valid : validateLinkContent(draft).valid), action: mode.toLowerCase() as "file" | "text" | "link" });
+  const lastEligibility = useRef("");
+  useEffect(() => {
+    publishDiagnosticEligibility(diagnosticEligibility);
+    const key = JSON.stringify(diagnosticEligibility);
+    if (key === lastEligibility.current) return;
+    lastEligibility.current = key;
+    recordDiagnosticEvent("sharing_eligibility_changed", { outgoingEligible: diagnosticEligibility.outgoingEligible,
+      localPreparationEligible: diagnosticEligibility.localPreparationEligible, queueState: diagnosticEligibility.queueState,
+      queueCount: diagnosticEligibility.queueCount, queuedCount: diagnosticEligibility.queuedCount,
+      active: diagnosticEligibility.active, pendingAdmission: diagnosticEligibility.pendingAdmission,
+      reason: diagnosticEligibility.reasons[0] ?? "unknown" });
+  }, [diagnosticEligibility]);
+
   if (!session || (session.status !== "Connecting" && session.status !== "Connected") || session.permission !== "Approved") return null;
 
   const validation = mode === "Text" ? validateTextContent(draft) : mode === "Link" ? validateLinkContent(draft) : null;
-  const busy = transferState?.mutation !== undefined && transferState.mutation !== "none";
   const cancellationPending = transferState?.mutation === "cancel";
-  const terminal = transfer && ["Completed", "Rejected", "Cancelled", "Failed"].includes(transfer.status);
-  const queueSnapshot = fileQueue;
-  const queueOwned = !!queueSnapshot && queueSnapshot.status !== "Empty" && queueSnapshot.status !== "Invalidated";
   const showFileQueue = !!queueSnapshot && queueSnapshot.status !== "Invalidated" && mode === "File";
   const canRequestTransfer = (!transfer || terminal) && outgoingSharingAvailable;
   const connectionMessage = state.session?.recovery?.status === "Exhausted" || state.signalR === "recovery_exhausted"
@@ -76,7 +102,18 @@ export function TransferPanel() {
         </> : null}
         {mode !== "File" ? <>
         {!canRequestTransfer ? <p className="text-sm text-amber-800">The transfer request is unavailable until the current connection is ready and any active file batch or transfer is settled.</p> : null}
-        <button type="button" onClick={() => { if (!canRequestTransfer || !selectTransferText?.(mode, draft)) return; void requestTransfer?.(); }} disabled={!canRequestTransfer || validation?.valid !== true || !transferState?.localTransportReady || busy || queueOwned ||
+        <button type="button" onClick={() => {
+          const flow = createDiagnosticFlow();
+          recordDiagnosticEvent("sharing_click_received", { result: "accepted" }, flow);
+          recordDiagnosticEvent("sharing_click_handler_entered", { result: "started" }, flow);
+          if (!canRequestTransfer || !selectTransferText?.(mode, draft)) {
+            recordDiagnosticEvent("admission_guard_evaluated", { result: "not_started", reason: canRequestTransfer ? "preparation_unavailable" : "session_not_connected" }, flow);
+            return;
+          }
+          recordDiagnosticEvent("admission_request_started", { transferKind: mode }, flow);
+          void requestTransfer?.().then((accepted) => recordDiagnosticEvent("admission_result", { result: accepted ? "accepted" : "rejected" }, flow),
+            () => recordDiagnosticEvent("admission_result", { result: "failed", errorCode: "unknown" }, flow));
+        }} disabled={!canRequestTransfer || validation?.valid !== true || !transferState?.localTransportReady || busy || queueOwned ||
           transferState?.admissionSequence === null || transferState?.sessionRevision === null}
           className="w-full rounded-lg bg-blue-700 px-4 py-3 font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50">{busy && transferState?.mutation === "admission" ? "Requesting…" : "Request transfer"}</button>
         </> : null}

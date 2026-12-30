@@ -186,6 +186,12 @@ export class WebRtcSessionController {
   get identity(): Readonly<WebRtcSessionIdentity> { return this.identityValue; }
   get status(): WebRtcLocalStatus { return this.statusValue; }
   get dataChannelStatus(): WebRtcDataChannelStatus { return this.dataChannelStatusValue; }
+
+  /** Read-only native state projection for opt-in local diagnostics. Contains no negotiation or participant identifiers. */
+  getDiagnosticStatus(): { connection: string; ice: string; signaling: string; dataChannel: string; localReady: boolean } {
+    return { connection: this.connection.connectionState, ice: this.connection.iceConnectionState, signaling: this.connection.signalingState,
+      dataChannel: this.dataChannel?.readyState ?? this.dataChannelStatusValue, localReady: this.isLocallyReady };
+  }
   get isLocallyReady(): boolean { return this.localReady && this.isCurrent(); }
   get budget(): WebRtcNegotiationBudget { return this.budgetValue; }
   get isDisposed(): boolean { return this.disposed; }

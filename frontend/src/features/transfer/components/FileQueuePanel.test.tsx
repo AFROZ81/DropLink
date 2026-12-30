@@ -1,7 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import type { FileQueueSnapshot } from "../model/fileQueueState";
 import { FileQueuePanel } from "./FileQueuePanel";
+import { configureRuntimeDiagnostics, exportDiagnosticReport } from "../../diagnostics/runtimeDiagnostics";
+
+afterEach(() => configureRuntimeDiagnostics(false));
 
 const item = (id: string, fileName: string, status: "Queued" | "Active" | "Completed" | "Rejected" | "Cancelled" | "Failed" | "Skipped" = "Queued") =>
   ({ id, fileName, size: 1_048_576, mimeHint: null, status });
@@ -22,6 +25,23 @@ function renderQueue(snapshot: FileQueueSnapshot, overrides: Record<string, unkn
 function selectionFeedback() { return screen.getByRole("status", { name: "File selection feedback" }); }
 
 describe("FileQueuePanel", () => {
+  it("records picker timing and aggregate selection while excluding the selected filename", () => {
+    configureRuntimeDiagnostics(true);
+    const fileName = "private-local-file-name.txt";
+    renderQueue(queue({ status: "Ready" }));
+    const picker = screen.getByLabelText("Choose files");
+    fireEvent.click(picker);
+    fireEvent.change(picker, { target: { files: [new File(["synthetic"], fileName)] } });
+    const report = exportDiagnosticReport();
+    expect(report).toContain("picker_opened");
+    expect(report).toContain("picker_result");
+    expect(report).toContain("elapsedMs");
+    expect(report).toContain("queueCount");
+    expect(report).not.toContain(fileName);
+    expect(report).not.toContain("synthetic");
+    expect(report).not.toContain('"sessionId"');
+  });
+
   it("visibly renders duplicate-only feedback for sighted users", () => {
     const ready = queue({ status: "Ready", items: [item("existing", "same.bin")], itemCount: 1, queuedCount: 1, totalDeclaredBytes: 1_048_576 });
     renderQueue(ready, { addFiles: vi.fn(() => ({ kind: "duplicates-only" as const, skippedDuplicates: 1 })) });

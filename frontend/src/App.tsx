@@ -15,8 +15,11 @@ import { ThemeSelector } from "./features/theme/ThemeSelector";
 import { DropLinkBrand } from "./shared/branding/DropLinkBrand";
 import { NetworkHint } from "./shared/ui/NetworkHint";
 import { PairingFragmentConsumer } from "./features/session/pairing/pairingUrl";
+import { RuntimeDiagnosticsPanel } from "./features/diagnostics/RuntimeDiagnosticsPanel";
+import { configureRuntimeDiagnosticsFromSearch } from "./features/diagnostics/runtimeDiagnostics";
 
 const pairingFragmentConsumer = new PairingFragmentConsumer();
+if (typeof window !== "undefined") configureRuntimeDiagnosticsFromSearch(window.location.search);
 
 function SessionExperience() {
   const { state, completedFileOwner, retryConnection } = useSession();
@@ -53,6 +56,7 @@ function SessionExperience() {
       {session !== null && !creatorWaiting && !joinerWaiting && !creatorApproval ? <SessionStatusPanel state={state} onRetryConnection={retryConnection} /> : null}
       {(session?.status === "Connecting" || session?.status === "Connected") && session.permission === "Approved" ? <TransferPanel /> : null}
       {completedFileOwner ? <CompletedFilePanel owner={completedFileOwner} /> : null}
+      <RuntimeDiagnosticsPanel />
     </>
   );
 }

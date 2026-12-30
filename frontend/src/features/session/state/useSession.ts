@@ -4,6 +4,7 @@ import type { TransferState } from "../../transfer/model/transferState";
 import type { IceCandidateRequest, SdpAnswerRequest, SdpOfferRequest, SessionSignalingEvent, SignalingInvocationOutcome } from "../realtime/sessionRealtimeContracts";
 import type { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
 import type { FileQueueAddResult, FileQueueBinding, FileQueueSnapshot } from "../../transfer/model/fileQueueState";
+import type { DiagnosticSnapshot } from "../../diagnostics/runtimeDiagnostics";
 
 export type SessionSignalingHandoffFailure =
   | "early_offer_expired"
@@ -52,6 +53,7 @@ export interface SessionContextValue {
   retryConnection?(): Promise<boolean>;
   outgoingSharingAvailable?: boolean;
   localPreparationAvailable?: boolean;
+  getDiagnosticSnapshot?(): DiagnosticSnapshot;
   /** Optional only to keep isolated component hook mocks minimal; SessionProvider always supplies these. */
   subscribeSignaling?(consumer: SessionSignalingConsumer): () => void;
   sendSignalingOffer?(request: SdpOfferRequest, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<SignalingInvocationOutcome>;

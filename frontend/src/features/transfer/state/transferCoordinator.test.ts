@@ -8,6 +8,7 @@ import { CompletedFileOwner } from "../engine/completedFileOwner";
 import { decodeDataChannelMessage } from "../protocol/protocolValidation";
 import type { TransferControlMessage } from "../protocol/transferControlMessages";
 import type { FileQueueBinding } from "../model/fileQueueState";
+import { configureRuntimeDiagnostics, exportDiagnosticReport, getDiagnosticView } from "../../diagnostics/runtimeDiagnostics";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const transferId = "22222222-2222-4222-8222-222222222222";
@@ -26,10 +27,11 @@ function retainSynthetic(owner: CompletedFileOwner, transferId: string, fileName
   const token = owner.reserve(sessionId, transferId, 1, fileName);
   if (!token || !owner.retainReserved(token, { blob: new Blob(["x"]), fileName, size: 1, chunkCount: 1 })) throw new Error("could not retain synthetic file");
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); configureRuntimeDiagnostics(false); });
 
 describe("TransferCoordinator", () => {
   it("moves its sole message subscription to the current DataChannel when peer ownership changes", async () => {
+    configureRuntimeDiagnostics(true);
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId, credential: "private" });
     let peerGeneration = 1;
     const makePort = () => {
@@ -85,12 +87,15 @@ describe("TransferCoordinator", () => {
     expect(currentPort.listeners.size).toBe(1);
     coordinator.dispose();
     expect(currentPort.listeners.size).toBe(0);
+    expect(getDiagnosticView().events.filter((event) => event.name === "transfer_subscription_attached")).toHaveLength(3);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it.each([
     { role: "Creator" as const, kind: "File" as const }, { role: "Creator" as const, kind: "Text" as const }, { role: "Creator" as const, kind: "Link" as const },
     { role: "Joiner" as const, kind: "File" as const }, { role: "Joiner" as const, kind: "Text" as const }, { role: "Joiner" as const, kind: "Link" as const },
   ])("uses the replacement DataChannel for a freshly consented $kind transfer from the $role", async ({ role, kind }) => {
+    configureRuntimeDiagnostics(true);
     const actorId = role === "Creator" ? participantId : otherId;
     const receiverId = role === "Creator" ? otherId : participantId;
     const owner = new SessionCredentialOwner(); owner.set({ sessionId, participantId: actorId, credential: "private" });
@@ -162,6 +167,15 @@ describe("TransferCoordinator", () => {
     if (kind === "File") expect(coordinator.selectFile(file)).toBe(true);
     else expect(coordinator.selectText(kind, value as string)).toBe(true);
     expect(await coordinator.requestTransfer()).toBe(true);
+    const report = exportDiagnosticReport();
+    expect(report).toContain("transfer_requested");
+    expect(report).toContain("transfer_http_response");
+    expect(report).not.toContain(sessionId);
+    expect(report).not.toContain(actorId);
+    expect(report).not.toContain(queuedTransferId);
+    expect(report).not.toContain("replacement.bin");
+    expect(report).not.toContain("replacement text");
+    expect(report).not.toContain("https://example.test/replacement");
     expect(live).toMatchObject({ status: "Requested", negotiationEpoch: 2, readinessGeneration: 2 });
     live = { ...live!, status: "Accepted", acceptedAt: "2026-01-01T00:00:00Z", transferRevision: 2,
       sessionRevision: live!.sessionRevision + 1 };

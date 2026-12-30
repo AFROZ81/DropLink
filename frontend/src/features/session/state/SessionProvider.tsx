@@ -28,6 +28,7 @@ import { TransferCoordinator, type TransferAuthorizationCapability } from "../..
 import { CompletedFileOwner } from "../../transfer/engine/completedFileOwner";
 import { SequentialFileQueue } from "../../transfer/state/sequentialFileQueue";
 import type { FileQueueBinding } from "../../transfer/model/fileQueueState";
+import { createDiagnosticFlow, publishDiagnosticSnapshot, recordDiagnosticEvent, type DiagnosticSnapshot } from "../../diagnostics/runtimeDiagnostics";
 
 interface ActiveOperation { id: number; generation: number; kind: SessionOperation; controller: AbortController; }
 interface RealtimeWork { key: string; serial: number; controller: AbortController; promise: Promise<boolean>; }
@@ -90,6 +91,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const lastRealtimeRevision = useRef(0);
   const latestRealtimeNotification = useRef<SessionRealtimeNotification | null>(null);
   const reconciliationQueue = useRef<ReconciliationQueue>({ revision: null, force: false, running: false });
+  const foregroundDiagnosticFlow = useRef<number | null>(null);
+  const lastDiagnosticSnapshot = useRef("");
   const signalingConsumer = useRef<SignalingConsumerRegistration | null>(null);
   const earlySignalingHandoff = useRef<EarlySignalingHandoff | null>(null);
   const pendingHandoffFailure = useRef<PendingHandoffFailure | null>(null);
@@ -357,6 +360,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       if (realtimeReconciliationController.current?.signal.aborted) realtimeReconciliationController.current = null;
       queue.running = false;
+      const diagnosticFlow = foregroundDiagnosticFlow.current;
+      if (diagnosticFlow !== null) {
+        recordDiagnosticEvent("foreground_reconciliation_finished", { result: mounted.current ? "completed" : "cancelled" }, diagnosticFlow);
+        foregroundDiagnosticFlow.current = null;
+      }
     }
   }, [clearSensitiveSession, dispatch]);
 
@@ -375,15 +383,36 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (!lifecycleSessionKey) return;
     let activeListener = true;
     let wasBackgrounded = document.visibilityState !== "visible";
-    const markBackgrounded = () => { if (activeListener) wasBackgrounded = true; };
-    const reconcileForeground = () => {
+    let lastObservedAt = monotonicNow();
+    const observeExecutionGap = () => {
+      const now = monotonicNow();
+      const gap = Math.max(0, Math.trunc(now - lastObservedAt));
+      lastObservedAt = now;
+      if (gap >= 1_500) recordDiagnosticEvent("execution_gap_observed", { executionGapMs: gap, reason: "unknown" });
+    };
+    const markBackgrounded = (source: "blur" | "pagehide") => {
       if (!activeListener) return;
+      observeExecutionGap();
+      wasBackgrounded = true;
+      recordDiagnosticEvent(source === "pagehide" ? "page_hidden" : "window_blurred", { reason: source });
+    };
+    const reconcileForeground = (source: "visibility" | "pageshow" | "focus") => {
+      if (!activeListener) return;
+      observeExecutionGap();
+      if (source === "visibility") recordDiagnosticEvent("visibility_changed", { reason: document.visibilityState === "visible" ? "visible" : "hidden" });
       if (document.visibilityState !== "visible") { wasBackgrounded = true; return; }
+      if (source === "pageshow") recordDiagnosticEvent("page_shown", { reason: source });
+      if (source === "focus") recordDiagnosticEvent("window_focused", { reason: source });
       const resumedFromBackground = wasBackgrounded;
       wasBackgrounded = false;
       const current = stateRef.current;
       if (!current.session || realtimeKey(current.generation, current.session.sessionId, current.session.participantId) !== lifecycleSessionKey ||
           current.session.status !== "Connected" || current.session.permission !== "Approved") return;
+      if (resumedFromBackground) {
+        const flow = createDiagnosticFlow();
+        foregroundDiagnosticFlow.current = flow;
+        recordDiagnosticEvent("foreground_reconciliation_started", { reason: source }, flow);
+      }
       queueRealtimeReconciliation(null, true);
       realtimeClient.current?.reconcileReplacementPeerReadiness();
       if (current.signalR === "recovery_in_progress") void recoveryRunner.current(lifecycleSessionKey);
@@ -391,18 +420,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // existing retry path reconciles backend eligibility and owns all limits.
       if (resumedFromBackground) foregroundRecoveryRunner.current(lifecycleSessionKey);
     };
-    document.addEventListener("visibilitychange", reconcileForeground);
-    window.addEventListener("pageshow", reconcileForeground);
-    window.addEventListener("focus", reconcileForeground);
-    window.addEventListener("blur", markBackgrounded);
-    window.addEventListener("pagehide", markBackgrounded);
+    const visibility = () => reconcileForeground("visibility");
+    const pageshow = () => reconcileForeground("pageshow");
+    const focus = () => reconcileForeground("focus");
+    const blur = () => markBackgrounded("blur");
+    const pagehide = () => markBackgrounded("pagehide");
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pageshow", pageshow);
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", blur);
+    window.addEventListener("pagehide", pagehide);
     return () => {
       activeListener = false;
-      document.removeEventListener("visibilitychange", reconcileForeground);
-      window.removeEventListener("pageshow", reconcileForeground);
-      window.removeEventListener("focus", reconcileForeground);
-      window.removeEventListener("blur", markBackgrounded);
-      window.removeEventListener("pagehide", markBackgrounded);
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pageshow", pageshow);
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("pagehide", pagehide);
     };
   }, [lifecycleSessionKey, queueRealtimeReconciliation]);
 
@@ -1215,6 +1249,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const retireUnusablePeer = useCallback((logicalOwner: WebRtcSessionOwner, peerOwner: WebRtcOwner) => {
     if (webRtcSessionOwner.current !== logicalOwner || webRtcOwner.current !== peerOwner) return;
+    recordDiagnosticEvent("peer_retired", { peerGeneration: peerOwner.peerGeneration, epoch: peerOwner.identity.negotiationEpoch,
+      readinessGeneration: peerOwner.identity.readinessGeneration, result: "failed" });
     logicalOwner.coordinator.invalidatePeer(recoveryIdentityFor(peerOwner));
     logicalOwner.currentPeerToken = null;
     logicalOwner.pendingReadinessPeerGeneration = null;
@@ -1277,6 +1313,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       onState: (recoveryState: string, cycle?: SessionStatusResponse["recovery"]) => {
         if (!isPeerOwnerCurrent(recoveryIdentityFor(peerOwner))) return;
         if (cycle) logicalOwner.recoveryCycleId = cycle.cycleId;
+        recordDiagnosticEvent("recovery_state_changed", { recoveryPhase: recoveryState, recoveryPurpose: cycle?.purpose ?? "none",
+          recoveryEligible: cycle?.retryEligible ?? false,
+          deadlineRemainingMs: cycle ? Math.max(0, Date.parse(cycle.deadlineAt) - Date.now()) : null,
+          passiveRemainingMs: cycle ? Math.max(0, Date.parse(cycle.passiveDeadlineAt) - Date.now()) : null,
+          replacementRemainingMs: cycle?.replacementDeadlineAt ? Math.max(0, Date.parse(cycle.replacementDeadlineAt) - Date.now()) : null,
+          epoch: cycle ? logicalOwner.negotiationEpoch : null, readinessGeneration: cycle ? logicalOwner.readinessGeneration : null,
+          peerGeneration: peerOwner.peerGeneration });
         if (recoveryState === "passive_recovery") {
           if (cycle) logicalOwner.recoveryCycleId = cycle.cycleId;
           dispatch({ type: "webRtcStatusChanged", generation: logicalOwner.generation, sessionId: logicalOwner.sessionId, participantId: logicalOwner.participantId, status: "temporarily_interrupted" });
@@ -1339,6 +1382,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       onState: (recoveryState: string) => {
         if (!isLogicalOwnerCurrent({ sessionId: logicalOwner.sessionId, sessionGeneration: logicalOwner.generation,
           epoch: logicalOwner.readinessGeneration, readinessGeneration: logicalOwner.readinessGeneration, nextPeerGeneration: logicalOwner.nextPeerGeneration + 1 })) return;
+        recordDiagnosticEvent("recovery_state_changed", { recoveryPhase: recoveryState, recoveryPurpose: "Transport", peerGeneration: null,
+          epoch: logicalOwner.negotiationEpoch, readinessGeneration: logicalOwner.readinessGeneration });
         if (recoveryState === "passive_recovery") dispatch({ type: "webRtcStatusChanged", generation: logicalOwner.generation,
           sessionId: logicalOwner.sessionId, participantId: logicalOwner.participantId, status: "temporarily_interrupted" });
       },
@@ -1457,12 +1502,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
     const peerlessAuthorization = "owner" in authorization;
     const priorIdentity = oldPeer ? recoveryIdentityFor(oldPeer) : null;
+    recordDiagnosticEvent("peer_replacement_started", { peerGeneration: oldPeer?.peerGeneration ?? null, epoch: authorization.transport.negotiationEpoch,
+      readinessGeneration: authorization.transport.readinessGeneration, recoveryPurpose: authorization.cycle.purpose, result: "started" });
     if (priorIdentity) logicalOwner.coordinator.invalidatePeer(priorIdentity);
     // Invalidate ownership before abort, handler cleanup or native disposal.
     logicalOwner.currentPeerToken = null;
     webRtcOwner.current = null;
     logicalOwner.pendingReadinessPeerGeneration = null;
     if (oldPeer) {
+      recordDiagnosticEvent("peer_retired", { peerGeneration: oldPeer.peerGeneration, epoch: oldPeer.identity.negotiationEpoch,
+        readinessGeneration: oldPeer.identity.readinessGeneration, result: "completed" });
       suppressedWebRtcScopes.current.add(oldPeer.scope);
       clearSignalingHandoff();
       oldPeer.abort.abort();
@@ -1528,8 +1577,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (webRtcSessionOwner.current !== logicalOwner || logicalOwner.currentPeerToken !== token || suppressedWebRtcScopes.current.has(scope)) return;
         if (ready && webRtcOwner.current?.token === token && logicalOwner.recoveryCycleId) reportWebRtcReadiness(logicalOwner, webRtcOwner.current);
       },
-      onEstablishedInterruption: () => {
+      onEstablishedInterruption: (reason) => {
         if (webRtcSessionOwner.current !== logicalOwner || logicalOwner.currentPeerToken !== token || suppressedWebRtcScopes.current.has(scope)) return;
+        recordDiagnosticEvent("transport_interrupted", { reason, peerGeneration });
         transferCoordinator.interruptTransport();
         sequentialFileQueue.pauseForTransportInterruption();
         const activePeer = webRtcOwner.current;
@@ -1548,6 +1598,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       controller: created.controller, abort, cleanupToken: null, replacementCycleId: authorization.cycle.cycleId, negotiationId: null };
     if (webRtcPeerReservation.current?.token === token) webRtcPeerReservation.current = null;
     webRtcOwner.current = newPeer;
+    recordDiagnosticEvent("peer_created", { peerGeneration, epoch: identity.negotiationEpoch, readinessGeneration: identity.readinessGeneration,
+      result: peerlessAdopted ? "started" : "accepted" });
+    if (oldPeer) recordDiagnosticEvent("peer_replacement_finished", { peerGeneration, epoch: identity.negotiationEpoch, result: "completed" });
     // Peer ownership is ref-backed, so the state effect may not run when only the peer generation changes.
     // Rebind explicitly to the new port; bind() is idempotent when the state effect later observes readiness.
     transferCoordinator.bind({ reconcile: false });
@@ -1897,6 +1950,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           const latest = stateRef.current.session;
           if (!latest || latest.sessionId !== identity.sessionId || latest.participantId !== identity.participantId || generationRef.current !== identity.generation) return;
           if (latest.status !== "Connected") { failWebRtcRef.current(webRtcActivationKey); return; }
+          recordDiagnosticEvent("transport_interrupted", { reason, peerGeneration }, null);
           transferCoordinator.interruptTransport();
           sequentialFileQueue.pauseForTransportInterruption();
           dispatch({ type: "webRtcStatusChanged", generation: identity.generation, sessionId: identity.sessionId, participantId: identity.participantId, status: "temporarily_interrupted" });
@@ -1906,7 +1960,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           if (logicalOwner.pendingInterruption && sameWebRtcRecoveryOwner(logicalOwner.pendingInterruption, recoveryIdentity)) return;
           logicalOwner.pendingInterruption = recoveryIdentity;
           startWebRtcRecoveryRef.current(logicalOwner, active, recoveryIdentity);
-          void reason;
         },
       },
     });
@@ -1918,6 +1971,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const activeOwner: WebRtcOwner = { key: webRtcActivationKey, scope: scoped.scope, token: peerToken, peerGeneration, identity, sessionOwner: logicalOwner,
       controller: created.controller, abort, cleanupToken: null, replacementCycleId: null, negotiationId: null };
     webRtcOwner.current = activeOwner;
+    recordDiagnosticEvent("peer_created", { peerGeneration, epoch: identity.negotiationEpoch, readinessGeneration: identity.readinessGeneration, result: "started" });
     dispatch({ type: "webRtcStatusChanged", generation: identity.generation, sessionId: identity.sessionId, participantId: identity.participantId, status: "negotiating" });
     const signaling = createPeerSignalingBoundary(activeOwner);
     void created.controller.startInitialNegotiation(signaling).then((result) => {
@@ -1959,10 +2013,50 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const outgoingSharingAvailable = !!state.session && state.session.status === "Connected" && state.session.permission === "Approved" &&
     !state.session.reconciliationRequired && state.session.transport?.status === "Ready" && state.signalR === "transport_connected" &&
     state.webRtc === "connected";
+  const readDiagnosticSnapshot = useCallback((): DiagnosticSnapshot => {
+    const current = stateRef.current;
+    const session = current.session;
+    const transport = session?.transport ?? null;
+    const recovery = session?.recovery ?? null;
+    const native = (() => {
+      try { return webRtcOwner.current?.controller.getDiagnosticStatus() ?? null; }
+      catch { return null; }
+    })();
+    const remaining = (deadline: string | null | undefined) => deadline ? Math.max(0, Date.parse(deadline) - Date.now()) : null;
+    return {
+      sessionState: session?.status ?? null, role: session?.role ?? null, transport: transport?.status ?? null,
+      epoch: transport?.negotiationEpoch ?? null, readinessGeneration: transport?.readinessGeneration ?? null,
+      peerGeneration: webRtcOwner.current?.peerGeneration ?? null, connection: native?.connection ?? null,
+      ice: native?.ice ?? null, signaling: native?.signaling ?? null, dataChannel: native?.dataChannel ?? null,
+      signalR: current.signalR, recoveryPurpose: recovery?.purpose ?? "none",
+      recoveryPhase: recovery ? recovery.status === "Active" ? current.webRtc === "temporarily_interrupted" ? "passive_recovery" : "reconciling"
+        : recovery.status.toLowerCase() : "idle",
+      recoveryEligible: recovery?.retryEligible ?? session?.recoveryRetryEligible ?? false,
+      deadlineRemainingMs: remaining(recovery?.deadlineAt), passiveRemainingMs: remaining(recovery?.passiveDeadlineAt),
+      replacementRemainingMs: remaining(recovery?.replacementDeadlineAt), localReady: native?.localReady ?? false,
+      authoritativeReady: transport?.status === "Ready" && transport.participantReady,
+    };
+  }, []);
+  useEffect(() => {
+    const snapshot = readDiagnosticSnapshot();
+    publishDiagnosticSnapshot(snapshot);
+    const serialized = JSON.stringify(snapshot);
+    if (serialized !== lastDiagnosticSnapshot.current) {
+      lastDiagnosticSnapshot.current = serialized;
+      recordDiagnosticEvent("session_snapshot_changed", snapshot);
+    }
+  }, [readDiagnosticSnapshot, state, transferState]);
+  const previousSignalRDiagnostic = useRef(state.signalR);
+  useEffect(() => {
+    if (previousSignalRDiagnostic.current === state.signalR) return;
+    previousSignalRDiagnostic.current = state.signalR;
+    recordDiagnosticEvent("signalr_state_changed", { signalR: state.signalR });
+  }, [state.signalR]);
   const value: SessionContextValue = {
     state,
     localPreparationAvailable,
     outgoingSharingAvailable,
+    getDiagnosticSnapshot: readDiagnosticSnapshot,
     transferState,
     completedFileOwner,
     fileQueue,
@@ -1975,7 +2069,29 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return sequentialFileQueue.add(files);
     },
     removeQueuedFile: (itemId) => sequentialFileQueue.remove(itemId),
-    startFileQueue: () => isOutgoingAdmissionAvailable() ? sequentialFileQueue.start() : Promise.resolve(false),
+    startFileQueue: () => {
+      const current = stateRef.current;
+      const logicalOwner = webRtcSessionOwner.current;
+      const peerOwner = webRtcOwner.current;
+      const reason = !current.session ? "no_session" : current.session.status !== "Connected" ? "session_not_connected" :
+        current.session.permission !== "Approved" ? "permission_not_approved" : current.session.reconciliationRequired ? "reconciliation_required" :
+          current.session.transport?.status !== "Ready" ? "transport_not_ready" : current.signalR !== "transport_connected" ? "signalr_unavailable" :
+            current.webRtc !== "connected" || !logicalOwner || !peerOwner || peerOwner.sessionOwner !== logicalOwner ||
+              logicalOwner.currentPeerToken !== peerOwner.token || peerOwner.identity.readinessGeneration !== logicalOwner.readinessGeneration ||
+              logicalOwner.disposed || peerOwner.abort.signal.aborted || peerOwner.controller.isDisposed || !peerOwner.controller.isLocallyReady ? "peer_not_ready" : null;
+      const allowed = reason === null && isOutgoingAdmissionAvailable();
+      const flow = createDiagnosticFlow();
+      recordDiagnosticEvent("admission_guard_evaluated", { result: allowed ? "accepted" : "rejected", reason: reason ?? "unknown" }, flow);
+      if (!allowed) return Promise.resolve(false);
+      recordDiagnosticEvent("admission_request_started", {}, flow);
+      return sequentialFileQueue.start().then((result) => {
+        recordDiagnosticEvent("admission_result", { result: result ? "started" : "not_started" }, flow);
+        return result;
+      }, (error: unknown) => {
+        recordDiagnosticEvent("admission_result", { result: "failed", errorCode: "unknown" }, flow);
+        throw error;
+      });
+    },
     continueFileQueue: () => isOutgoingAdmissionAvailable() ? sequentialFileQueue.continue() : Promise.resolve(false),
     cancelRemainingFiles: () => sequentialFileQueue.cancelRemaining(),
     discardFileQueue: () => sequentialFileQueue.discard(),
